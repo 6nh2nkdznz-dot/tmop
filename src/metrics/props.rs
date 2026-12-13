@@ -69,6 +69,9 @@
 //!     way no spike); the CPU package power, whose counter may run on through a sleep, is timed
 //!     by the sample clock, so a sleep is a span over its 60 s limit and gives no value (rule 14).
 //!
+//! Rules 24-32 (from stored samples to points on screen, and the text printed beside them) carry
+//! the list on in [`crate::ui::graph_map`].
+//!
 //! **Inputs left out, and why** (each is noted at its generator): a monotonic clock does not run
 //! backwards and does not give NaN, so sample times and the hard-fault clock only move forward;
 //! sampling intervals are at least 1 ms; one reading never lists the same CPU package twice (both readers
@@ -93,7 +96,7 @@ use std::time::{Duration, Instant};
 const CASES: u32 = 256;
 
 /// A fixed seed unless `PROPTEST_RNG_SEED` is set, so CI runs the same cases every time.
-fn config(cases: u32) -> ProptestConfig {
+pub(crate) fn config(cases: u32) -> ProptestConfig {
     let mut c = ProptestConfig::default();
     if std::env::var_os("PROPTEST_CASES").is_none() {
         c.cases = cases;
@@ -112,7 +115,7 @@ fn close(a: f64, b: f64, tol: f64) -> bool {
 
 /// Milliseconds between two readings, leaning on the edges: none at all, just under and over the
 /// hard-fault minimum, a normal second, a pause of minutes, a sleep of a day.
-fn gap_ms() -> impl Strategy<Value = u64> {
+pub(crate) fn gap_ms() -> impl Strategy<Value = u64> {
     prop_oneof![
         2 => Just(0u64),
         3 => 1..400u64,

@@ -7,6 +7,7 @@ use super::gpu_activity::{adapter_title, gpu_menu, GpuMenu};
 use super::health::{app_groups, cpu_text, AppGroup};
 use super::table::TableState;
 use super::hardware::{self, Exploded};
+use super::graph_map;
 use super::kit;
 use super::theme::{self, lighten, mix, with_alpha, Palette};
 use super::widgets::{self, draw_graph, Button, ButtonSize, Graph, GraphLine, Icon};
@@ -1294,22 +1295,15 @@ fn plot(ui: &mut egui::Ui, cx: &PlotCtx<'_>, id: &str, x: f32, y: f32, w: f32, h
     let resp = ui.interact(gr, ui.scope_id().with(("plot", id)), Sense::hover());
     let mut text = None;
     if let Some(pos) = resp.hover_pos().filter(|_| !lines.is_empty()) {
-        // The samples sit where draw_graph put them this frame (shifted by the glide).
-        let offset = if cx.glide && n >= 2 { cx.phase.clamp(0.0, 1.0) - 1.0 } else { cx.phase.clamp(0.0, 1.0) };
-        let u = axis.age_at(gr.right() - pos.x) - offset;
-        // The sample nearest the pointer and its position in updates: by time, or one apart.
-        let hit = match clock {
-            Some(c) => c.nearest(u, n).map(|age| (age, c.age(age))),
-            None => Some(u.round().max(0.0) as usize).filter(|a| *a < n).map(|a| (a, a as f32)),
-        };
-        if let Some((age, at_u)) = hit {
-            let cx = axis.x_of(at_u + offset).min(gr.right());
+        // The sample whose point is nearest the pointer, where draw_graph put it this frame
+        // (shifted by the glide; by time, or one update apart).
+        let at = graph_map::Placement { clock, axis, offset: graph_map::glide_offset(cx.phase, cx.glide, n) };
+        if let Some(graph_map::Hover { age, x: cx }) = graph_map::hover(&at, n, pos.x) {
             p.line_segment([pos2(cx, gr.top()), pos2(cx, gr.bottom())], Stroke::new(1.0_f32, pal.raise(0.3)));
             for l in lines {
                 // A sample without a reading (NaN) has no point on the trace.
-                if let Some(v) = l.series.values.len().checked_sub(1 + age).and_then(|i| l.series.values.get(i)).filter(|v| !v.is_nan()) {
-                    let (lo, hi) = l.range;
-                    let ty = gr.bottom() - ((v - lo) / if hi > lo { hi - lo } else { 1.0 }).clamp(0.0, 1.0) * gr.height();
+                if let Some(v) = graph_map::value_at(&l.series.values, age) {
+                    let ty = graph_map::YScale::new(l.range).y(v, gr);
                     p.circle_filled(pos2(cx, ty), 3.5, l.color);
                     p.circle_stroke(pos2(cx, ty), 3.5, Stroke::new(1.0_f32, pal.card));
                 }

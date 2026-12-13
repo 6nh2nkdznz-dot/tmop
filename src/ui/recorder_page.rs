@@ -339,6 +339,11 @@ impl App {
             };
             let (cpu, mem, disk, gpu) = (series(&|r| r.cpu), series(&|r| r.mem_pct), series(&|r| r.disk_pct), series(&|r| r.gpu));
             let smooth = self.settings.graphs.smooth_curves;
+            // TODO(#242): the records are placed one step apart. The ring and the recorded files
+            // keep a wall-clock time to the second only, so samples taken faster than once a second
+            // (or across a change of the system time) cannot be placed by it; that needs a
+            // monotonic time in `Record` and, for files, a new column. The time labels and event
+            // marks above count records the same way, so the picture is consistent with itself.
             let trace = |s: &Series, color: Color32, width: f32, fill: f32| {
                 let mut g = Graph::new(vec![GraphLine { series: s, color, range: (0.0, 100.0) }]);
                 g.regions = 1;

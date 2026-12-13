@@ -13,6 +13,7 @@ pub mod disk_drives;
 pub mod diskspace_page;
 pub mod docker;
 pub mod gpu_activity;
+pub mod graph_map;
 pub mod drivers_page;
 pub mod elide;
 pub mod hardware;
@@ -1107,8 +1108,8 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // eframe 0.37 skips `ui` while the window is minimized or hidden (0.29 still ran `update`
         // then): new samples are taken in here, so recording and App history go on meanwhile.
-        let (snap, _, rows) = self.snapshot();
-        self.take_sample(&snap, &rows, Instant::now());
+        let (snap, hist, rows) = self.snapshot();
+        self.take_sample(&snap, &hist, &rows, Instant::now());
         // `ui`, which turns them on, does not run while minimized: nothing shows them then.
         if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
             crate::metrics::drive_temp::set_wanted(false);
@@ -1382,7 +1383,7 @@ impl App {
 
     /// Feeds a sample the sampler has not delivered before to the recorder, App history and the
     /// temperature log.
-    fn take_sample(&mut self, snap: &Snapshot, rows: &[ProcessRow], now: Instant) {
+    fn take_sample(&mut self, snap: &Snapshot, hist: &History, rows: &[ProcessRow], now: Instant) {
         if snap.seq != self.last_seq {
             self.last_seq = snap.seq;
             self.last_sample_at = now;
@@ -1391,7 +1392,8 @@ impl App {
             let interval = self.sample_interval.or_else(|| self.interval()).map(|d| d.as_secs_f64()).unwrap_or(1.0);
             let dt = rate_span(snap.rate_secs, self.last_sample_t, interval);
             self.last_sample_t = Some(snap.rate_secs);
-            self.pro.inv.history.update(rows, dt, interval);
+            self.pro.inv.history.update(rows, dt);
+            self.pro.inv.history.update_users(rows, interval, hist, snap.seq);
             self.perf.note_temperature(snap.thermal.max_c());
         }
     }
@@ -1441,7 +1443,7 @@ impl App {
         self.last_frame_at = now;
         // Cleared here: what this frame draws says whether the next one comes at the frame rate.
         let _ = widgets::take_motion();
-        self.take_sample(&snap, &rows, now);
+        self.take_sample(&snap, &hist, &rows, now);
         let interval = self.interval();
         // Low-power mode (#194): no glide, no glow or fill on graphs; the settings stay as they are.
         let low = self.low_power().is_some();

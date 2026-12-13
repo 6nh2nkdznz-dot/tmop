@@ -61,6 +61,38 @@ replays it first), and keep the smallest case as a named `#[test]` beside the co
 cannot occur is left out of the generator, with a comment saying why; a rule is never weakened to
 make it pass.
 
+## Graphs
+
+Every graph turns stored samples into screen points through one pure module,
+`src/ui/graph_map.rs`: values, sample times, a rectangle and a value scale in; runs of points,
+dots, the sample under the pointer and the top of the axis out. It reads no clock, takes no lock
+and does not touch egui's `Ui`, `Painter` or `Context`, so it can be tested without a window. The
+painting functions in `src/ui/widgets.rs` only hand its points to the painter.
+
+Its rules continue the numbered list of `src/metrics/props.rs` (rules 24-32, written out at the
+top of `graph_map.rs`): x by capture time and never by index, the newest sample at the right edge,
+old samples clipped and never squeezed, no line across a gap or a sample without a reading (NaN,
+never drawn as 0), a dot for an isolated sample, every point inside the rectangle, resizing as an
+affine map, an axis top that is never below the values and stays put when a smaller value is
+appended, the printed current value equal to the newest drawn sample, and the hover readout
+naming the point nearest on screen. `src/ui/graph_map/props.rs` checks them with generated
+inputs, against the answer worked out another way (a sample's age from its time stamp, the
+nearest point by trying every one), and with metamorphic checks (leave samples out, move or
+resize the rectangle). The last rule is a test of the whole chain: fixed readings go through the
+real sampler thread (`Sampler::start_with` with a fake source) and the history to exact points
+and text, for CPU and a network rate.
+
+```sh
+cargo test --locked --lib ui::graph_map                       # the graph rules, about a second
+PROPTEST_RNG_SEED=7 PROPTEST_CASES=5000 cargo test --locked --lib ui::graph_map   # search further
+```
+
+Settings, the regression file (`proptest-regressions/ui/graph_map/props.txt`) and the named
+regression tests work as for the core's rules above. What these tests do not see is the
+painting itself (line width, glow, fill, the easing of an auto-scaled top); for a change there,
+compare headless renders before and after (run a frame, tessellate, rasterise on the CPU) or look
+at the running program.
+
 ## Measuring coverage
 
 CI measures it (`.github/workflows/coverage.yml`): the same tests as `cargo test --locked`, on

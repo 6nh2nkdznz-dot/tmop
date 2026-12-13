@@ -9,7 +9,7 @@ use super::table::{self, cmp_f, cmp_str, Cell, Col, TableState};
 use super::theme;
 use super::widgets::{self, Button, Icon};
 use super::{App, FrameData, Page};
-use crate::metrics::Series;
+use crate::metrics::{History, SampleStamps, Series};
 use crate::pro::drivers::control::{self, Action, Done, Offer};
 use crate::pro::inventory::{keys, Sections, Service, StartupApp};
 use crate::pro::Loader;
@@ -104,6 +104,8 @@ pub struct AppHistory {
     /// Recent CPU use (percent of the machine) summed per (account, session) for the Users page.
     /// It is not part of the app history: [`AppHistory::reset`] keeps it.
     pub user_cpu: HashMap<(String, u32), Series>,
+    /// When the values of `user_cpu` were taken, for all of them (#242).
+    pub user_times: SampleStamps,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -130,9 +132,8 @@ fn short_account(user: &str) -> &str {
 }
 
 impl AppHistory {
-    /// Feeds one sample; `dt` is the time since the previous sample, `interval` the sampling
-    /// interval (it sizes the per-account series, which a long `dt` after a pause must not).
-    pub fn update(&mut self, rows: &[ProcessRow], dt: f64, interval: f64) {
+    /// Feeds one sample; `dt` is the time since the previous sample.
+    pub fn update(&mut self, rows: &[ProcessRow], dt: f64) {
         self.since.get_or_insert_with(Instant::now);
         for e in self.apps.values_mut() {
             e.running = 0;
@@ -156,13 +157,18 @@ impl AppHistory {
             next.insert(r.pid, (r.create_time, r.cpu_time));
         }
         self.seen = next;
-        self.update_users(rows, interval);
     }
 
-    /// Pushes this sample's CPU use of every (account, session); the series cover about a minute
-    /// at `interval` seconds per sample.
-    fn update_users(&mut self, rows: &[ProcessRow], interval: f64) {
+    /// Pushes the CPU use of every (account, session) in `rows`, the process list of sample `seq`
+    /// of `hist`, once per sample; the series cover about a minute at `interval` seconds per
+    /// sample. The stamps beside them place each value at the time its sample was taken (#242):
+    /// a stretch of samples this was not called for (a frame too late at a fast rate) or a pause
+    /// is a gap in the trend, not a line.
+    pub fn update_users(&mut self, rows: &[ProcessRow], interval: f64, hist: &History, seq: u64) {
         let cap = (60.0 / interval.max(0.05)).round().clamp(10.0, 600.0) as usize;
+        if !self.user_times.take(hist, seq, cap) {
+            return;
+        }
         let mut sums: HashMap<(String, u32), f32> = HashMap::new();
         for r in rows.iter().filter(|r| r.pid != 0) {
             *sums.entry((user_label(r), r.session_id)).or_default() += r.cpu_pct;
@@ -179,8 +185,8 @@ impl AppHistory {
 
     /// Forgets the applications seen so far (the Reset button).
     pub fn reset(&mut self) {
-        let user_cpu = std::mem::take(&mut self.user_cpu);
-        *self = Self { user_cpu, ..Self::default() };
+        let (user_cpu, user_times) = (std::mem::take(&mut self.user_cpu), std::mem::take(&mut self.user_times));
+        *self = Self { user_cpu, user_times, ..Self::default() };
     }
 
     /// CPU use over time of the accounts in `session` that `matches` (the accounts one Users row
@@ -740,6 +746,8 @@ impl App {
         let all_cols = [Col::text("User", 280.0).two_line(two_line), Col::num("Session", 80.0), Col::num("Processes", 90.0), Col::num("CPU", 80.0), Col::num("Memory", 100.0), Col::num("Disk", 100.0), Col::spark("CPU \u{b7} 60s", 120.0), Col::text("Status", 180.0)];
         let cols: Vec<Col> = all_cols.into_iter().enumerate().filter(|(n, _)| sessions || *n != 1).map(|(_, c)| c).collect();
         let spark_color = pal.accent;
+        // The trends were taken at these times, the newest value at the newest stamp (#242).
+        let trend_times = std::sync::Arc::new(self.pro.inv.history.user_times.clone());
         let cell = |i: usize, col: usize| -> Cell {
             let u = &list[i];
             match logical(col) {
@@ -758,7 +766,7 @@ impl App {
                 3 => Cell::new(format!("{:.1}%", u.cpu)),
                 4 => Cell::new(format_bytes(u.mem as f64)),
                 5 => Cell::new(format_rate(u.io)),
-                6 => Cell::new("").spark(trends[i].clone(), spark_color, true),
+                6 => Cell::new("").spark_timed(trends[i].clone(), spark_color, true, trend_times.clone()),
                 _ if u.is_active() => Cell::new("Active \u{b7} console").dot(st.ok).color(st.ok),
                 _ if u.session == 0 && self.caps.proc.session => Cell::new("Services \u{b7} no window").color(pal.text_dim),
                 _ => Cell::new("Background \u{b7} no window").color(pal.text_dim),
@@ -1101,9 +1109,9 @@ mod tests {
     #[test]
     fn history_accumulates_deltas_and_launches() {
         let mut h = AppHistory::default();
-        h.update(&[row(10, "a.exe", 1, 1000)], 1.0, 1.0);
-        h.update(&[row(10, "a.exe", 1, 1500), row(11, "A.exe", 2, 50)], 1.0, 1.0);
-        h.update(&[row(11, "A.exe", 2, 80)], 1.0, 1.0);
+        h.update(&[row(10, "a.exe", 1, 1000)], 1.0);
+        h.update(&[row(10, "a.exe", 1, 1500), row(11, "A.exe", 2, 50)], 1.0);
+        h.update(&[row(11, "A.exe", 2, 80)], 1.0);
         let e = &h.apps["a.exe"];
         assert_eq!(e.launches, 2);
         assert_eq!(e.cpu_time, 530);
@@ -1115,21 +1123,62 @@ mod tests {
         ProcessRow { pid, name: name.into(), user: Some(user.into()), session_id: session, cpu_pct: cpu, private_working_set: mem, ..Default::default() }
     }
 
+    /// Feeds `rows` as sample `seq` of `hist`, taken at `t` seconds every second.
+    fn user_sample(h: &mut AppHistory, hist: &mut History, seq: u64, t: f64, rows: &[ProcessRow]) {
+        hist.push_at(&crate::metrics::Snapshot::default(), t, Some(Duration::from_secs(1)));
+        h.update_users(rows, 1.0, hist, seq);
+    }
+
     /// The Users page's trend adds up the CPU use of an account per session and survives a reset.
     #[test]
     fn user_trends_follow_sessions() {
-        let mut h = AppHistory::default();
-        h.update(&[user_row(10, "a.exe", r"PC\alex", 1, 2.0, 1), user_row(11, "b.exe", r"PC\alex", 1, 3.0, 1), user_row(12, "s.exe", r"NT AUTHORITY\SYSTEM", 0, 1.0, 1)], 1.0, 1.0);
-        h.update(&[user_row(10, "a.exe", r"PC\alex", 1, 4.0, 1), user_row(12, "s.exe", r"NT AUTHORITY\SYSTEM", 0, 1.0, 1)], 1.0, 1.0);
+        let (mut h, mut hist) = (AppHistory::default(), History::new(64));
+        user_sample(&mut h, &mut hist, 1, 0.0, &[user_row(10, "a.exe", r"PC\alex", 1, 2.0, 1), user_row(11, "b.exe", r"PC\alex", 1, 3.0, 1), user_row(12, "s.exe", r"NT AUTHORITY\SYSTEM", 0, 1.0, 1)]);
+        user_sample(&mut h, &mut hist, 2, 1.0, &[user_row(10, "a.exe", r"PC\alex", 1, 4.0, 1), user_row(12, "s.exe", r"NT AUTHORITY\SYSTEM", 0, 1.0, 1)]);
         assert_eq!(h.user_trend(1, |u| short_account(u) == "alex"), vec![5.0, 4.0]);
         assert_eq!(h.user_trend(0, |u| u == r"NT AUTHORITY\SYSTEM"), vec![1.0, 1.0]);
         assert!(h.user_trend(1, |u| u == "alex").is_empty(), "full names must match exactly");
+        // A sample is taken once, however many frames see it.
+        h.update_users(&[user_row(12, "s.exe", r"NT AUTHORITY\SYSTEM", 0, 9.0, 1)], 1.0, &hist, 2);
+        assert_eq!(h.user_trend(0, |u| u == r"NT AUTHORITY\SYSTEM"), vec![1.0, 1.0]);
         h.reset();
         assert!(h.apps.is_empty() && h.since.is_none());
         assert_eq!(h.user_cpu.len(), 2, "resetting the app history keeps the user trends");
+        assert!(h.user_times.clock().is_some(), "and their times");
         // A session that is gone loses its series.
-        h.update(&[user_row(12, "s.exe", r"NT AUTHORITY\SYSTEM", 0, 1.0, 1)], 1.0, 1.0);
+        user_sample(&mut h, &mut hist, 3, 2.0, &[user_row(12, "s.exe", r"NT AUTHORITY\SYSTEM", 0, 1.0, 1)]);
         assert_eq!(h.user_cpu.len(), 1);
+    }
+
+    /// The trend is placed by the time of each sample (#242): samples the page's frames missed
+    /// (a busy machine, a hidden window) leave a gap instead of being drawn one step apart, and a
+    /// change of interval keeps the real spacing.
+    #[test]
+    fn user_trends_sit_at_their_sample_times() {
+        use crate::ui::graph_map::{self, Placement, TimeAxis};
+        let (mut h, mut hist) = (AppHistory::default(), History::new(64));
+        let rows = |cpu: f32| [user_row(10, "a.exe", r"PC\alex", 1, cpu, 1)];
+        // Samples 1-4 one second apart; 5-9 are taken by the sampler, not by the page; 10-11 again.
+        for seq in 1..=11u64 {
+            let t = seq as f64;
+            if (5..=9).contains(&seq) {
+                hist.push_at(&crate::metrics::Snapshot::default(), t, Some(Duration::from_secs(1)));
+            } else {
+                user_sample(&mut h, &mut hist, seq, t, &rows(seq as f32));
+            }
+        }
+        let trend = h.user_trend(1, |u| short_account(u) == "alex");
+        assert_eq!(trend, vec![1.0, 2.0, 3.0, 4.0, 10.0, 11.0]);
+        let clock = h.user_times.clock().expect("a clock");
+        let values: std::collections::VecDeque<f32> = trend.into();
+        // The cell fits the time span (10 s) across its 84 px.
+        let px = graph_map::fit_px(84.0, values.len(), Some(clock));
+        assert_eq!(px, 8.4);
+        let runs = graph_map::raw_runs_of(&values, &Placement { clock: Some(clock), axis: TimeAxis::new(84.0, 84.0, px, 1), offset: 0.0 }, -1.0, |v| v);
+        let xs: Vec<Vec<f32>> = runs.iter().map(|r| r.iter().map(|p| (p.x * 10.0).round() / 10.0).collect()).collect();
+        assert_eq!(xs, vec![vec![84.0, 75.6], vec![25.2, 16.8, 8.4, 0.0]], "a gap where the page missed samples 5-9");
+        // Before #242 the six values sat one step apart across the cell, joined by one line.
+        assert_eq!(graph_map::fit_px(84.0, values.len(), None), 84.0 / 5.0);
     }
 
     #[test]

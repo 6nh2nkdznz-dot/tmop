@@ -4,6 +4,8 @@
 
 use super::hardware::Iso;
 use super::theme::{self, lighten, mix, with_alpha, Palette};
+use super::graph_map::{self, Placement, Trace, YScale};
+pub use super::graph_map::{smooth_points, TimeAxis, MIN_PX_PER_UPDATE};
 use crate::metrics::{Clock, Series};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Mesh, Pos2, Rect, Response, Sense, Shape, Stroke, TextureId, Ui, Vec2};
 use eframe::egui::epaint::CornerRadiusF32;
@@ -359,57 +361,6 @@ fn ribbon(pts: &[Pos2], radius: f32, window: f32, rings: &[(f32, Color32)]) -> M
 
 const CAP_STEPS: usize = 8;
 
-/// Cubic Hermite smoothing of a polyline ordered by x. The curve passes through every sample.
-/// Tangents are Catmull-Rom tangents with the Fritsch-Carlson limit on rising/falling runs, so
-/// there is no overshoot there. Peaks keep a soft, rounded tangent, and flat runs (for example
-/// idle at 0%) stay flat, so the curve never dips below the floor. `y_clamp` guards the bounds.
-pub fn smooth_points(pts: &[Pos2], y_clamp: (f32, f32)) -> Vec<Pos2> {
-    let pts: Vec<Pos2> = {
-        let mut v: Vec<Pos2> = Vec::with_capacity(pts.len());
-        for &p in pts {
-            match v.last() {
-                Some(q) if p.x - q.x < 0.05 => *v.last_mut().expect("non-empty") = p,
-                _ => v.push(p),
-            }
-        }
-        v
-    };
-    let n = pts.len();
-    if n < 3 {
-        return pts;
-    }
-    let h: Vec<f32> = (0..n - 1).map(|i| pts[i + 1].x - pts[i].x).collect();
-    let d: Vec<f32> = (0..n - 1).map(|i| (pts[i + 1].y - pts[i].y) / h[i]).collect();
-    let mut m = vec![0.0_f32; n];
-    m[0] = d[0];
-    m[n - 1] = d[n - 2];
-    for i in 1..n - 1 {
-        let (d0, d1) = (d[i - 1], d[i]);
-        if d0.abs() < 1e-4 || d1.abs() < 1e-4 {
-            continue; // next to a flat run: stay flat
-        }
-        let catmull = (pts[i + 1].y - pts[i - 1].y) / (pts[i + 1].x - pts[i - 1].x);
-        m[i] = if d0 * d1 > 0.0 {
-            catmull.signum() * catmull.abs().min(3.0 * d0.abs().min(d1.abs()))
-        } else {
-            0.35 * catmull // local peak/dip: rounded, with only a slight lean
-        };
-    }
-    let mut out = Vec::with_capacity(n * 6);
-    out.push(pts[0]);
-    for i in 0..n - 1 {
-        let (p1, p2, dx) = (pts[i], pts[i + 1], h[i]);
-        let steps = ((dx / 2.0).ceil() as usize).clamp(1, 16);
-        for s in 1..=steps {
-            let t = s as f32 / steps as f32;
-            let (t2, t3) = (t * t, t * t * t);
-            let y = (2.0 * t3 - 3.0 * t2 + 1.0) * p1.y + (t3 - 2.0 * t2 + t) * dx * m[i] + (-2.0 * t3 + 3.0 * t2) * p2.y + (t3 - t2) * dx * m[i + 1];
-            out.push(pos2(p1.x + dx * t, y.clamp(y_clamp.0, y_clamp.1)));
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // History graph
 // ---------------------------------------------------------------------------
@@ -468,6 +419,15 @@ impl<'a> Graph<'a> {
             clock: None,
         }
     }
+
+    /// The graph of samples that arrive on a clock of their own (Docker stats), not the system
+    /// sampler's: it neither glides nor moves with the sampler's phase, which says nothing about
+    /// when its own newest sample came. It stands still between its samples, as the Docker
+    /// sparkline does ([`sparkline_unsynced`]).
+    pub fn unsynced(mut self) -> Self {
+        (self.phase, self.glide, self.clock) = (0.0, false, None);
+        self
+    }
 }
 
 /// Eases an auto-scaled graph bound towards `target` over half a second, so a new sample that
@@ -489,72 +449,6 @@ pub fn regions_for(multiplier: u32, compressed: bool) -> u32 {
         2
     } else {
         1
-    }
-}
-
-/// Smallest px per update a graph is drawn at: a long history squeezed into a small sparkline
-/// stays complete (the point vector is still only a few thousand entries).
-pub const MIN_PX_PER_UPDATE: f32 = 0.02;
-
-/// Maps a sample's age (updates, fractional) to x. The newest `width / regions` (the live part)
-/// advances `p` px per update. Older time is compressed continuously: the px-per-update rate
-/// decays exponentially with distance, so spacing never jumps. The decay is chosen so the whole
-/// width holds as much history as `regions` equal regions of 1x, 2x, 4x, 8x... would.
-#[derive(Clone, Copy)]
-pub struct TimeAxis {
-    right: f32,
-    p: f32,
-    /// Width of the uncompressed live part.
-    live: f32,
-    /// Decay rate per px beyond the live part (0 = uniform time).
-    k: f32,
-}
-
-impl TimeAxis {
-    pub fn new(right: f32, width: f32, p: f32, regions: u32) -> Self {
-        let r = regions.max(1);
-        let live = width / r as f32;
-        if r == 1 {
-            return Self { right, p, live: width, k: 0.0 };
-        }
-        // Updates held, in units of `live / p`: 1 + (b^(r-1) - 1) / ln b for decay base b over
-        // each further `live` px. Solve for b so it equals 2^r - 1 (the stepped layout's total).
-        let target = (1u32 << r) as f32 - 1.0;
-        let held = |b: f32| 1.0 + (b.powi(r as i32 - 1) - 1.0) / b.ln();
-        let (mut lo, mut hi) = (1.0001_f32, 64.0_f32);
-        for _ in 0..40 {
-            let mid = 0.5 * (lo + hi);
-            if held(mid) < target { lo = mid } else { hi = mid }
-        }
-        Self { right, p, live, k: (0.5 * (lo + hi)).ln() / live }
-    }
-
-    /// Distance from the right edge of a sample `age` updates old.
-    fn dist(&self, age: f32) -> f32 {
-        let u = age * self.p;
-        if self.k == 0.0 || u <= self.live {
-            return u;
-        }
-        // Beyond the live part: age = live/p + (e^(k*(d - live)) - 1) / (k*p), inverted.
-        self.live + (1.0 + self.k * (u - self.live)).ln() / self.k
-    }
-
-    pub fn x_of(&self, age: f32) -> f32 {
-        self.right - self.dist(age)
-    }
-
-    /// Age (updates, fractional) of the sample drawn `d` px from the right edge; inverse of [`Self::x_of`].
-    pub fn age_at(&self, d: f32) -> f32 {
-        let d = d.max(0.0);
-        if self.k == 0.0 || d <= self.live {
-            return d / self.p;
-        }
-        (self.live + ((self.k * (d - self.live)).exp() - 1.0) / self.k) / self.p
-    }
-
-    /// Pixels per update at distance `d` from the right edge.
-    fn px_per_update(&self, d: f32) -> f32 {
-        if self.k == 0.0 || d <= self.live { self.p } else { self.p * (-self.k * (d - self.live)).exp() }
     }
 }
 
@@ -608,7 +502,7 @@ pub fn draw_graph(painter: &egui::Painter, rect: Rect, g: &Graph<'_>) {
             let idx = newest - (age as i64 - 1);
             // Largest power of two (up to 64) dividing the sample index.
             let step = if idx == 0 { 64 } else { 1i64 << idx.unsigned_abs().trailing_zeros().min(6) } as f32;
-            let cell = step * axis.px_per_update(rect.right() - x);
+            let cell = step * axis.px_per_update_at(rect.right() - x);
             let alpha = ((cell - 0.5 * MIN_GAP) / (0.5 * MIN_GAP)).clamp(0.0, 1.0);
             if alpha > 0.0 {
                 let x = x + 0.5;
@@ -616,115 +510,52 @@ pub fn draw_graph(painter: &egui::Painter, rect: Rect, g: &Graph<'_>) {
             }
         }
     }
-    let y_clamp = (rect.top(), rect.bottom());
-    for line in &g.lines {
-        let (lo, hi) = line.range;
-        let span = if hi > lo { hi - lo } else { 1.0 };
-        let y_of = |v: f32| rect.bottom() - ((v - lo) / span).clamp(0.0, 1.0) * rect.height();
-        let n = line.series.values.len();
-        if n == 0 {
-            continue;
-        }
-        // Gliding: the newest sample starts one step beyond the right edge and scrolls in over the
-        // update interval, so the visible end moves continuously from the previous value to the
-        // new one instead of jumping when a sample arrives.
-        let offset = if g.glide && n >= 2 { shift - 1.0 } else { shift };
-        let runs = trace_runs(line.series, g.clock, &axis, offset, rect.left() - p, y_of);
-        let ends_at_newest = line.series.values.back().is_some_and(|v| !v.is_nan());
-        for (i, mut pts) in runs.into_iter().enumerate() {
-            pts.reverse();
-            let newest = *pts.last().expect("non-empty");
-            let current = i == 0 && ends_at_newest;
-            // Only the run that reaches the newest sample is held to the right edge.
-            if current && newest.x < rect.right() - 0.5 {
-                // Hold the newest value to the right edge so the trace always meets the marker.
-                pts.push(pos2(rect.right(), newest.y));
-            }
-            if pts.len() == 1 {
-                // A lone sample between gaps has no line to sit on: a dot.
-                if newest.x <= rect.right() + 0.5 {
-                    painter.circle_filled(newest, g.line_width * 0.75, line.color);
-                }
-                continue;
-            }
-            let mut drawn = if g.smooth { smooth_points(&pts, y_clamp) } else { pts.clone() };
-            cut_at_x(&mut drawn, rect.right());
-            let head = *drawn.last().unwrap_or(&newest);
-            if fill > 0.0 && drawn.len() >= 2 {
-                let mut mesh = Mesh::default();
-                let c = with_alpha(line.color, fill);
-                let c0 = with_alpha(line.color, 0.0);
-                for (i, pt) in drawn.iter().enumerate() {
-                    mesh.colored_vertex(*pt, c);
-                    mesh.colored_vertex(pos2(pt.x, rect.bottom()), c0);
-                    if i > 0 {
-                        let k = (i * 2) as u32;
-                        mesh.add_triangle(k - 2, k - 1, k);
-                        mesh.add_triangle(k - 1, k + 1, k);
-                    }
-                }
-                painter.add(Shape::mesh(mesh));
-            }
-            glow_polyline(&painter, &drawn, line.color, g.line_width, bloom, g.dashed, additive);
-            if g.markers && current {
-                let y = head.y;
-                let m = theme::rgba_unmultiplied(0xF0, 0xF0, 0xF0, 230);
-                painter.add(Shape::convex_polygon(vec![pos2(rect.right() - 6.0, y), pos2(rect.right(), y - 4.0), pos2(rect.right(), y + 4.0)], m, Stroke::NONE));
-            }
-        }
+    // The geometry comes from the pure mapping (#242); a buffer kept per thread, so a frame of
+    // many graphs allocates nothing once it has grown.
+    thread_local! {
+        static TRACE: std::cell::RefCell<Trace> = std::cell::RefCell::new(Trace::default());
     }
+    TRACE.with_borrow_mut(|trace| {
+        for line in &g.lines {
+            // Gliding: the newest sample starts one step beyond the right edge and scrolls in over
+            // the update interval, so the visible end moves continuously from the previous value to
+            // the new one instead of jumping when a sample arrives.
+            let at = Placement { clock: g.clock, axis, offset: graph_map::glide_offset(g.phase, g.glide, line.series.values.len()) };
+            graph_map::trace(trace, &line.series.values, &at, rect, YScale::new(line.range), g.smooth);
+            for (drawn, run) in trace.iter() {
+                if run.dot {
+                    painter.circle_filled(drawn[0], g.line_width * 0.75, line.color);
+                    continue;
+                }
+                if fill > 0.0 && drawn.len() >= 2 {
+                    let mut mesh = Mesh::default();
+                    let c = with_alpha(line.color, fill);
+                    let c0 = with_alpha(line.color, 0.0);
+                    for (i, pt) in drawn.iter().enumerate() {
+                        mesh.colored_vertex(*pt, c);
+                        mesh.colored_vertex(pos2(pt.x, rect.bottom()), c0);
+                        if i > 0 {
+                            let k = (i * 2) as u32;
+                            mesh.add_triangle(k - 2, k - 1, k);
+                            mesh.add_triangle(k - 1, k + 1, k);
+                        }
+                    }
+                    painter.add(Shape::mesh(mesh));
+                }
+                glow_polyline(&painter, drawn, line.color, g.line_width, bloom, g.dashed, additive);
+                if g.markers && run.current {
+                    let y = drawn[drawn.len() - 1].y;
+                    let m = theme::rgba_unmultiplied(0xF0, 0xF0, 0xF0, 230);
+                    painter.add(Shape::convex_polygon(vec![pos2(rect.right() - 6.0, y), pos2(rect.right(), y - 4.0), pos2(rect.right(), y + 4.0)], m, Stroke::NONE));
+                }
+            }
+        }
+    });
     if let Some(b) = g.border {
         if bloom > 0.0 {
             painter.rect_stroke(rect.shrink(1.0), 0.0, Stroke::new(2.0_f32, with_alpha(b, 0.10 * bloom)), egui::StrokeKind::Outside);
         }
         painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, b), egui::StrokeKind::Outside);
-    }
-}
-
-/// The points of a trace of `series`, newest first, in runs of samples to connect. A sample `a`
-/// updates old sits at `axis.x_of(a + offset)`: one update apart, or by its time where `clock`
-/// covers the series (#201). Samples without a reading (NaN) are gaps between runs, and so is a
-/// pause in the sampling (a gap in the clock): time without samples stays empty. Stops at the
-/// first point left of `x_min`.
-fn trace_runs(series: &Series, clock: Option<Clock<'_>>, axis: &TimeAxis, offset: f32, x_min: f32, y_of: impl Fn(f32) -> f32) -> Vec<Vec<Pos2>> {
-    let n = series.values.len();
-    let mut runs: Vec<Vec<Pos2>> = Vec::new();
-    let mut run: Vec<Pos2> = Vec::with_capacity(n + 2);
-    let mut ages = clock.filter(|c| c.covers(n)).map(|c| c.ages());
-    for (k, v) in series.values.iter().rev().enumerate() {
-        let (age, gap) = ages.as_mut().and_then(|a| a.next()).unwrap_or((k as f32, false));
-        let x = axis.x_of(age + offset);
-        if v.is_nan() {
-            if !run.is_empty() {
-                runs.push(std::mem::take(&mut run));
-            }
-        } else {
-            run.push(pos2(x, y_of(*v)));
-            if gap {
-                runs.push(std::mem::take(&mut run));
-            }
-        }
-        if x < x_min {
-            break;
-        }
-    }
-    if !run.is_empty() {
-        runs.push(run);
-    }
-    runs
-}
-
-/// Truncates a polyline ordered by x at `x_max`, ending exactly on the edge (interpolated).
-fn cut_at_x(pts: &mut Vec<Pos2>, x_max: f32) {
-    if let Some(i) = pts.iter().position(|q| q.x > x_max) {
-        if i > 0 {
-            let (a, b) = (pts[i - 1], pts[i]);
-            let t = (x_max - a.x) / (b.x - a.x).max(1e-6);
-            pts.truncate(i);
-            pts.push(a + (b - a) * t);
-        } else {
-            pts.truncate(1);
-        }
     }
 }
 
@@ -1470,6 +1301,13 @@ pub fn sparkline_static(p: &egui::Painter, rect: Rect, lines: &[(&Series, Color3
     spark_lines(p, rect, lines, fill, false, false, None, |_| false);
 }
 
+/// [`sparkline_static`] of samples taken at the times of `clock` (#242): placed by time, their
+/// time span fitted across the width. Without a clock that covers them, the same as
+/// [`sparkline_static`].
+pub fn sparkline_fitted(p: &egui::Painter, rect: Rect, lines: &[(&Series, Color32, (f32, f32))], fill: f32, clock: Option<Clock<'_>>) {
+    spark_lines(p, rect, lines, fill, false, false, clock, |_| false);
+}
+
 /// [`sparkline_timed`] with every line dashed and unfilled (`graphs.dashedSummary`).
 pub fn sparkline_dashed(p: &egui::Painter, rect: Rect, lines: &[(&Series, Color32, (f32, f32))], clock: Option<Clock<'_>>) {
     spark_lines(p, rect, lines, 0.0, true, true, clock, |_| true);
@@ -1513,7 +1351,7 @@ fn spark_lines(p: &egui::Painter, rect: Rect, lines: &[(&Series, Color32, (f32, 
     // A live series keeps a fixed time scale (its full history, see spark_px), so it grows in from
     // the right instead of stretching (every point moving) while the history fills.
     let n = lines.iter().map(|(s, _, _)| if live { s.capacity.max(s.values.len()) } else { s.values.len() }).max().unwrap_or(2).max(2);
-    let px = if live { spark_px(rect.width(), n) } else { rect.width() / (n - 1) as f32 };
+    let px = if live { spark_px(rect.width(), n) } else { graph_map::fit_px(rect.width(), n, clock) };
     let smooth = SPARK_SMOOTH.load(std::sync::atomic::Ordering::Relaxed);
     let (phase, glide) = if glide { spark_glide() } else { (0.0, false) };
     for (i, (series, color, range)) in lines.iter().enumerate() {
@@ -2122,6 +1960,11 @@ mod tests {
         h
     }
 
+    /// The raw runs of `series` placed on `axis` (see [`graph_map::trace`]), newest first.
+    fn trace_runs(series: &Series, clock: Option<Clock<'_>>, axis: &TimeAxis, offset: f32, x_min: f32, y_of: impl Fn(f32) -> f32) -> Vec<Vec<Pos2>> {
+        graph_map::raw_runs_of(&series.values, &Placement { clock, axis: *axis, offset }, x_min, y_of)
+    }
+
     fn xs(runs: &[Vec<Pos2>]) -> Vec<Vec<f32>> {
         runs.iter().map(|r| r.iter().map(|p| p.x).collect()).collect()
     }
@@ -2466,6 +2309,35 @@ mod tests {
         assert!(!take_motion(), "taking clears it");
         note_motion();
         assert!(take_motion());
+    }
+
+    /// Regression (#242): the Docker detail graphs took the system sampler's glide, so between
+    /// two Docker stats samples they scrolled left by up to one update and jumped back at each
+    /// system sample. A graph of another clock draws the same, still picture at any phase.
+    #[test]
+    fn graphs_on_another_clock_stand_still() {
+        let mut s = Series::new(16);
+        for v in [10.0, 30.0, 20.0, 50.0] {
+            s.push(v);
+        }
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(200.0, 60.0));
+        let shapes = |phase: f32, glide: bool| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
+                let p = egui::Painter::new(root.ctx().clone(), egui::LayerId::background(), rect.expand(4.0));
+                let mut g = Graph::new(vec![GraphLine { series: &s, color: Color32::WHITE, range: (0.0, 100.0) }]);
+                (g.phase, g.glide) = (phase, glide);
+                let _ = take_motion();
+                draw_graph(&p, rect, &g.unsynced());
+                assert!(!take_motion(), "phase {phase}: nothing moves between its samples");
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let still = shapes(0.0, false);
+        for (phase, glide) in [(0.4, true), (0.9, true), (0.5, false)] {
+            assert!(shapes(phase, glide) == still, "phase {phase}, glide {glide}");
+        }
     }
 
     #[test]

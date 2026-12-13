@@ -3,7 +3,9 @@
 
 use super::theme::{self, with_alpha, Palette};
 use super::widgets;
-use crate::metrics::Series;
+use super::graph_map;
+use crate::metrics::{SampleStamps, Series};
+use std::sync::Arc;
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Layout, Rect, Sense, Stroke};
 use super::widgets::ScrollArea029 as _;
 use std::collections::BTreeMap;
@@ -53,13 +55,29 @@ impl Col {
     }
 }
 
-/// A trend line drawn in a cell (84 x 24), scaled from 0 to the series' maximum.
+/// A trend line drawn in a cell (84 x 24), scaled from 0 to the series' maximum (at least 1).
 #[derive(Clone, Debug)]
 pub struct Spark {
     pub values: Vec<f32>,
     pub color: Color32,
     /// Area fill under the line.
     pub fill: bool,
+    /// When the values were taken, newest value at the newest stamp (#242): places them by time
+    /// and fits their time span to the cell. Without, one value per step across the cell.
+    pub times: Option<Arc<SampleStamps>>,
+}
+
+impl Spark {
+    /// Draws the trend into `area`.
+    pub fn draw(&self, p: &egui::Painter, area: Rect) {
+        let mut series = Series::new(self.values.len().max(2));
+        for v in &self.values {
+            series.push(*v);
+        }
+        let hi = graph_map::peak(&series.values, 1.0);
+        let clock = self.times.as_deref().and_then(SampleStamps::clock);
+        widgets::sparkline_fitted(p, area, &[(&series, self.color, (0.0, hi))], if self.fill { 0.15 } else { 0.0 }, clock);
+    }
 }
 
 /// One cell's content.
@@ -131,7 +149,12 @@ impl Cell {
         self
     }
     pub fn spark(mut self, values: Vec<f32>, color: Color32, fill: bool) -> Self {
-        self.spark = Some(Spark { values, color, fill });
+        self.spark = Some(Spark { values, color, fill, times: None });
+        self
+    }
+    /// [`Cell::spark`] of values taken at `times` (the newest value at the newest stamp).
+    pub fn spark_timed(mut self, values: Vec<f32>, color: Color32, fill: bool, times: Arc<SampleStamps>) -> Self {
+        self.spark = Some(Spark { values, color, fill, times: Some(times) });
         self
     }
 }
@@ -706,12 +729,7 @@ pub fn show_with_menu(
                                 let mut x = r.left() + 10.0;
                                 if let Some(s) = &content.spark {
                                     let area = Rect::from_min_size(pos2(x, mid - 12.0), vec2(84.0, 24.0));
-                                    let mut series = Series::new(s.values.len().max(2));
-                                    for v in &s.values {
-                                        series.push(*v);
-                                    }
-                                    let hi = s.values.iter().cloned().fold(1.0_f32, f32::max);
-                                    widgets::sparkline_static(&p.with_clip_rect(r), area, &[(&series, s.color, (0.0, hi))], if s.fill { 0.15 } else { 0.0 });
+                                    s.draw(&p.with_clip_rect(r), area);
                                     return;
                                 }
                                 if let Some(d) = content.dot {

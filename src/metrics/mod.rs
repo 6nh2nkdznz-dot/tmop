@@ -48,7 +48,7 @@ mod nvml;
 pub mod mac_parse;
 /// The written rules of the time and rate core, checked by property tests (#241).
 #[cfg(test)]
-mod props;
+pub(crate) mod props;
 pub mod sample_time;
 
 #[cfg_attr(windows, path = "win.rs")]
@@ -486,6 +486,22 @@ impl Snapshot {
     /// Whether network figures should show; see [`Snapshot::disk_known`].
     pub fn net_known(&self) -> bool {
         self.seq == 0 || self.network.available
+    }
+
+    /// Rounds the rates the history keeps as `f32` (network and disk throughput) to that
+    /// precision, so a figure printed from the snapshot is the number its graph draws and its
+    /// hover readout prints (#242, rule 31 in [`crate::ui::graph_map`]). A rate on the edge between
+    /// two printed figures could otherwise read "197 B/s" in a card and "198 B/s" under the
+    /// pointer at the same sample. Seven significant digits stay.
+    pub fn round_rates_as_stored(&mut self) {
+        let round = |v: &mut f64| *v = *v as f32 as f64;
+        for v in [&mut self.network.rx_bps, &mut self.network.tx_bps, &mut self.disk.read_bps, &mut self.disk.write_bps] {
+            round(v);
+        }
+        for d in &mut self.disk.drives {
+            round(&mut d.read_bps);
+            round(&mut d.write_bps);
+        }
     }
 }
 
@@ -982,10 +998,35 @@ fn sample_secs(epoch: Duration, now: Duration) -> f64 {
     now.saturating_sub(epoch).as_secs_f64()
 }
 
+/// Where the sampler's samples come from: the system's [`Collector`] and the sample clock, or
+/// fixed readings and times in a test of the whole chain (#242).
+pub(crate) trait Source {
+    /// The time on the sample clock ([`sample_time::now`]).
+    fn now(&mut self) -> Duration;
+    fn collect(&mut self) -> (Snapshot, Vec<ProcessRow>);
+}
+
+/// The system, read live.
+struct Live(Collector);
+
+impl Source for Live {
+    fn now(&mut self) -> Duration {
+        sample_time::now()
+    }
+    fn collect(&mut self) -> (Snapshot, Vec<ProcessRow>) {
+        self.0.collect()
+    }
+}
+
 impl Sampler {
     /// Starts the background sampler. `on_sample` runs on the sampler thread after each publication
     /// (repaint hook, alerts) with the sample and the process list that were published.
     pub fn start(interval: Option<Duration>, history_len: usize, on_sample: impl Fn(&Snapshot, &[ProcessRow]) + Send + 'static) -> Self {
+        Self::start_with(interval, history_len, || Live(Collector::new()), on_sample)
+    }
+
+    /// [`Sampler::start`] reading from the source `make` builds on the sampler thread.
+    pub(crate) fn start_with<S: Source>(interval: Option<Duration>, history_len: usize, make: impl FnOnce() -> S + Send + 'static, on_sample: impl Fn(&Snapshot, &[ProcessRow]) + Send + 'static) -> Self {
         let shared = Arc::new(Mutex::new(Shared {
             latest: Arc::new(Snapshot::default()),
             history: Arc::new(History::new(history_len)),
@@ -1004,7 +1045,7 @@ impl Sampler {
             std::thread::Builder::new()
                 .name("tmop-sampler".into())
                 .spawn(move || {
-                    let mut collector = Collector::new();
+                    let mut source = make();
                     // The package readings the "Power (est.)" column learns the idle level from.
                     let mut power_split = crate::process::power::PowerSplit::default();
                     // None before the first sample. Not "now minus an hour": an Instant cannot go back
@@ -1013,7 +1054,7 @@ impl Sampler {
                     // The history's clock (#201): seconds since the thread started, on a clock
                     // that counts suspended time (#250), so a sleep is a gap of its real length.
                     // When the next sample is due stays on `Instant`, the clock the wait runs on.
-                    let epoch = sample_time::now();
+                    let epoch = source.now();
                     // The rates' clock, for `Snapshot::rate_secs`.
                     let rate_epoch = Instant::now();
                     let since_last = |last: Option<Instant>| last.map_or(Duration::MAX, |t| t.elapsed());
@@ -1029,11 +1070,13 @@ impl Sampler {
                         {
                             let taken = Instant::now();
                             last = Some(taken);
-                            let at = sample_secs(epoch, sample_time::now());
-                            let (mut snap, mut procs) = cost::time(cost::Part::Collect, || collector.collect());
+                            let at = sample_secs(epoch, source.now());
+                            let (mut snap, mut procs) = cost::time(cost::Part::Collect, || source.collect());
                             snap.rate_secs = taken.duration_since(rate_epoch).as_secs_f64();
                             // Invariant: CPU% normalisers divide by it.
                             snap.cpu.logical_count = snap.cpu.logical_count.max(1);
+                            // Printed figures are the numbers the graphs draw (#242).
+                            snap.round_rates_as_stored();
                             // The "Power (est.)" column (#226): arithmetic on this sample's figures.
                             snap.cpu.power_idle_w = power_split.attribute(&mut procs, snap.cpu.power.as_ref().map(|p| p.watts), snap.cpu.total_pct);
                             let (snap, procs) = (Arc::new(snap), Arc::new(procs));
@@ -1138,6 +1181,25 @@ mod tests {
             let gone = (0..200).any(|_| matches!(rx.recv_timeout(Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)));
             assert!(gone, "{interval:?}: the thread ended");
         }
+    }
+
+    /// Regression (#242, rule 31, found by `a_rate_prints_as_its_graph_draws_it`): the history
+    /// keeps rates as `f32`, the snapshot had them as `f64`. A network rate of 197.4999959 B/s
+    /// printed "197 B/s" in the Performance card while its graph held 197.5 and the hover
+    /// readout at that sample printed "198 B/s". The sampler now publishes the rate as stored.
+    #[test]
+    fn a_rate_on_the_edge_prints_as_its_graph_draws_it() {
+        use crate::process::format_rate;
+        let mut snap = Snapshot::default();
+        snap.network.rx_bps = 197.49999586009085;
+        snap.disk.drives.push(DiskDrive { read_bps: 197.49999586009085, ..Default::default() });
+        assert_eq!((format_rate(snap.network.rx_bps), format_rate(snap.network.rx_bps as f32 as f64)), ("197 B/s".into(), "198 B/s".into()), "the case");
+        snap.round_rates_as_stored();
+        let mut h = History::new(4);
+        h.push(&snap);
+        assert_eq!(format_rate(snap.network.rx_bps), format_rate(h.net_rx.last() as f64));
+        assert_eq!(snap.network.rx_bps, h.net_rx.last() as f64);
+        assert_eq!(snap.disk.drives[0].read_bps, h.disk_drives[0].1.read.last() as f64);
     }
 
     #[test]
