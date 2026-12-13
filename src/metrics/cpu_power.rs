@@ -37,7 +37,7 @@ pub struct EnergyReading {
     /// The counter, in joules.
     pub joules: f64,
     /// When it was read, in seconds on the counter's own clock (Windows: the meter's time; Linux:
-    /// the collector's monotonic clock).
+    /// [`super::sample_time`], which counts suspended time).
     pub secs: f64,
     /// Where the counter wraps to 0, in joules; `None` when it does not (in practice).
     pub range: Option<f64>,

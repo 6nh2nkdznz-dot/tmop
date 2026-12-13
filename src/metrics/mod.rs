@@ -49,6 +49,7 @@ pub mod mac_parse;
 /// The written rules of the time and rate core, checked by property tests (#241).
 #[cfg(test)]
 mod props;
+pub mod sample_time;
 
 #[cfg_attr(windows, path = "win.rs")]
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
@@ -970,6 +971,12 @@ fn sampler_wait(interval_ms: u64, since_last: Duration) -> Duration {
     }
 }
 
+/// A sample's time on the history's clock: seconds since the sampler started at `epoch`, both
+/// read from [`sample_time::now`], which counts suspended time (#250).
+fn sample_secs(epoch: Duration, now: Duration) -> f64 {
+    now.saturating_sub(epoch).as_secs_f64()
+}
+
 impl Sampler {
     /// Starts the background sampler. `on_sample` runs on the sampler thread after each publication
     /// (repaint hook, alerts) with the sample and the process list that were published.
@@ -998,8 +1005,10 @@ impl Sampler {
                     // None before the first sample. Not "now minus an hour": an Instant cannot go back
                     // before the boot on some platforms, and that would panic in the first hour.
                     let mut last: Option<Instant> = None;
-                    // The history's clock (#201): seconds since the thread started.
-                    let epoch = Instant::now();
+                    // The history's clock (#201): seconds since the thread started, on a clock
+                    // that counts suspended time (#250), so a sleep is a gap of its real length.
+                    // When the next sample is due stays on `Instant`, the clock the wait runs on.
+                    let epoch = sample_time::now();
                     let since_last = |last: Option<Instant>| last.map_or(Duration::MAX, |t| t.elapsed());
                     while !stop.load(Ordering::Relaxed) {
                         let ms = interval_ms.load(Ordering::Relaxed);
@@ -1011,8 +1020,8 @@ impl Sampler {
                             continue;
                         }
                         {
-                            let at = Instant::now();
-                            last = Some(at);
+                            last = Some(Instant::now());
+                            let at = sample_secs(epoch, sample_time::now());
                             let (mut snap, mut procs) = cost::time(cost::Part::Collect, || collector.collect());
                             // Invariant: CPU% normalisers divide by it.
                             snap.cpu.logical_count = snap.cpu.logical_count.max(1);
@@ -1022,7 +1031,7 @@ impl Sampler {
                             if let Ok(mut g) = shared.lock() {
                                 // Copy-on-write: clones only if a frame still holds the old one.
                                 let interval = (ms > 0).then(|| Duration::from_millis(ms));
-                                Arc::make_mut(&mut g.history).push_at(&snap, at.duration_since(epoch).as_secs_f64(), interval);
+                                Arc::make_mut(&mut g.history).push_at(&snap, at, interval);
                                 g.latest = snap.clone();
                                 g.processes = procs.clone();
                             }

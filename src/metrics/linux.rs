@@ -168,8 +168,10 @@ pub struct Collector {
     /// empty where powercap is root-only (the default since 2020) or missing.
     rapl: Option<Vec<super::cpu_power::PowercapZone>>,
     rapl_meter: super::cpu_power::EnergyMeter,
-    /// The clock the energy readings are timed by.
-    epoch: Instant,
+    /// The clock the energy readings are timed by: one that counts suspended time (#250), so a
+    /// sleep between two readings is a span over the meter's 60 s limit and gives no value, while
+    /// the counter may have kept counting through it (suspend to idle).
+    epoch: Duration,
     /// Major faults (`pgmajfault`), for their rate.
     majfault: super::faults::CounterRate,
 }
@@ -212,7 +214,7 @@ impl Collector {
             procs: Enumerator::new(),
             rapl: None,
             rapl_meter: Default::default(),
-            epoch: Instant::now(),
+            epoch: super::sample_time::now(),
             majfault: Default::default(),
         }
     }
@@ -323,7 +325,7 @@ impl Collector {
         if zones.is_empty() {
             return;
         }
-        let readings = powercap_readings(zones, self.epoch.elapsed().as_secs_f64());
+        let readings = powercap_readings(zones, super::sample_time::now().saturating_sub(self.epoch).as_secs_f64());
         snap.cpu.power = self.rapl_meter.update(&readings).map(|(watts, packages)| CpuPower { watts, packages, source: SOURCE_POWERCAP });
     }
 
