@@ -1,0 +1,100 @@
+# Testing
+
+## Kinds of tests
+
+- **Pure unit tests.** Small `#[cfg(test)] mod tests` blocks at the bottom of the source file they
+  test, for formatting, unit conversion, rate and percentage maths, settings and so on (for
+  example `src/alerts.rs`, `src/settings.rs`, `src/metrics/cost.rs`). Most of the suite is this.
+- **Parser tests on captured output.** The text a system tool or file produces is pasted into the
+  test as a string and parsed, so no real system is needed (for example `src/metrics/mac_parse.rs`,
+  `src/metrics/procfs.rs`, `src/pro/plist.rs`, `src/pro/drivers/linux.rs`, `src/process/netio.rs`).
+- **Headless UI and graph tests.** They build an `egui::Context` without a window, run a frame and
+  check what was drawn or what state changed (for example in `src/ui/kit.rs`, `src/ui/hardware.rs`,
+  `src/ui/drivers_page.rs`, `src/ui/diskspace_page.rs`). Nothing is shown on screen.
+- **Live tests.** They use the real machine: the real file system, processes, services, a Docker
+  engine. The Docker suites are in `tests/docker_*.rs` (shared helpers in `tests/common/`); they
+  skip (and pass) when no engine answers. `tests/cli.rs` and `tests/dump_pipe.rs` run the built
+  program. Some live tests are OS-specific (`tests/startup_toggle_linux.rs`, `src/tray/win.rs`).
+- **CI-only tests.** Some tests need something a laptop does not have and only do real work on
+  the CI runner: the X11 window-owner test needs an X server (`TMOP_TEST_X11_DISPLAY`), the delete
+  and Trash tests need root and bind mounts (`TMOP_TEST_REQUIRE_MOUNT`), the service-control test
+  needs root and systemd. Without that they skip. The Linux CI job runs the root ones a second
+  time under `sudo`.
+- **Smoke steps.** The Linux CI job also starts the built program with `--screenshot` once on a
+  headless Wayland compositor (weston) and once on Xvfb (X11), and fails if the window does not
+  open (`.github/workflows/ci.yml`). They are not cargo tests and are not part of the coverage
+  figures.
+- `install.sh` end to end: `packaging/linux/test-install.sh`, run from CI.
+
+## Running them
+
+```sh
+cargo test --locked                # everything for this OS
+cargo test --locked --lib          # unit tests only, no Docker needed
+cargo test --locked metrics::      # a single module
+```
+
+Code under `#[cfg(windows)]`, `#[cfg(target_os = "linux")]` or `#[cfg(target_os = "macos")]` only
+compiles, and so only runs, on that OS.
+
+## Measuring coverage
+
+CI measures it (`.github/workflows/coverage.yml`): the same tests as `cargo test --locked`, on
+Windows and Linux, on pushes to main and on pull requests that touch code. It is report only: it
+has no target and never fails a pull request. The job summary has line coverage per module, and
+the lcov and HTML reports are attached as an artifact (`coverage-Windows`, `coverage-Linux`).
+The tests that need root (see above) are not part of the coverage run.
+
+Locally (needs `cargo install cargo-llvm-cov --locked` and `rustup component add llvm-tools-preview`):
+
+```sh
+cargo llvm-cov --locked --html --open                     # run the tests, open the HTML report
+cargo llvm-cov --locked --lcov --output-path lcov.info    # lcov file
+pwsh scripts/coverage-summary.ps1 -Lcov lcov.info         # the per-module table CI shows
+```
+
+Numbers are per OS and must not be added together: a line behind `#[cfg(windows)]` is only
+counted on Windows.
+
+## Baseline
+
+There is no coverage target yet. These are the starting figures, line coverage from the first CI
+run (2026-12-13, commit `4307061`).
+
+
+| Module | Windows | Linux |
+|---|--:|--:|
+| src/docker/ | 56.2 % | 72.8 % |
+| src/engine/ | 70.4 % | 89.0 % |
+| src/fonts/ | 91.7 % | 97.8 % |
+| src/metrics/ | 89.2 % | 92.8 % |
+| src/platform/ | 85.0 % | 76.4 % |
+| src/pro/ | 87.4 % | 86.9 % |
+| src/process/ | 92.2 % | 92.4 % |
+| src/terminal/ | 95.4 % | 95.4 % |
+| src/tray/ | 79.7 % | 94.3 % |
+| src/ui/ | 42.4 % | 42.6 % |
+| src/alerts.rs | 95.3 % | 95.3 % |
+| src/cli.rs | 86.8 % | 99.2 % |
+| src/fonts.rs | 97.7 % | 99.4 % |
+| src/icon.rs | 75.4 % | 75.4 % |
+| src/launch.rs | 95.5 % | 98.4 % |
+| src/lowpower.rs | 99.3 % | 99.3 % |
+| src/main.rs | 13.6 % | 43.9 % |
+| src/palette.rs | 94.9 % | 94.9 % |
+| src/screensaver.rs | 100.0 % | 100.0 % |
+| src/settings.rs | 92.0 % | 92.0 % |
+| src/shot.rs | 70.5 % | 70.1 % |
+| src/skin.rs | 87.9 % | 88.4 % |
+| src/startup.rs | 67.8 % | 72.7 % |
+| src/taskmgr.rs | 57.8 % | 47.3 % |
+| src/update.rs | 75.8 % | 82.2 % |
+| **Total** | **64.7 %** | **66.9 %** |
+
+Lines are lines the compiler produced code for (`DA` records in the lcov file); `cargo llvm-cov`'s
+own line total differs by a few tenths of a percent. Why the OSes differ: the Windows runner has
+no Docker engine, so the live Docker tests skip there (`src/docker/`); `src/engine/`,
+`src/tray/` and `src/taskmgr.rs` have large Windows-only or Linux-only parts; `src/ui/` is about
+42 % on both. The three large modules with the lowest coverage are `src/ui/` (about 23,000
+lines), `src/docker/` (4,100 lines; 56 % on Windows, 73 % on Linux) and, on Windows,
+`src/engine/` (70 %).

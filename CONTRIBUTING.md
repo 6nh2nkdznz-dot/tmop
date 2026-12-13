@@ -37,6 +37,7 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
+- How the tests are organised, how to run them and measure coverage: [TESTING.md](TESTING.md).
 - Keep a pull request to one change, and say what it does and why.
 - TMOP runs on Windows, Linux and macOS. Where a system can't provide something, TMOP hides it
   instead of showing zeros; please keep to that.
