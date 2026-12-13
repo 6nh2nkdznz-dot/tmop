@@ -185,6 +185,34 @@ proptest! {
         }
     }
 
+    /// Rule 25, the glide, worked out without `glide_offset`: gliding, the newest sample enters one
+    /// update beyond the right edge at phase 0 and reaches the edge as the phase reaches 1; still,
+    /// the trace moves left by the phase. Either way a later phase never moves a point right.
+    #[test]
+    fn the_glide_scrolls_the_newest_in_from_the_right(samples in prop::collection::vec(sample(), 1..40), v in view(), a in 0.0..=1.0f32, b in 0.0..=1.0f32) {
+        let h = history(&samples, 64);
+        let series = &h.cpu.values;
+        let n = series.len();
+        let (lo, hi) = (a.min(b), a.max(b));
+        let place = |phase: f32| -> Vec<f32> {
+            let w = View { phase, ..v };
+            raw_runs_of(series, &w.at(h.sample_clock(), n), f32::NEG_INFINITY, |x| x).into_iter().flatten().map(|p| p.x).collect()
+        };
+        let (early, late) = (place(lo), place(hi));
+        prop_assert_eq!(early.len(), late.len());
+        for (e, l) in early.iter().zip(&late) {
+            prop_assert!(*l <= *e + 1e-3 * (1.0 + e.abs()), "rule 25: phase {} put a point at {}, phase {} at {}", hi, l, lo, e);
+        }
+        // The newest sample, where it has a reading: within the live part the axis is p px per update.
+        if let (Some(&x), false) = (late.first(), series[n - 1].is_nan()) {
+            let r = v.rect.right();
+            let want = if v.glide && n >= 2 { r + v.p * (1.0 - hi) } else { r - v.p * hi };
+            if v.p * hi <= v.rect.width() / v.regions as f32 {
+                prop_assert!(close(x, want, 1e-4), "rule 25: the newest at {} instead of {} (glide {}, phase {})", x, want, v.glide, hi);
+            }
+        }
+    }
+
     /// Rule 24, metamorphic: a sample's x depends on its own time, not on how many samples lie
     /// between it and the newest. Leaving samples out of the history moves none of the others.
     #[test]
