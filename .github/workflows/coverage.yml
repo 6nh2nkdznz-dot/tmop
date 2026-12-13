@@ -61,9 +61,9 @@ jobs:
           echo "TMOP_TEST_X11_DISPLAY=:99" >> "$GITHUB_ENV"
 
       # The same run as `cargo test --locked` in the CI workflow (default features, all targets),
-      # instrumented. --no-fail-fast and --ignore-run-fail: a failing test still gives a report.
+      # instrumented. --ignore-run-fail: a failing test still gives a report.
       - name: Test with coverage
-        run: cargo llvm-cov --locked --no-report --no-fail-fast --ignore-run-fail
+        run: cargo llvm-cov --locked --no-report --ignore-run-fail
 
       - name: Reports
         run: |
