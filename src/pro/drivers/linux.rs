@@ -801,8 +801,15 @@ CanStop=yes
                 let euid = unsafe { libc::geteuid() };
                 let reachable = user_manager_reachable(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), euid, &|p| std::fs::metadata(p).ok().map(|m| m.uid()));
                 let users = s.iter().filter(|x| x.is_user_unit()).count();
-                eprintln!("lists_live_services_and_modules: {} system units, {users} user units (user manager reachable: {reachable})", s.len() - users);
+                // Straight to stderr, which the test harness does not capture, so CI logs show it.
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "lists_live_services_and_modules: {} system units, {users} user units (user manager reachable: {reachable})", s.len() - users);
                 assert!(reachable || users == 0, "user units without a user manager");
+                // A user manager always has unit files (`/usr/lib/systemd/user`): on a CI runner
+                // with one, the user list must have come through.
+                if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+                    assert!(!reachable || users > 0, "a reachable user manager listed no units");
+                }
             }
             Err(e) => assert!(!std::path::Path::new("/run/systemd/system").is_dir(), "systemd is running but: {e}"),
         }
