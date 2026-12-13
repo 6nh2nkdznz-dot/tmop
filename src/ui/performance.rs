@@ -808,8 +808,8 @@ impl App {
                     facts.extend(s.thermal.gpu.iter().map(|g| (g.label.clone(), self.temp(g.c))));
                     facts.extend(s.thermal.zones.iter().map(|(z, c)| (z.clone(), self.temp(*c))));
                     // The drives' own readings are listed too but, like a GPU's hot spot, neither
-                    // count toward the hottest figure nor set off the temperature alert: an SSD
-                    // controller runs far hotter than a CPU limit means.
+                    // count toward the hottest figure nor set off the temperature alert: a drive has
+                    // limits of its own, which colour its figure.
                     let mut tints = vec![None; facts.len()];
                     for (label, value, level) in drive_temps {
                         facts.push((label, value));

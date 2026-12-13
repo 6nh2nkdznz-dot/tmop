@@ -83,7 +83,7 @@ curl -fsSL https://tekikaito.github.io/tmop/install.sh | sh
 - **Take a table with you:** right-click a column header and choose *Copy table as CSV* or *Save
   table as CSV…*. You get the visible columns in their current order and the rows as filtered and
   sorted, ready for a spreadsheet or a bug report.
-- **Get told when something runs hot:** in *Settings → Alerts* TMOP sends a desktop notification when CPU usage, memory usage or the temperature stays above a limit you set for a while, naming the busiest process. All three are off by default, they also work while the window is minimized, and the temperature alert appears only where TMOP can read a temperature. It watches the hottest reading of the CPU, the board sensors and the graphics card's own temperature, and the notification names it ("Hottest: GPU 92°C (WDDM)"). A graphics card's hot spot and memory temperatures are shown but not watched: they run well above the card's own temperature in normal use.
+- **Get told when something runs hot:** in *Settings → Alerts* TMOP sends a desktop notification when CPU usage, memory usage or the temperature stays above a limit you set for a while, naming the busiest process. All three are off by default, they also work while the window is minimized, and the temperature alert appears only where TMOP can read a temperature. It watches the hottest reading of the CPU, the board sensors and the graphics card's own temperature, and the notification names it ("Hottest: GPU 92°C (WDDM)"). A graphics card's hot spot and memory temperatures are shown but not watched: they run well above the card's own temperature in normal use. Drive temperatures (*Performance → Disk*) are shown but not watched either: a drive has limits of its own, and its figure turns orange and red at them.
 - **Manage your Docker containers:** a *Docker* page shows your containers, images and volumes, with logs, stats and files; you can start, stop and remove them. On Windows it works with Docker Desktop or with TMOP's own engine, which you set up on the page's *Engine* tab (it needs WSL 2; without Docker installed, first switch on *Settings → Other options → Show the Docker page*). On Linux and macOS it uses the Docker you already run (Docker Engine, rootless Docker, Podman, Docker Desktop, Colima or OrbStack); its *Local Docker* tab shows which one TMOP found and how to start it.
 
 ## Privacy
@@ -478,8 +478,11 @@ command also expects the fork's GitHub Pages site with `install.sh`).
   10 s, a hard disk at most once a minute and only while it is reading or writing anyway, so TMOP
   never wakes a hard disk or keeps it from spinning down. The figure turns orange at the drive's
   own warning temperature and red at its critical one, where the drive reports them; it is shown,
-  not watched (it does not set off the temperature alert), as an SSD controller runs far hotter
-  than a processor limit means. On Linux these sensors are no longer also listed as board sensors.
+  not watched (it does not count toward the hottest reading or set off the temperature alert):
+  a drive has its own limits, which colour it, and they are not a processor's. On Linux these
+  sensors are no longer also listed as board sensors, except on a system with no other
+  temperature reading at all (some virtual machines): there the NVMe drive's sensors still are,
+  as before, and are what the Thermals headline and the temperature alert watch.
 - **CPU package power:** on Windows 11 TMOP reads the energy meter Windows' own processor driver
   keeps (the counter set *Energy Meter*, RAPL), without administrator rights or extra programs. Where
   Windows has none, it uses HWiNFO's *CPU Package Power* when HWiNFO runs with *Shared Memory
