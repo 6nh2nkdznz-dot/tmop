@@ -62,6 +62,12 @@
 //!     have a gap wherever the history had one between two taken samples (never bridging a
 //!     pause), none between two samples taken one after the other unless the history has one,
 //!     and none where a single frame came too late at a steady interval.
+//! 23. Sample times include the time the machine was suspended ([`super::sample_time`]): a sleep
+//!     between two samples is a gap of its real length, in the history and in the UI's stamps,
+//!     never a sample on time. Rates of counters that only move while the machine is awake are
+//!     timed by `Instant` (on Linux and macOS the time awake, on Windows the whole time: either
+//!     way no spike); the CPU package power, whose counter may run on through a sleep, is timed
+//!     by the sample clock, so a sleep is a span over its 60 s limit and gives no value (rule 14).
 //!
 //! **Inputs left out, and why** (each is noted at its generator): a monotonic clock does not run
 //! backwards and does not give NaN, so sample times and the hard-fault clock only move forward;
@@ -574,7 +580,7 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------------------------
-// History, stamps and gaps (rules 16-22)
+// History, stamps and gaps (rules 16-23)
 
 /// A float that may be anything a reading could carry, NaN and infinities included.
 fn any_value() -> impl Strategy<Value = f32> {
@@ -754,7 +760,7 @@ proptest! {
         let mut ivs: Vec<Option<Duration>> = Vec::new();
         for (i, (p, take, cap)) in pushes.iter().enumerate() {
             // Constrained: here two samples are never at the same instant. The sampler stamps
-            // each one with `Instant::now()` (sub-microsecond) before a collect that takes
+            // each one with `sample_time::now()` (sub-microsecond) before a collect that takes
             // milliseconds. `SampleStamps::take` finds the samples between two taken ones by their
             // time, so a skipped sample at exactly the time of the one taken before would have its
             // gap overlooked; harmless (a zero-length gap) and unreachable.
@@ -799,6 +805,50 @@ proptest! {
             prop_assert_eq!(ts, want, "only the oldest dropped");
         }
     }
+
+    /// Rule 23 at the seam: two samples whose readings of the sample clock lie one interval plus
+    /// a sleep apart (the time on the clock since boot anything) are a gap of that length, in the
+    /// history and in the stamps beside it, though they were taken one after the other.
+    #[test]
+    fn a_sleep_between_two_samples_is_a_gap_of_its_length(
+        boot_s in 0..10_000_000u64,
+        iv_ms in prop_oneof![Just(1000u64), Just(500), 50..10_000u64],
+        sleep_s in prop_oneof![Just(8 * 3600u64), 30..172_800u64],
+    ) {
+        let iv = Duration::from_millis(iv_ms);
+        let epoch = Duration::from_secs(boot_s);
+        let before = epoch + iv;
+        let after = before + iv + Duration::from_secs(sleep_s);
+        prop_assume!(sleep_s as f64 > iv.as_secs_f64() + 0.25, "a sleep longer than a late sample may be");
+        let (mut h, mut s) = (History::new(64), SampleStamps::default());
+        for (seq, at) in [(1, before), (2, after)] {
+            h.push_at(&Snapshot::default(), super::sample_secs(epoch, at), Some(iv));
+            prop_assert!(s.take(&h, seq, 64));
+        }
+        prop_assert!(h.times[1].gap, "the first sample after the sleep comes after a gap");
+        prop_assert!(s.times[1].gap, "the UI's rings do not bridge it either");
+        let real = (after - before).as_secs_f64();
+        let c = h.sample_clock().expect("a clock");
+        prop_assert!(close(c.secs(1), real, 1e-9), "the sleep keeps its real length: {} s for {} s", c.secs(1), real);
+    }
+}
+
+/// Rule 23, the case of #250: a laptop sampling every second sleeps for eight hours.
+#[test]
+fn eight_hours_of_sleep_are_a_gap_not_a_sample_on_time() {
+    let iv = Some(Duration::from_secs(1));
+    let epoch = Duration::from_secs(5_000);
+    let (mut h, mut s) = (History::new(16), SampleStamps::default());
+    let times = [epoch + Duration::from_secs(10), epoch + Duration::from_secs(11), epoch + Duration::from_secs(11 + 8 * 3600 + 1), epoch + Duration::from_secs(11 + 8 * 3600 + 2)];
+    for (seq, at) in (1..).zip(times) {
+        h.push_at(&Snapshot::default(), super::sample_secs(epoch, at), iv);
+        assert!(s.take(&h, seq, 16));
+    }
+    let gaps = |t: &VecDeque<Stamp>| t.iter().map(|x| x.gap).collect::<Vec<_>>();
+    assert_eq!(gaps(&h.times), [false, false, true, false]);
+    assert_eq!(gaps(&s.times), [false, false, true, false], "no line drawn across the sleep");
+    let c = h.sample_clock().expect("a clock");
+    assert_eq!(c.secs(2) - c.secs(1), 8.0 * 3600.0 + 1.0, "the time axis holds the eight hours");
 }
 
 proptest! {

@@ -9,11 +9,11 @@
 //! notification. [`hook`] is the thin shell the sampler thread calls; [`send`] shows the
 //! notification through [`crate::platform::notify`].
 
-use crate::metrics::{Hottest, Snapshot};
+use crate::metrics::{sample_time, Hottest, Snapshot};
 use crate::process::{format_bytes, ProcessRow};
 use crate::settings::Alerts;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How far below the limit a value must fall before the alert can fire again (percentage points).
 pub const MARGIN_PCT: f32 = 5.0;
@@ -282,11 +282,15 @@ pub fn failure() -> Option<String> {
 /// The sampler's per-sample hook: evaluates the alerts on the sampler thread, so they work with
 /// the window minimized, and sends each notification from a thread of its own.
 pub fn hook(cfg: Arc<Mutex<Config>>) -> impl Fn(&Snapshot, &[ProcessRow]) + Send + 'static {
-    let start = Instant::now();
+    // Sample times on the clock that counts suspended time (#250): a stretch above the limit
+    // before a sleep and one after it are more than MAX_GAP apart, so they never add up to the
+    // hold time, as with a pause.
+    let start = sample_time::now();
     let monitor = Mutex::new(Monitor::default());
     move |snap, rows| {
         let cfg = *cfg.lock().unwrap_or_else(|e| e.into_inner());
-        let notices = monitor.lock().unwrap_or_else(|e| e.into_inner()).observe(start.elapsed(), &cfg, snap, rows);
+        let now = sample_time::now().saturating_sub(start);
+        let notices = monitor.lock().unwrap_or_else(|e| e.into_inner()).observe(now, &cfg, snap, rows);
         for n in notices {
             std::thread::spawn(move || send(&n.title, &n.body));
         }
