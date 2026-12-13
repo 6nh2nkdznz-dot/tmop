@@ -52,7 +52,9 @@
 //! 41. The health verdict speaks only of the inputs it has: a resource without a reading has no
 //!     level, and when one is missing the verdict that nothing is under pressure names what it
 //!     covers ("Memory and CPU look good.") instead of "Everything looks good.", and says which
-//!     reading is missing. Checked in [`crate::ui::health`].
+//!     reading is missing. Before the second sample a missing CPU or disk reading is not yet
+//!     measured: the headline says the first readings are being taken. Checked in
+//!     [`crate::ui::health`].
 
 use std::fmt;
 

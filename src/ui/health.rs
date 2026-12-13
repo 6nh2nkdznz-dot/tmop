@@ -291,12 +291,27 @@ pub fn busiest_app(rows: &[ProcessRow]) -> Option<(String, f32)> {
 /// (#243, rule 41): with CPU and disk "Everything looks good."; without one of them the resources
 /// it did judge, and which has no reading. Memory is always read. (The GPU only marks its card and
 /// is never part of the verdict.)
-pub fn good_verdict(cpu: bool, disk: bool) -> (String, &'static str) {
+///
+/// `first`: the placeholder or the first sample, which cannot have a CPU share or a disk rate yet.
+/// A reading missing there is not yet measured, not unmeasurable: the headline says the first
+/// readings are being taken, so it does not read "Memory looks good." for one sample and change
+/// to "Everything looks good." with the second at every start.
+///
+/// Returns the headline, the part of it to highlight and the closing sentence.
+pub fn good_verdict(cpu: bool, disk: bool, first: bool) -> (String, &'static str, &'static str) {
+    if first && !(cpu && disk) {
+        let note = match (cpu, disk) {
+            (true, _) => "The disk is measured from the next sample on.",
+            (false, true) => "The CPU is measured from the next sample on.",
+            (false, false) => "The CPU and the disk are measured from the next sample on.",
+        };
+        return ("Taking the first readings.".into(), "", note);
+    }
     match (cpu, disk) {
-        (true, true) => ("Everything looks good.".into(), "No resource is under pressure."),
-        (true, false) => ("Memory and CPU look good.".into(), "The disk has no reading."),
-        (false, true) => ("Memory and disk look good.".into(), "The CPU has no reading."),
-        (false, false) => ("Memory looks good.".into(), "The CPU and the disk have no reading."),
+        (true, true) => ("Everything looks good.".into(), "good", "No resource is under pressure."),
+        (true, false) => ("Memory and CPU look good.".into(), "good", "The disk has no reading."),
+        (false, true) => ("Memory and disk look good.".into(), "good", "The CPU has no reading."),
+        (false, false) => ("Memory looks good.".into(), "good", "The CPU and the disk have no reading."),
     }
 }
 
@@ -330,8 +345,8 @@ pub fn health_with(snap: &Snapshot, busiest: Option<(String, f32)>, since: Optio
     let busy = busiest.as_ref().map(|(n, c)| format!("{n} is the busiest app right now ({c:.0}% CPU)."));
     let (headline, emphasis, detail) = match (level, which) {
         (Level::Good, _) => {
-            let (headline, note) = good_verdict(snap.cpu.total().value().is_some(), snap.disk.active().value().is_some());
-            (headline, "good", format!("{} {note}", busy.unwrap_or_default()).trim().to_string())
+            let (headline, emphasis, note) = good_verdict(snap.cpu.total().value().is_some(), snap.disk.active().value().is_some(), snap.seq <= 1);
+            (headline, emphasis, format!("{} {note}", busy.unwrap_or_default()).trim().to_string())
         }
         (Level::Elevated, 0) => ("Memory is getting full.".into(), "getting full", format!("{mem:.0}% of memory is in use. {}", busy.unwrap_or_default()).trim().to_string()),
         (Level::Critical, 0) => (
@@ -369,7 +384,8 @@ mod tests {
     const LONG: Lasting = Lasting { cpu: CRITICAL_AFTER, disk: CRITICAL_AFTER };
 
     fn snap(mem: f32, cpu: f32, disk: f32) -> Snapshot {
-        let mut s = Snapshot::default();
+        // A sample after the first: one taken after start could have every reading.
+        let mut s = Snapshot { seq: 5, ..Default::default() };
         s.memory.used_pct = mem;
         s.cpu.total_pct = Some(cpu);
         s.disk.active_pct = Some(disk);
@@ -540,6 +556,34 @@ mod tests {
         gap.disk.active_pct = None;
         assert_eq!(t.update(&gap, t0 + Duration::from_secs(20)).disk, Duration::from_secs(20));
         assert_eq!(t.update(&snap(10.0, 10.0, 99.0), t0 + Duration::from_secs(40)).disk, Duration::from_secs(40));
+    }
+
+    /// At every start the placeholder and the first sample have no CPU share and (on Linux and
+    /// macOS) no disk rate: not yet measured, not unmeasurable. The headline says the first
+    /// readings are being taken instead of "Memory looks good." for one sample (rule 41 still
+    /// holds: it claims nothing about CPU or disk), and the second sample gives the verdict.
+    #[test]
+    fn the_first_sample_does_not_rewrite_the_headline() {
+        let mut s = snap(40.0, 20.0, 5.0);
+        (s.cpu.total_pct, s.disk.active_pct) = (None, None);
+        for seq in [0, 1] {
+            s.seq = seq;
+            let h = health(&s, &[], None, LONG);
+            assert_eq!((h.level, h.headline.as_str(), h.detail.as_str()), (Level::Good, "Taking the first readings.", "The CPU and the disk are measured from the next sample on."), "seq {seq}");
+            assert!(!h.headline.contains("good"), "{}", h.headline);
+            assert!(h.headline.contains(h.emphasis));
+        }
+        // Windows' first sample has a disk reading from PDH, not yet a CPU share.
+        s.disk.active_pct = Some(5.0);
+        assert_eq!(health(&s, &[], None, LONG).detail, "The CPU is measured from the next sample on.");
+        // A first sample with every reading, or memory under pressure, gives the verdict at once.
+        s.cpu.total_pct = Some(20.0);
+        assert_eq!(health(&s, &[], None, LONG).headline, "Everything looks good.");
+        (s.cpu.total_pct, s.memory.used_pct) = (None, 95.0);
+        assert_eq!(health(&s, &[], None, LONG).headline, "Memory is almost full.");
+        // From the second sample on a missing reading cannot be measured: rule 41's wording.
+        (s.seq, s.memory.used_pct) = (2, 40.0);
+        assert_eq!(health(&s, &[], None, LONG).headline, "Memory and disk look good.");
     }
 
     #[test]
