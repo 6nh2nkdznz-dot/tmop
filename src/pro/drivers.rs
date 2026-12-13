@@ -1,6 +1,7 @@
 //! Drivers and services. Windows: kernel drivers and Win32 services from the Service Control
 //! Manager (`EnumServicesStatusExW` + `QueryServiceConfigW`), plus file version metadata of the
-//! driver images. Linux: systemd service units and the loaded kernel modules ([`linux`]).
+//! driver images. Linux: the service units of the system's and of the user's own systemd
+//! manager, and the loaded kernel modules ([`linux`]).
 //! macOS: launchd jobs and the loaded kernel extensions ([`macos`]). Services can be started,
 //! stopped and restarted ([`control`]); everything else is read-only.
 
@@ -41,6 +42,43 @@ pub struct Service {
     pub third_party: bool,
     /// How TMOP can start and stop it (not shown).
     pub control: control::Control,
+}
+
+impl Service {
+    /// A unit of the user's own systemd manager (`systemctl --user`).
+    pub fn is_user_unit(&self) -> bool {
+        matches!(self.control, control::Control::Systemd { user: true, .. })
+    }
+
+    /// Linux: "User" for a unit of the user's own manager, "System" for one of the system
+    /// manager. Empty for everything else.
+    pub fn scope(&self) -> &'static str {
+        match self.control {
+            control::Control::Systemd { user: true, .. } => "User",
+            control::Control::Systemd { user: false, .. } => "System",
+            _ => "",
+        }
+    }
+
+    /// What identifies the row in its list. A system and a user unit may share a name
+    /// (`dbus`), so a user unit's key is `user/<name>`, which no unit name can be (systemd
+    /// names have no `/`). Everything else is keyed by its name.
+    pub fn key(&self) -> String {
+        if self.is_user_unit() {
+            format!("user/{}", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+
+    /// The name as notes and dialogs say it: `dbus`, or `dbus (user)` for a user unit.
+    pub fn label(&self) -> String {
+        if self.is_user_unit() {
+            format!("{} (user)", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
 }
 
 /// What the Drivers page lists here, as its title.
@@ -356,6 +394,22 @@ mod tests {
     #[test]
     fn only_non_microsoft_companies_are_third_party() {
         assert!(third_party_company("Vendor") && !third_party_company("Microsoft Corporation") && !third_party_company(""));
+    }
+
+    /// A system and a user unit of the same name are different rows; other entries keep their
+    /// name as their key.
+    #[test]
+    fn keys_carry_the_scope() {
+        let unit = |user| Service { name: "dbus".into(), control: control::Control::Systemd { unit: "dbus.service".into(), user, can_start: true, can_stop: true }, ..Default::default() };
+        let (system, user) = (unit(false), unit(true));
+        assert_ne!(system.key(), user.key());
+        assert_eq!((system.key(), system.label(), system.scope()), ("dbus".to_string(), "dbus".to_string(), "System"));
+        assert_eq!((user.key(), user.label(), user.scope()), ("user/dbus".to_string(), "dbus (user)".to_string(), "User"));
+        assert!(user.is_user_unit() && !system.is_user_unit());
+        let win = Service { name: "Spooler".into(), control: control::Control::Scm { accepted: 1 }, ..Default::default() };
+        assert_eq!((win.key(), win.label(), win.scope()), ("Spooler".to_string(), "Spooler".to_string(), ""));
+        let job = Service { name: "com.example.agent".into(), control: control::Control::Launchd { label: "com.example.agent".into(), daemon: false, keep_alive: false }, ..Default::default() };
+        assert_eq!((job.key(), job.scope()), ("com.example.agent".to_string(), ""));
     }
 
     #[test]

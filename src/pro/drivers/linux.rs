@@ -1,5 +1,6 @@
 //! Linux: services are the systemd service units (`systemctl list-units` / `list-unit-files`
-//! as JSON, details from one `systemctl show`); drivers are the loaded kernel modules
+//! as JSON, details from one `systemctl show`) of the system manager and, when the user has one,
+//! of the user's own manager (`systemctl --user`); drivers are the loaded kernel modules
 //! (`/proc/modules` plus one batched `modinfo`). The parsers are pure and tested on every host.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
@@ -263,15 +264,16 @@ fn docs_sentence(docs: &str, fragment: &str) -> String {
     parts.join(" ")
 }
 
-/// The Services rows: the loaded units, plus installed unit files that are not loaded (not
-/// templates), with type, main PID, program and documentation from `systemctl show`.
-pub fn build_services(units: &[Unit], files: &[(String, String)], show: &[HashMap<String, String>]) -> Vec<Service> {
+/// The Services rows of one manager (`user`: the user's own), the loaded units plus installed
+/// unit files that are not loaded (not templates), with type, main PID, program and
+/// documentation from `systemctl show`. Names systemd would not accept are left out.
+pub fn build_services(units: &[Unit], files: &[(String, String)], show: &[HashMap<String, String>], user: bool) -> Vec<Service> {
     let details: HashMap<&str, &HashMap<String, String>> = show.iter().filter_map(|s| Some((s.get("Id")?.as_str(), s))).collect();
     let file_state: HashMap<&str, &str> = files.iter().map(|(u, s)| (u.as_str(), s.as_str())).collect();
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     let mut add = |unit: &str, load: &str, active: &str, sub: &str, description: &str| {
-        if !seen.insert(unit.to_string()) {
+        if !super::control::valid_unit_name(unit) || !seen.insert(unit.to_string()) {
             return;
         }
         let d = details.get(unit);
@@ -291,7 +293,7 @@ pub fn build_services(units: &[Unit], files: &[(String, String)], show: &[HashMa
             description: docs_sentence(f("Documentation"), fragment),
             // Units without details (unit files that are not loaded) are asked anyway: systemctl
             // loads them for the start and says so if it refuses.
-            control: Control::Systemd { unit: unit.to_string(), user: false, can_start: f("CanStart") != "no", can_stop: f("CanStop") != "no" },
+            control: Control::Systemd { unit: unit.to_string(), user, can_start: f("CanStart") != "no", can_stop: f("CanStop") != "no" },
             ..Default::default()
         });
     };
@@ -312,6 +314,26 @@ pub fn build_services(units: &[Unit], files: &[(String, String)], show: &[HashMa
     out
 }
 
+/// Whether the user's own systemd manager is there to ask, without asking it: `XDG_RUNTIME_DIR`
+/// is an absolute directory owned by the effective user that holds the manager's private socket
+/// (`systemd/private`) or the user bus (`bus`). That is not the case under `sudo` or `pkexec`
+/// (no runtime directory, or the calling user's), in most containers, over a plain `su` and on
+/// systems without logind sessions: then TMOP lists no user units and says nothing about it.
+/// `owner` gives the owner uid of a path that exists.
+pub fn user_manager_reachable(runtime_dir: Option<&std::ffi::OsStr>, euid: u32, owner: &dyn Fn(&std::path::Path) -> Option<u32>) -> bool {
+    // `has_root` is `is_absolute` on Linux, and lets the test run on every host.
+    let Some(dir) = runtime_dir.map(std::path::Path::new).filter(|d| d.has_root()) else { return false };
+    owner(dir) == Some(euid) && ["systemd/private", "bus"].iter().any(|s| owner(&dir.join(s)).is_some())
+}
+
+/// The rows of both managers: the system's, then the user's (each marked in its control), in
+/// the page's order. The same name may appear once in each.
+pub fn merge_scopes(mut system: Vec<Service>, user: Vec<Service>) -> Vec<Service> {
+    system.extend(user);
+    super::sort(&mut system);
+    system
+}
+
 #[cfg(target_os = "linux")]
 mod io {
     use super::*;
@@ -319,21 +341,29 @@ mod io {
     use std::time::Duration;
 
     const TIMEOUT: Duration = Duration::from_secs(15);
+    /// The user's manager answers fast or not at all; it must not hold up the system list.
+    const USER_TIMEOUT: Duration = Duration::from_secs(5);
     const SHOW_PROPS: &str = "Id,Type,MainPID,ExecStart,FragmentPath,Documentation,LoadState,ActiveState,SubState,Description,UnitFileState,CanStart,CanStop";
 
-    pub fn services() -> Result<Vec<Service>, String> {
-        // sd_booted(): systemd is PID 1 exactly when this directory exists.
-        if !std::path::Path::new("/run/systemd/system").is_dir() {
-            return Err("This system does not run systemd. TMOP lists services through systemctl.".into());
-        }
-        let show_all = || run_capture("systemctl", &["show", "--type=service", "--all", "--no-pager", "-p", SHOW_PROPS], TIMEOUT).map(|t| parse_show(&t));
+    /// The service rows of the system manager, or with `user` of the user's own manager
+    /// (`systemctl --user`, the same questions).
+    fn list(user: bool, timeout: Duration) -> Result<Vec<Service>, String> {
+        let ctl = |args: &[&str]| {
+            let mut all: Vec<&str> = Vec::with_capacity(args.len() + 1);
+            if user {
+                all.push("--user");
+            }
+            all.extend_from_slice(args);
+            run_capture("systemctl", &all, timeout)
+        };
+        let show_all = || ctl(&["show", "--type=service", "--all", "--no-pager", "-p", SHOW_PROPS]).map(|t| parse_show(&t));
         // `systemctl show` without unit names lists the units only on newer systemd (249, as on
         // Ubuntu 22.04, prints the manager instead), so the loaded units are named explicitly.
-        let (units, show) = match run_capture("systemctl", &["list-units", "--type=service", "--all", "--output=json", "--no-pager"], TIMEOUT).and_then(|j| parse_units_json(&j)) {
+        let (units, show) = match ctl(&["list-units", "--type=service", "--all", "--output=json", "--no-pager"]).and_then(|j| parse_units_json(&j)) {
             Ok(units) if !units.is_empty() => {
                 let mut args = vec!["show", "--no-pager", "-p", SHOW_PROPS, "--"];
                 args.extend(units.iter().map(|u| u.unit.as_str()));
-                let show = run_capture("systemctl", &args, TIMEOUT).map(|t| parse_show(&t)).or_else(|_| show_all())?;
+                let show = ctl(&args).map(|t| parse_show(&t)).or_else(|_| show_all())?;
                 (units, show)
             }
             _ => {
@@ -341,8 +371,34 @@ mod io {
                 (units_from_show(&show), show)
             }
         };
-        let files = run_capture("systemctl", &["list-unit-files", "--type=service", "--output=json", "--no-pager"], TIMEOUT).and_then(|j| parse_unit_files_json(&j)).unwrap_or_default();
-        Ok(build_services(&units, &files, &show))
+        let files = ctl(&["list-unit-files", "--type=service", "--output=json", "--no-pager"]).and_then(|j| parse_unit_files_json(&j)).unwrap_or_default();
+        Ok(build_services(&units, &files, &show, user))
+    }
+
+    /// The user's own units (`~/.config/systemd/user`, `/usr/lib/systemd/user` ...); nothing, and
+    /// no error, when there is no user manager to ask or it does not answer.
+    fn user_services() -> Vec<Service> {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let owner = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| m.uid());
+        if !user_manager_reachable(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), euid, &owner) {
+            return Vec::new();
+        }
+        list(true, USER_TIMEOUT).unwrap_or_default()
+    }
+
+    pub fn services() -> Result<Vec<Service>, String> {
+        // sd_booted(): systemd is PID 1 exactly when this directory exists.
+        if !std::path::Path::new("/run/systemd/system").is_dir() {
+            return Err("This system does not run systemd. TMOP lists services through systemctl.".into());
+        }
+        // Both managers are asked at the same time, so the list takes about as long as before.
+        let (system, user) = std::thread::scope(|s| {
+            let user = s.spawn(user_services);
+            (list(false, TIMEOUT), user.join().unwrap_or_default())
+        });
+        Ok(merge_scopes(system?, user))
     }
 
     pub fn modules() -> Result<Vec<Service>, String> {
@@ -522,7 +578,7 @@ UnitFileState=enabled
 
     #[test]
     fn builds_services() {
-        let s = build_services(&parse_units_json(UNITS_JSON).unwrap(), &parse_unit_files_json(FILES_JSON).unwrap(), &parse_show(SHOW));
+        let s = build_services(&parse_units_json(UNITS_JSON).unwrap(), &parse_unit_files_json(FILES_JSON).unwrap(), &parse_show(SHOW), false);
         let get = |n: &str| s.iter().find(|x| x.name == n).unwrap_or_else(|| panic!("{n} missing"));
         let cron = get("cron");
         assert_eq!((cron.state, cron.running, cron.start.as_str(), cron.kind.as_str(), cron.pid, cron.path.as_str()), ("Running", true, "Enabled", "Simple", 207, "/usr/sbin/cron"));
@@ -547,6 +603,170 @@ UnitFileState=enabled
         assert_eq!(s.iter().filter(|x| x.running).count(), 1);
     }
 
+    // `systemctl --user` output in the shape systemd 255 prints it (Ubuntu 24.04), with names of
+    // every kind: escapes (`\x2d` arrives as `\\x2d` in JSON), generated instances, a transient
+    // `systemd-run` unit, a failed, a not-found and a masked one, and one name systemd could not
+    // have produced.
+    const USER_UNITS_JSON: &str = r#"[
+{"unit":"dbus.service","load":"loaded","active":"inactive","sub":"dead","description":"D-Bus User Message Bus"},
+{"unit":"ssh-agent.service","load":"loaded","active":"active","sub":"running","description":"SSH agent on ~/.ssh/agent.sock"},
+{"unit":"app-at\\x2dspi\\x2ddbus\\x2dbus@autostart.service","load":"loaded","active":"active","sub":"running","description":"AT-SPI D-Bus Bus"},
+{"unit":"run-u17.service","load":"loaded","active":"active","sub":"running","description":"/usr/bin/sleep 600"},
+{"unit":"backup-sync.service","load":"loaded","active":"failed","sub":"failed","description":"Sync the backup folder"},
+{"unit":"gone.service","load":"not-found","active":"inactive","sub":"dead","description":"gone.service"},
+{"unit":"tracker-miner-fs-3.service","load":"masked","active":"inactive","sub":"dead","description":"tracker-miner-fs-3.service"},
+{"unit":"bad name;id.service","load":"loaded","active":"active","sub":"running","description":"Not a unit name"}
+]"#;
+
+    const USER_FILES_JSON: &str = r#"[
+{"unit_file":"app-at\\x2dspi\\x2ddbus\\x2dbus@autostart.service","state":"generated","preset":null},
+{"unit_file":"dbus.service","state":"static","preset":null},
+{"unit_file":"ssh-agent.service","state":"enabled","preset":"enabled"},
+{"unit_file":"backup-sync.service","state":"enabled","preset":"enabled"},
+{"unit_file":"syncthing@.service","state":"enabled","preset":"enabled"},
+{"unit_file":"syncthing.service","state":"disabled","preset":"enabled"},
+{"unit_file":"tracker-miner-fs-3.service","state":"masked","preset":"enabled"}
+]"#;
+
+    const USER_SHOW: &str = "\
+Type=simple
+MainPID=313
+ExecStart={ path=/usr/bin/ssh-agent ; argv[]=/usr/bin/ssh-agent -D -a /home/alice/.ssh/agent.sock ; ignore_errors=no ; start_time=[Sun 2026-12-13 11:56:51 CET] ; stop_time=[n/a] ; pid=313 ; code=(null) ; status=0/0 }
+Id=ssh-agent.service
+Documentation=
+Description=SSH agent on ~/.ssh/agent.sock
+LoadState=loaded
+ActiveState=active
+SubState=running
+FragmentPath=/home/alice/.config/systemd/user/ssh-agent.service
+UnitFileState=enabled
+CanStart=yes
+CanStop=yes
+
+Type=notify
+MainPID=0
+ExecStart={ path=/usr/bin/dbus-daemon ; argv[]=/usr/bin/dbus-daemon --session --address=systemd: --nofork --nopidfile --systemd-activation --syslog-only ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+Id=dbus.service
+Documentation=\"man:dbus-daemon(1)\"
+Description=D-Bus User Message Bus
+LoadState=loaded
+ActiveState=inactive
+SubState=dead
+FragmentPath=/usr/lib/systemd/user/dbus.service
+UnitFileState=static
+CanStart=yes
+CanStop=yes
+
+Type=simple
+MainPID=4242
+ExecStart={ path=/usr/bin/sleep ; argv[]=/usr/bin/sleep 600 ; ignore_errors=no ; start_time=[Sun 2026-12-13 12:00:00 CET] ; stop_time=[n/a] ; pid=4242 ; code=(null) ; status=0/0 }
+Id=run-u17.service
+Description=/usr/bin/sleep 600
+LoadState=loaded
+ActiveState=active
+SubState=running
+FragmentPath=/run/user/1000/systemd/transient/run-u17.service
+UnitFileState=transient
+CanStart=yes
+CanStop=yes
+
+Type=oneshot
+MainPID=0
+Id=backup-sync.service
+Description=Sync the backup folder
+LoadState=loaded
+ActiveState=failed
+SubState=failed
+FragmentPath=/home/alice/.local/share/systemd/user/backup-sync.service
+UnitFileState=enabled
+CanStart=yes
+CanStop=yes
+";
+
+    fn user_rows() -> Vec<Service> {
+        build_services(&parse_units_json(USER_UNITS_JSON).unwrap(), &parse_unit_files_json(USER_FILES_JSON).unwrap(), &parse_show(USER_SHOW), true)
+    }
+
+    #[test]
+    fn builds_user_services() {
+        let s = user_rows();
+        let get = |n: &str| s.iter().find(|x| x.name == n).unwrap_or_else(|| panic!("{n} missing"));
+        assert!(s.iter().all(|x| x.is_user_unit() && x.scope() == "User" && x.key() == format!("user/{}", x.name)), "every row is a user unit");
+        let ssh = get("ssh-agent");
+        assert_eq!((ssh.state, ssh.running, ssh.start.as_str(), ssh.pid, ssh.path.as_str()), ("Running", true, "Enabled", 313, "/usr/bin/ssh-agent"));
+        assert_eq!(ssh.description, "Unit file: /home/alice/.config/systemd/user/ssh-agent.service.");
+        assert_eq!(ssh.control, Control::Systemd { unit: "ssh-agent.service".into(), user: true, can_start: true, can_stop: true });
+        // Escapes stay as systemd spells them: that is the name `systemctl --user` takes back.
+        let at = get(r"app-at\x2dspi\x2ddbus\x2dbus@autostart");
+        assert_eq!((at.state, at.start.as_str()), ("Running", "Generated"));
+        assert!(matches!(&at.control, Control::Systemd { unit, user: true, .. } if unit == r"app-at\x2dspi\x2ddbus\x2dbus@autostart.service"));
+        let run = get("run-u17");
+        assert_eq!((run.state, run.start.as_str(), run.pid, run.display.as_str()), ("Running", "Transient", 4242, "/usr/bin/sleep 600"));
+        let backup = get("backup-sync");
+        assert_eq!((backup.state, backup.start.as_str(), backup.kind.as_str()), ("Failed", "Enabled", "One-shot"));
+        assert!(backup.description.contains("/.local/share/systemd/user/"));
+        assert_eq!(get("tracker-miner-fs-3").start, "Masked");
+        let dbus = get("dbus");
+        assert_eq!((dbus.state, dbus.start.as_str(), dbus.kind.as_str()), ("Stopped", "Static", "Notify"));
+        let sync = get("syncthing");
+        assert_eq!((sync.state, sync.start.as_str()), ("Stopped", "Disabled"), "an installed unit file that is not loaded");
+        assert!(!s.iter().any(|x| x.name == "gone" || x.name.ends_with('@') || x.name.contains(' ')), "not-found units, templates and impossible names are left out");
+        assert_eq!(s.len(), 7);
+    }
+
+    /// The user's units go beside the system's: the same name twice is two rows, each acting on
+    /// its own manager, user units without root and system units only as root.
+    #[test]
+    fn merges_both_managers() {
+        use super::super::control::{offer, Action, Offer};
+        let system = build_services(&parse_units_json(UNITS_JSON).unwrap(), &parse_unit_files_json(FILES_JSON).unwrap(), &parse_show(SHOW), false);
+        let system_dbus = Service { name: "dbus".into(), state: "Running", running: true, start: "Static".into(), control: Control::Systemd { unit: "dbus.service".into(), user: false, can_start: true, can_stop: true }, ..Default::default() };
+        let (n_system, n_user) = (system.len() + 1, user_rows().len());
+        let all = merge_scopes(system.into_iter().chain([system_dbus]).collect(), user_rows());
+        assert_eq!(all.len(), n_system + n_user);
+        let dbus: Vec<&Service> = all.iter().filter(|x| x.name == "dbus").collect();
+        assert_eq!(dbus.len(), 2);
+        assert_ne!(dbus[0].key(), dbus[1].key());
+        let keys: std::collections::HashSet<String> = all.iter().map(Service::key).collect();
+        assert_eq!(keys.len(), all.len(), "every row has its own key");
+        assert!(all.iter().take_while(|x| x.running).count() == all.iter().filter(|x| x.running).count(), "running first");
+        let user_dbus = dbus.iter().find(|x| x.is_user_unit()).unwrap();
+        let sys_dbus = dbus.iter().find(|x| !x.is_user_unit()).unwrap();
+        assert_eq!(offer(user_dbus, Action::Start, false), Offer::Offered, "a user unit needs no root");
+        assert_eq!(offer(sys_dbus, Action::Stop, false), Offer::Greyed("Needs root"));
+        assert_eq!(offer(sys_dbus, Action::Stop, true), Offer::Offered);
+    }
+
+    /// No user manager, no user units, and nothing is asked: no runtime directory (pkexec, a
+    /// service, a container), a relative one, one of another user (`sudo -E`), one without the
+    /// manager's sockets.
+    #[test]
+    fn finds_the_user_manager_only_where_it_is() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+        let fs = |p: &Path| -> Option<u32> {
+            // Windows joins with a backslash.
+            match p.to_str()?.replace('\\', "/").trim_end_matches('/') {
+                "/run/user/1000" | "/run/user/1000/systemd/private" | "/run/user/1000/bus" => Some(1000),
+                "/run/user/1001" | "/run/user/1001/bus" => Some(1001),
+                "/run/user/0" | "/run/user/0/systemd/private" => Some(0),
+                "/run/user/1002" => Some(1002),
+                _ => None,
+            }
+        };
+        let reach = |dir: Option<&str>, euid: u32| user_manager_reachable(dir.map(OsStr::new), euid, &fs);
+        assert!(reach(Some("/run/user/1000"), 1000));
+        assert!(reach(Some("/run/user/1000/"), 1000), "a trailing slash, as some sessions set it");
+        assert!(reach(Some("/run/user/1001"), 1001), "the user bus alone");
+        assert!(reach(Some("/run/user/0"), 0), "root's own session");
+        assert!(!reach(None, 1000), "no XDG_RUNTIME_DIR");
+        assert!(!reach(Some(""), 1000));
+        assert!(!reach(Some("run/user/1000"), 1000), "relative");
+        assert!(!reach(Some("/run/user/1000"), 0), "root with the calling user's directory (sudo -E)");
+        assert!(!reach(Some("/run/user/1002"), 1002), "no manager sockets");
+        assert!(!reach(Some("/run/user/4711"), 4711), "the directory does not exist");
+    }
+
     #[test]
     fn words() {
         assert_eq!(unit_state("active", "running"), ("Running", true));
@@ -565,6 +785,14 @@ UnitFileState=enabled
             Ok(s) => {
                 assert!(!s.is_empty());
                 assert!(s.iter().any(|x| x.running && x.pid != 0), "a running service with a main PID");
+                assert!(s.iter().any(|x| !x.is_user_unit()), "the system's units");
+                use std::os::unix::fs::MetadataExt;
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                let euid = unsafe { libc::geteuid() };
+                let reachable = user_manager_reachable(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), euid, &|p| std::fs::metadata(p).ok().map(|m| m.uid()));
+                let users = s.iter().filter(|x| x.is_user_unit()).count();
+                eprintln!("lists_live_services_and_modules: {} system units, {users} user units (user manager reachable: {reachable})", s.len() - users);
+                assert!(reachable || users == 0, "user units without a user manager");
             }
             Err(e) => assert!(!std::path::Path::new("/run/systemd/system").is_dir(), "systemd is running but: {e}"),
         }

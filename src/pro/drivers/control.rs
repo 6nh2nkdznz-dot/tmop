@@ -5,7 +5,7 @@
 //! | Start | `StartServiceW` | `systemctl start` | `launchctl kickstart` |
 //! | Stop | `ControlService(SERVICE_CONTROL_STOP)`, running dependents first | `systemctl stop` | `launchctl kill SIGTERM` (not for KeepAlive jobs) |
 //! | Restart | Stop, then Start (and the dependents it stopped) | `systemctl restart` | `launchctl kickstart -k` |
-//! | needs | administrator | root for system units | root for daemons |
+//! | needs | administrator | root for system units (user units: nothing) | root for daemons |
 //!
 //! Everything that decides what is offered, what the confirmation says, which command line runs
 //! and how long to wait is a pure function here ([`offer`], [`confirm_text`],
@@ -71,8 +71,9 @@ pub enum Control {
     Fixed(&'static str),
     /// Windows: a Win32 service and its `dwControlsAccepted` bits.
     Scm { accepted: u32 },
-    /// Linux: a systemd unit (the full name, `cron.service`); `user` for `systemctl --user`.
-    /// `can_start` / `can_stop` are systemd's `CanStart` / `CanStop` properties.
+    /// Linux: a systemd unit (the full name, `cron.service`); `user` for a unit of the user's
+    /// own service manager, which every action addresses with `systemctl --user` (never the
+    /// system manager). `can_start` / `can_stop` are systemd's `CanStart` / `CanStop` properties.
     Systemd { unit: String, user: bool, can_start: bool, can_stop: bool },
     /// macOS: a launchd job with a job file; `daemon` for the system domain, `keep_alive` when
     /// launchd brings it back as soon as it exits.
@@ -176,7 +177,7 @@ pub fn toolbar_offer(svc: Option<&Service>, action: Action, privileged: bool, bu
 /// Title, paragraph and button label of the Stop / Restart confirmation. `dependents` are the
 /// running services the system says stop with it (display names; Windows only).
 pub fn confirm_text(action: Action, svc: &Service, dependents: &[String], os: Os) -> (String, String, String) {
-    let title_name = if svc.display.is_empty() || os != Os::Windows { &svc.name } else { &svc.display };
+    let title_name = if svc.display.is_empty() || os != Os::Windows { svc.label() } else { svc.display.clone() };
     let title = format!("{} **{}**?", action.label(), title_name);
     let mut body = match action {
         Action::Restart => format!("{} is stopped and started again.", svc.name),
@@ -201,7 +202,19 @@ pub fn confirm_text(action: Action, svc: &Service, dependents: &[String], os: Os
 
 // ---- Linux and macOS: command lines ----
 
+/// True for a name systemd accepts as a unit name: at most 255 bytes of ASCII letters, digits
+/// and `: - _ . \ @`, with a lower-case type suffix after the last dot (as systemd's
+/// `unit_name_is_valid`). The name goes to `systemctl` as one argument after `--`, never through
+/// a shell; this check refuses anything else that might have come back from the list.
+pub fn valid_unit_name(unit: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.' | '\\' | '@');
+    let Some((stem, suffix)) = unit.rsplit_once('.') else { return false };
+    !stem.is_empty() && unit.len() <= 255 && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_lowercase()) && unit.chars().all(allowed)
+}
+
 /// `systemctl` arguments for `action` on `unit`. `--no-ask-password`: never a polkit prompt.
+/// `user`: the user's own manager (`--user`), else the system manager. Neither is wrapped in
+/// `sudo` or `pkexec`: `systemctl` runs with the rights TMOP has.
 pub fn systemctl_args(action: Action, unit: &str, user: bool) -> Vec<String> {
     let mut args = Vec::new();
     if user {
@@ -345,9 +358,12 @@ pub struct Done {
     pub note: Option<String>,
 }
 
-/// The page subtitle after an action, from the list read after it.
-pub fn after_note(name: &str, action: Action, done: &Done, list: &[Service]) -> String {
-    let now = list.iter().find(|s| s.name == name);
+/// The page subtitle after an action on `before`, from the list read after it (the same row:
+/// the same name and, on Linux, the same system or user manager).
+pub fn after_note(before: &Service, action: Action, done: &Done, list: &[Service]) -> String {
+    let name = before.label();
+    let key = before.key();
+    let now = list.iter().find(|s| s.key() == key);
     let state = match now {
         Some(s) => format!("{name} now reads as {}", s.state.to_lowercase()),
         None => format!("{name} is no longer listed"),
@@ -392,6 +408,9 @@ fn run_os(svc: &Service, action: Action) -> Result<Done, String> {
 #[cfg(target_os = "linux")]
 fn run_os(svc: &Service, action: Action) -> Result<Done, String> {
     let Control::Systemd { unit, user, .. } = &svc.control else { return Err("TMOP cannot control this entry".into()) };
+    if !valid_unit_name(unit) {
+        return Err(format!("{unit:?} is not a valid systemd unit name"));
+    }
     let args = systemctl_args(action, unit, *user);
     run_command("systemctl", &args, Duration::from_secs(100))
 }
@@ -700,6 +719,34 @@ mod tests {
         assert!(launchctl_args(Action::Stop, "x", true, 0).iter().all(|a| a != "bootout"));
     }
 
+    /// The scope travels with the row: a user unit is addressed with `--user` and a system unit
+    /// without it, for every action, and neither is ever wrapped in an elevation tool.
+    #[test]
+    fn the_scope_decides_the_manager_and_nothing_elevates() {
+        for action in Action::ALL {
+            let user = systemctl_args(action, "app.service", true);
+            let system = systemctl_args(action, "app.service", false);
+            assert_eq!(user[0], "--user");
+            assert_eq!(user[1..], system[..]);
+            assert!(!system.iter().any(|a| a == "--user" || a == "--system"));
+            for args in [&user, &system] {
+                assert!(!args.iter().any(|a| ["sudo", "pkexec", "doas", "su", "--machine", "-M", "--host", "-H"].contains(&a.as_str())), "{args:?}");
+                assert_eq!(args[args.len() - 2..], ["--".to_string(), "app.service".to_string()], "the unit is one argument after --");
+            }
+        }
+    }
+
+    #[test]
+    fn unit_names_are_checked_against_systemds_characters() {
+        for ok in ["cron.service", r"app-foo\x2dbar.service", "foo@.service", "getty@tty1.service", "run-u42.service", "-.slice", "dbus-:1.2-org.example@0.service", "a.b.c.service"] {
+            assert!(valid_unit_name(ok), "{ok}");
+        }
+        let long = format!("{}.service", "a".repeat(250));
+        for bad in ["", "cron", ".service", "cron.", "cron.Service", "a b.service", "a;rm -rf /.service", "$(id).service", "a`id`.service", "a/b.service", "../x.service", "a\nb.service", "caf\u{e9}.service", "a|b.service", "--help.service x", long.as_str()] {
+            assert!(!valid_unit_name(bad), "{bad:?}");
+        }
+    }
+
     #[test]
     fn command_errors_keep_the_systems_text() {
         let e = command_error("systemctl", Some(5), "", "Failed to start x.service: Unit x.service not found.\n");
@@ -779,11 +826,26 @@ mod tests {
 
     #[test]
     fn notes_say_what_the_list_read_after_shows() {
-        let list = [Service { name: "A".into(), state: "Running", ..Default::default() }];
-        assert_eq!(after_note("A", Action::Start, &Done::default(), &list), "A now reads as running");
-        assert_eq!(after_note("B", Action::Stop, &Done::default(), &list), "B is no longer listed");
+        let a = Service { name: "A".into(), state: "Running", ..Default::default() };
+        let list = [a.clone()];
+        assert_eq!(after_note(&a, Action::Start, &Done::default(), &list), "A now reads as running");
+        let b = Service { name: "B".into(), ..Default::default() };
+        assert_eq!(after_note(&b, Action::Stop, &Done::default(), &list), "B is no longer listed");
         let late = Done { note: Some("A is still stopping after 31 s".into()) };
-        assert_eq!(after_note("A", Action::Stop, &late, &list), "Stop: A is still stopping after 31 s; A now reads as running");
+        assert_eq!(after_note(&a, Action::Stop, &late, &list), "Stop: A is still stopping after 31 s; A now reads as running");
+    }
+
+    /// A system and a user unit of the same name are two rows: the note after an action on one
+    /// reads that one, and the confirmation says which.
+    #[test]
+    fn notes_follow_the_scope_of_the_unit() {
+        let unit = |user: bool, state: &'static str| Service { name: "dbus".into(), state, control: Control::Systemd { unit: "dbus.service".into(), user, can_start: true, can_stop: true }, ..Default::default() };
+        let list = [unit(false, "Running"), unit(true, "Stopped")];
+        assert_eq!(after_note(&unit(true, "Running"), Action::Stop, &Done::default(), &list), "dbus (user) now reads as stopped");
+        assert_eq!(after_note(&unit(false, "Stopped"), Action::Start, &Done::default(), &list), "dbus now reads as running");
+        assert_eq!(after_note(&unit(true, "Running"), Action::Stop, &Done::default(), &list[..1]), "dbus (user) is no longer listed");
+        assert_eq!(confirm_text(Action::Stop, &unit(true, "Running"), &[], Os::Linux).0, "Stop **dbus (user)**?");
+        assert_eq!(confirm_text(Action::Stop, &unit(false, "Running"), &[], Os::Linux).0, "Stop **dbus**?");
     }
 
     // ---- Real-system tests: GitHub Actions runners only ----
