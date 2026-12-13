@@ -535,6 +535,22 @@ pub fn take_relayout(ctx: &egui::Context, table: egui::Id) -> Option<Vec<(String
     ctx.data_mut(|d| d.remove_temp::<Vec<(String, f32)>>(relayout_id(table)))
 }
 
+/// The line between two columns below the last row: egui 0.38 ends the lines between the columns
+/// of a table at its last row, 0.37 drew them down to the bottom of the table's box, which a
+/// table with few rows (Startup apps) shows. `right_edges` are the right edges of the header cells
+/// that have a line after them; the lines are drawn from `from_y` (where the rows end) to `to_y`,
+/// where egui 0.38 puts them (half the line's width right of the edge, in the line's colour).
+pub fn column_lines_below(ui: &egui::Ui, right_edges: &[f32], from_y: f32, to_y: f32) {
+    if from_y.is_nan() || from_y >= to_y {
+        return;
+    }
+    let stroke = ui.visuals().table_resize_stroke();
+    for x in right_edges {
+        let x = x + 0.5 * stroke.width;
+        ui.painter().line_segment([pos2(x, from_y), pos2(x, to_y)], stroke);
+    }
+}
+
 /// Like [`show`], and `menu(item, ui)` fills the context menu of each row. A right click
 /// selects the row before the menu opens. A column header can be dragged onto another column to
 /// move it there (or moved from its context menu, see [`HeaderReorder`]); the first column
@@ -620,12 +636,15 @@ pub fn show_with_menu(
                 table = table.scroll_to_row(row, None);
             }
             let last = cols.len().saturating_sub(1);
+            // Where the header and the rows drawn end (see `column_lines_below`).
+            let drawn_bottom = std::cell::Cell::new(f32::NEG_INFINITY);
             table
                 .header(HEADER_H, |mut header| {
                     for (place, c) in cols.iter().enumerate() {
                         let i = shown[place];
                         header.col(|ui| {
                             let r = ui.max_rect();
+                            drawn_bottom.set(drawn_bottom.get().max(r.bottom()));
                             let p = ui.painter();
                             let rounding = egui::CornerRadius { nw: if place == 0 { 7 } else { 0 }, ne: if place == last { 7 } else { 0 }, ..Default::default() };
                             p.rect_filled(r, rounding, pal.panel);
@@ -659,6 +678,7 @@ pub fn show_with_menu(
                             let ci = shown[place];
                             row.col(|ui| {
                                 let r = ui.max_rect();
+                                drawn_bottom.set(drawn_bottom.get().max(r.bottom()));
                                 let content = cell(item, ci);
                                 let p = ui.painter();
                                 if is_sel {
@@ -751,6 +771,9 @@ pub fn show_with_menu(
                         }
                     });
                 });
+            // Only resizable columns have a line (none for the frame after a move).
+            let right_edges: Vec<f32> = if relayout.is_none() { reorder_ui.rects().iter().take(last).flatten().map(|r| r.right()).collect() } else { Vec::new() };
+            column_lines_below(ui, &right_edges, drawn_bottom.get(), inner.bottom());
         });
     });
     ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0_f32, pal.grid), egui::StrokeKind::Outside);
@@ -891,6 +914,61 @@ mod tests {
             }
         }
         assert_eq!((state.sort, state.desc), (1, true));
+    }
+
+    /// A table with fewer rows than its box has room for keeps the lines between its columns down
+    /// to the bottom of the box, as with egui 0.37 (egui 0.38 ends them at the last row), at the
+    /// place egui puts them: one per column but the last, right of each header cell.
+    #[test]
+    fn column_lines_reach_the_bottom_of_a_short_table() {
+        let ctx = egui::Context::default();
+        let pal = theme::DARK;
+        pal.apply(&ctx);
+        theme::install_fonts(&ctx, None);
+        let mut icons = super::super::icons::IconCache::new(&ctx);
+        let cols = [Col::text("Name", 200.0), Col::text("Publisher", 160.0), Col::num("PID", 80.0), Col::text("Command", 200.0)];
+        let mut state = TableState::default();
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(700.0, 400.0));
+        let screen = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 500.0)));
+        let draw = |order: &[usize], state: &mut TableState, icons: &mut super::super::icons::IconCache| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, |root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    show(ui, rect, "short", &pal, &cols, order, state, &|i| i.to_string(), &|i, c| Cell::new(format!("{i}:{c}")), icons);
+                });
+            });
+            out.textures_delta.clear();
+            // Vertical lines that end at the bottom of the box (inside its hairline).
+            let mut xs: Vec<(f32, f32)> = Vec::new();
+            fn walk(s: &egui::Shape, bottom: f32, xs: &mut Vec<(f32, f32)>) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, bottom, xs)),
+                    egui::Shape::LineSegment { points: [a, b], .. } if a.x == b.x && (b.y - bottom).abs() < 0.01 => xs.push((a.x, a.y)),
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                walk(&c.shape, rect.shrink(1.0).bottom(), &mut xs);
+            }
+            xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            xs
+        };
+        for _ in 0..3 {
+            draw(&[0, 1, 2], &mut state, &mut icons);
+        }
+        let lines = draw(&[0, 1, 2], &mut state, &mut icons);
+        assert_eq!(lines.len(), cols.len() - 1, "{lines:?}");
+        let rows_end = rect.top() + 1.0 + HEADER_H + 3.0 * ROW_H;
+        for (x, top) in &lines {
+            assert!((top - rows_end).abs() <= 2.0, "from the last row down: {top} vs {rows_end}");
+            assert_eq!(x.fract(), 0.5, "on a pixel: {x}");
+        }
+        // A full table needs none.
+        let many: Vec<usize> = (0..40).collect();
+        for _ in 0..2 {
+            draw(&many, &mut state, &mut icons);
+        }
+        let full = draw(&many, &mut state, &mut icons);
+        assert!(full.iter().all(|(_, top)| *top < rows_end - ROW_H), "egui draws them: {full:?}");
     }
 
     /// The selection keys stay inside the list, and start at the matching end without a selection.
