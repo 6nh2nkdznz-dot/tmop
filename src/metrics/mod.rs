@@ -46,6 +46,9 @@ pub mod procfs;
 #[cfg(any(windows, target_os = "linux"))]
 mod nvml;
 pub mod mac_parse;
+/// The written rules of the time and rate core, checked by property tests (#241).
+#[cfg(test)]
+mod props;
 
 #[cfg_attr(windows, path = "win.rs")]
 #[cfg_attr(target_os = "linux", path = "linux.rs")]

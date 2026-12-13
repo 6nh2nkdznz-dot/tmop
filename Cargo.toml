@@ -133,6 +133,9 @@ objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 [dev-dependencies]
+# Property tests of the time and rate core (src/metrics/props.rs, #241). Without the default
+# `fork` and `timeout` features, which would add rusty-fork and tempfile for nothing used here.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = 3

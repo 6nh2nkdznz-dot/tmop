@@ -5,6 +5,8 @@
 - **Pure unit tests.** Small `#[cfg(test)] mod tests` blocks at the bottom of the source file they
   test, for formatting, unit conversion, rate and percentage maths, settings and so on (for
   example `src/alerts.rs`, `src/settings.rs`, `src/metrics/cost.rs`). Most of the suite is this.
+- **Property tests.** Rules that must hold for every input, checked with generated inputs
+  ([proptest](https://docs.rs/proptest)); see [Property tests](#property-tests) below.
 - **Parser tests on captured output.** The text a system tool or file produces is pasted into the
   test as a string and parsed, so no real system is needed (for example `src/metrics/mac_parse.rs`,
   `src/metrics/procfs.rs`, `src/pro/plist.rs`, `src/pro/drivers/linux.rs`, `src/process/netio.rs`).
@@ -36,6 +38,28 @@ cargo test --locked metrics::      # a single module
 
 Code under `#[cfg(windows)]`, `#[cfg(target_os = "linux")]` or `#[cfg(target_os = "macos")]` only
 compiles, and so only runs, on that OS.
+
+## Property tests
+
+`src/metrics/props.rs` states the rules of the time and rate core in plain English at its top
+(rates from counters, CPU shares from ticks, watts from energy counters, the history, its time
+stamps and gaps) and checks each one with a few hundred generated inputs, the awkward ones
+included: counters that go back or wrap, no time or days between readings, equal time stamps,
+NaN and infinite values, capacities of 0 and 1, very long histories. That list is the start of
+TMOP's written specification; a change to the core that breaks a rule fails here.
+
+```sh
+cargo test --locked --lib metrics::props                      # the rules, about half a second
+PROPTEST_RNG_SEED=7 PROPTEST_CASES=5000 cargo test --locked --lib metrics::props   # search further
+```
+
+The runs are deterministic: a fixed seed and a fixed number of cases, unless the two variables
+above are set. When a rule fails, proptest prints the smallest input that breaks it and writes
+its seed to `proptest-regressions/metrics/props.txt`. Commit that file with the fix (every run
+replays it first), and keep the smallest case as a named `#[test]` beside the code it concerns
+(as `an_interface_that_comes_back_up_is_no_burst` in `src/metrics/common.rs`). An input that
+cannot occur is left out of the generator, with a comment saying why; a rule is never weakened to
+make it pass.
 
 ## Measuring coverage
 

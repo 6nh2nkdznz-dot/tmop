@@ -147,7 +147,7 @@ pub struct Collector {
     disk_spaces_at: Option<Instant>,
     /// Each drive's own temperature from its hwmon chip, read on a worker thread (#225).
     drive_temps: super::drive_temp::Poll,
-    prev_net: Option<NetMark>,
+    prev_net: Option<NetMark<String>>,
     /// Static cpufreq figures (kHz) read once: max, base.
     freq_max: Option<u64>,
     freq_base: Option<u64>,
@@ -379,10 +379,10 @@ impl Collector {
                 }
             })
             .collect();
-        let (rx, tx, link) = procfs::net_totals(&ifs);
+        let (counted, link) = procfs::net_counters(&ifs);
         let now = Instant::now();
-        snap.network = net_delta(self.prev_net, now, rx, tx, link);
-        self.prev_net = Some((now, rx, tx));
+        snap.network = net_delta(self.prev_net.as_ref(), now, &counted, link);
+        self.prev_net = Some((now, counted));
     }
 
     /// amdgpu cards from sysfs, then NVIDIA GPUs from NVML (loaded on first use). A hybrid

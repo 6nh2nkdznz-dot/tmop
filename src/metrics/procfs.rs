@@ -269,11 +269,12 @@ pub struct NetIf {
     pub tx_bytes: u64,
 }
 
-/// (received, sent, summed link speed in bits/s) over the up hardware interfaces.
-pub fn net_totals(ifs: &[NetIf]) -> (u64, u64, u64) {
-    ifs.iter().filter(|i| i.up && i.hardware && i.name != "lo").fold((0, 0, 0), |(rx, tx, link), i| {
-        (rx + i.rx_bytes, tx + i.tx_bytes, link + i.speed_mbps.filter(|s| *s > 0).map_or(0, |s| s as u64 * 1_000_000))
-    })
+/// The up hardware interfaces' counters as (name, received, sent), each measured on its own by
+/// [`super::common::net_delta`], and their summed link speed in bits/s.
+pub fn net_counters(ifs: &[NetIf]) -> (Vec<(String, u64, u64)>, u64) {
+    let counted = ifs.iter().filter(|i| i.up && i.hardware && i.name != "lo");
+    let link = counted.clone().fold(0u64, |link, i| link.saturating_add(i.speed_mbps.filter(|s| *s > 0).map_or(0, |s| s as u64 * 1_000_000)));
+    (counted.map(|i| (i.name.clone(), i.rx_bytes, i.tx_bytes)).collect(), link)
 }
 
 /// A sysfs temperature (`temp*_input`, `thermal_zone*/temp`) in millidegrees as °C. None for
@@ -712,7 +713,7 @@ HugePages_Total:       0
     }
 
     #[test]
-    fn net_totals_count_up_hardware_interfaces() {
+    fn net_counters_count_up_hardware_interfaces() {
         let i = |name: &str, up, hardware, speed, rx, tx| NetIf { name: name.into(), up, hardware, speed_mbps: speed, rx_bytes: rx, tx_bytes: tx };
         let ifs = [
             i("lo", true, false, None, 9999, 9999),
@@ -721,8 +722,10 @@ HugePages_Total:       0
             i("eth1", false, true, Some(1000), 1, 1),
             i("docker0", true, false, None, 5000, 5000),
         ];
-        assert_eq!(net_totals(&ifs), (110, 220, 1_000_000_000));
-        assert_eq!(net_totals(&[]), (0, 0, 0));
+        let (counted, link) = net_counters(&ifs);
+        assert_eq!(counted, [("eth0".to_string(), 100, 200), ("wlan0".to_string(), 10, 20)]);
+        assert_eq!(link, 1_000_000_000);
+        assert_eq!(net_counters(&[]), (vec![], 0));
     }
 
     #[test]
