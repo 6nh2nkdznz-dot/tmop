@@ -123,6 +123,12 @@ impl CpuSample {
         reading::Reading::measured(self.total_pct)
     }
 
+    /// The CPU package power (W): an estimate, the processor's own model (RAPL) of what the
+    /// package draws, as its driver or HWiNFO passes it on; not measured at the wall (rule 45).
+    pub fn package_power(&self) -> reading::Reading<f32> {
+        reading::Reading::estimated(self.power.as_ref().map(|p| p.watts))
+    }
+
     /// The kernel share of the whole CPU.
     pub fn kernel(&self) -> reading::Reading<f32> {
         reading::Reading::measured(self.kernel_pct)
@@ -295,6 +301,7 @@ impl NetworkSample {
         reading::Reading::measured(self.link_bps.filter(|b| *b > 0.0))
     }
 
+    /// Not an estimate: two readings (the rates and the link speed) divided (rule 45).
     pub fn utilization(&self) -> reading::Reading<f32> {
         reading::Reading::measured(self.utilization_pct)
     }

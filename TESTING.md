@@ -104,18 +104,20 @@ to a graph value (NaN, which the graphs never draw). The CPU shares, the current
 the disk and network figures and every GPU figure go this way; the others follow in later steps.
 
 Rules 33-37, written out at the top of `reading.rs`, continue the numbered list: no reading is
-never shown as a number, a value shows as itself, an estimate always carries its mark, a CSV
-cell (and a Flight Recorder row) reads back as written, and an alert takes no input from no
-reading and fires only on a stretch its values stand for (no more than three samples in a row
-without one). Rules 38-41 add: the base clock is never shown as the current clock (it has its
+never shown as a number, a value shows as itself, an estimate is always marked (by its label or
+beside its value), a CSV cell (and a Flight Recorder row) reads back as written, and an
+alert takes no input from no reading and fires only on a stretch its values stand for (no more
+than three samples in a row without one). Rules 38-41 add: the base clock is never shown as the current clock (it has its
 own label, "Base speed"); a rate needs two readings, so the first sample, unreadable counters or
 a disk that is gone give no reading, never 0; network utilisation exists only with a known link
 speed; and the health verdict speaks only of the readings it has. Rules 42-44 cover the GPUs: a
 figure the system does not report is no reading (never 0 or "0 B") and a machine without a GPU
 shows no GPU panel; Apple Silicon's memory is "Unified memory"; a held reading and a GPU asleep
-are marked. They are checked with generated
-inputs in `reading.rs`, `src/metrics/props.rs`, `src/ui/mod.rs`, `src/ui/health.rs`,
-`src/pro/recorder.rs` and `src/alerts.rs`.
+are marked. Rule 45: the estimate mark goes in a label ("CPU package power (est.)", "Battery
+health (est.)", "Power (est.)") or after the value in running text ("1 h 30 min left (est.)"),
+never into a unit slot. They are checked with generated inputs in `reading.rs`,
+`src/metrics/props.rs`, `src/ui/mod.rs`, `src/ui/health.rs`, `src/pro/recorder.rs`,
+`src/alerts.rs` and `src/dump.rs`.
 
 `TMOP --dump` is written by a pure function of one sample (`src/dump.rs`). Its golden tests print
 a fixed sample with measured values, an estimate and values without a reading, and each GPU case

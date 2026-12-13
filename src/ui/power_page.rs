@@ -7,6 +7,7 @@ use super::theme::{self, with_alpha};
 use super::widgets::{self, draw_graph, tracked_text, Graph, GraphLine, Icon, ScrollArea029 as _};
 use super::{App, FrameData};
 use crate::metrics::cpu_power::{CpuPower, SOURCE_HWINFO, SOURCE_POWERCAP, SOURCE_WINDOWS};
+use crate::metrics::reading::{Kind, Reading};
 use crate::metrics::Series;
 use crate::platform::Os;
 use crate::pro::power::{Battery, PowerInfo};
@@ -354,8 +355,13 @@ fn cpu_power_card(ui: &egui::Ui, rect: Rect, fd: &FrameData<'_>, smooth: bool) {
     let series = &fd.hist.cpu_power;
     let n = series.values.len();
     let now = fd.snap.cpu.power.as_ref();
-    let right = now.map_or_else(|| "\u{2014}".to_string(), |w| format!("{:.1} W", w.watts));
-    let content = section_card(&p, rect, &pal, "CPU package power", &right);
+    // An estimate (rule 45): the title says so, the figure beside it is the number alone.
+    let watts = fd.snap.cpu.package_power();
+    let right = match watts.text_unit(|w| format!("{w:.1}"), "W") {
+        (v, u) if u.is_empty() => v,
+        (v, u) => format!("{v} {u}"),
+    };
+    let content = section_card(&p, rect, &pal, &watts.label("CPU package power"), &right);
     ui.interact(rect, ui.scope_id().with("cpu-power-card"), Sense::hover()).on_hover_text(power_tooltip(now));
     let graph = Rect::from_min_max(pos2(content.left() + 38.0, content.top() + 4.0), pos2(content.right(), content.bottom() - 28.0));
     if n < 2 || graph.height() < 20.0 {
@@ -411,7 +417,7 @@ fn power_tooltip(now: Option<&CpuPower>) -> String {
         Some(SOURCE_HWINFO) => "as HWiNFO reports it",
         _ => "as the system reports it",
     };
-    format!("The power the CPU package draws: the processor's own estimate (RAPL), {by}. Not measured at the wall or the power supply.")
+    format!("An estimate of the power the CPU package draws: the processor's own model (RAPL), {by}. Not measured at the wall or the power supply.")
 }
 
 /// The "Fastest core" tile's sub line. A base clock of 0 is "not reported", never "0.00 GHz".
@@ -485,7 +491,8 @@ fn battery_tiles(battery: Option<&Battery>, ac: Option<bool>) -> Vec<StatTile> {
     };
     let mut tiles = vec![StatTile::new("Battery", format!("{}%", b.percent), ""), StatTile::new("Power source", source, battery_time(b))];
     if let Some((value, sub)) = health_tile(b) {
-        tiles.push(StatTile::new("Battery health", value, sub));
+        // The fuel gauge's learned full-charge capacity: an estimate (rule 45).
+        tiles.push(StatTile::new(Kind::Estimated.label("Battery health"), value, sub));
     }
     tiles
 }
@@ -505,11 +512,12 @@ fn battery_time(b: &Battery) -> String {
     if b.charging {
         let minutes = b.seconds_left.map(|s| s / 60).or_else(|| (b.rate_mw > 0 && b.full_mwh > b.remaining_mwh).then(|| ((b.full_mwh - b.remaining_mwh) as u64 * 60 / b.rate_mw as u64) as u32));
         match minutes {
-            Some(m) => format!("full in {m} min"),
+            // The OS's or this division's guess at the rate staying as it is: an estimate (rule 45).
+            Some(m) => Reading::estimated(Some(m)).text(|m| format!("full in {m} min")),
             None => "Charging".into(),
         }
     } else if let Some(s) = b.seconds_left {
-        format!("{} h {} min left", s / 3600, s / 60 % 60)
+        Reading::estimated(Some(s)).text(|s| format!("{} h {} min left", s / 3600, s / 60 % 60))
     } else if b.percent >= 100 {
         "Fully charged".into()
     } else {
@@ -594,9 +602,9 @@ mod tests {
     #[test]
     fn battery_text() {
         let b = Battery { percent: 82, charging: true, rate_mw: 41_200, remaining_mwh: 40_000, full_mwh: 50_000, seconds_left: None, ..Default::default() };
-        assert_eq!(battery_time(&b), "full in 14 min");
-        assert_eq!(battery_time(&Battery { seconds_left: Some(1500), ..b.clone() }), "full in 25 min");
-        assert_eq!(battery_time(&Battery { charging: false, seconds_left: Some(5400), ..b.clone() }), "1 h 30 min left");
+        assert_eq!(battery_time(&b), "full in 14 min (est.)");
+        assert_eq!(battery_time(&Battery { seconds_left: Some(1500), ..b.clone() }), "full in 25 min (est.)");
+        assert_eq!(battery_time(&Battery { charging: false, seconds_left: Some(5400), ..b.clone() }), "1 h 30 min left (est.)");
         assert_eq!(battery_time(&Battery { charging: false, percent: 100, ..b }), "Fully charged");
     }
 
@@ -608,7 +616,7 @@ mod tests {
     fn health_tile_only_with_a_design_capacity() {
         let worn = Battery { percent: 64, full_mwh: 41_200, design_mwh: Some(47_500), cycles: Some(312), ..Default::default() };
         let tiles = battery_tiles(Some(&worn), Some(false));
-        assert_eq!(labels(&tiles), ["Battery", "Power source", "Battery health"]);
+        assert_eq!(labels(&tiles), ["Battery", "Power source", "Battery health (est.)"]);
         assert_eq!((tiles[2].value.as_str(), tiles[2].sub.as_str()), ("87%", "41.2 of 47.5 Wh design \u{b7} 312 cycles"));
         // No cycle count: the cycle part is left out, no "0 cycles".
         assert_eq!(health_tile(&Battery { cycles: None, ..worn.clone() }), Some(("87%".into(), "41.2 of 47.5 Wh design".into())));

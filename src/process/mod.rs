@@ -241,7 +241,8 @@ pub struct ProcessRow {
     pub read_bps: f64,
     pub write_bps: f64,
     /// Network send / receive rates (bytes/s), loopback left out; 0 while [`netio::state`] is
-    /// not `Running`.
+    /// not `Running`. Measured, not an estimate: the bytes the OS counted for the process
+    /// (rule 45).
     pub net_send_bps: f64,
     pub net_recv_bps: f64,
     pub peak_working_set: u64,

@@ -93,12 +93,14 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
         let diag: String = s.cpu.diag.iter().map(|(k, v)| format!("  {k} {v}")).collect();
         writeln!(out, "Clock    base {} MHz  max {}  boost {}  live {}{diag}", opt(s.cpu.base_mhz), opt(s.cpu.max_mhz), opt(s.cpu.boost_mhz), live)?;
     }
+    // The processor's own model: an estimate, marked in its label (rule 45).
+    let package = s.cpu.package_power().label("CPU package");
     match &s.cpu.power {
         Some(p) => {
             let packages: String = p.packages.iter().map(|(n, w)| format!("  package {n} {w:.1} W")).collect();
-            writeln!(out, "Power    CPU package {:.1} W{packages}  [{}]", p.watts, p.source)?;
+            writeln!(out, "Power    {package} {:.1} W{packages}  [{}]", p.watts, p.source)?;
         }
-        None => writeln!(out, "Power    CPU package not reported")?,
+        None => writeln!(out, "Power    {package} not reported")?,
     }
     if package_w.is_some() {
         // The "Power (est.)" column (#226): the biggest estimates and what no process was given.
@@ -255,7 +257,7 @@ mod tests {
         let want = "\
 CPU      25.0%  kernel  5.5%  cores 2  clock 3400 MHz
 Clock    base 3000 MHz  MaxMhz 4000  MhzLimit n/a  %ProcessorPerformance 113.3  ProcessorFrequency n/a  live true
-Power    CPU package 20.0 W  package 0 20.0 W  [RAPL]
+Power    CPU package (est.) 20.0 W  package 0 20.0 W  [RAPL]
 Power    est. per process (no idle level yet): attributed 3.00 W, not attributed 17.00 W; top: busy.exe (1200) 12.0% 2.4 W, System (4) 3.0% 0.6 W
 Memory    25.0%  4294967296 / 17179869184 bytes
 Faults   hard faults n/a  pages read 2.5/s
@@ -291,7 +293,7 @@ Groups   3 by app, largest: System (4) 1, busy.exe (1200) 1, idle.exe (1300) 1
         let want = "\
 CPU        n/a  kernel   n/a  cores 2  clock 3400 MHz
 Clock    base 3000 MHz  max 4000  boost n/a  live true  scaling 1.5
-Power    CPU package not reported
+Power    CPU package (est.) not reported
 Memory    25.0%  4294967296 / 17179869184 bytes
 Swap     n/a / 1073741824 bytes  commit n/a / n/a
 ";
