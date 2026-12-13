@@ -1075,13 +1075,10 @@ pub fn stroke_outside(frame: egui::Frame) -> egui::Frame {
 /// edit like a button and makes it at least `interact_size.y` tall). `frame: false` leaves out
 /// the background and border but keeps the margin, like 0.29's `TextEdit::frame(false)`.
 /// 0.37 also counts the margin into `desired_width`, so callers add 8 px to keep the old width.
-/// The text is aligned like the surrounding layout, as up to 0.37 (0.38 always puts it left,
-/// centred for one line and at the top for several).
 pub fn text_edit<'t>(edit: egui::TextEdit<'t>, frame: bool) -> impl egui::Widget + 't {
     move |ui: &mut Ui| {
         ui.scope(|ui| {
             ui.spacing_mut().interact_size.y = 0.0;
-            let edit = edit.align(ui.layout().align2());
             let margin = egui::Margin::symmetric(4, 2);
             ui.add(if frame { edit.margin(margin) } else { edit.frame(egui::Frame::NONE.inner_margin(margin)) })
         })
