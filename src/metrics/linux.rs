@@ -10,7 +10,8 @@
 //!   column for Intel and amdgpu) and NVIDIA NVML (`dlopen`).
 //! * Thermal: hwmon (`k10temp`, `zenpower`, `coretemp` for the CPU) and `thermal_zone*`. A GPU
 //!   driver's hwmon chip (amdgpu edge / junction / mem, xe pkg / vram, i915 package) gives that
-//!   GPU its temperatures, matched by PCI device; NVML gives NVIDIA's.
+//!   GPU its temperatures, matched by PCI device; NVML gives NVIDIA's. A drive's chip (`nvme`,
+//!   `drivetemp`) gives that disk its temperature ([`super::drive_temp`]), not a board reading.
 //! * CPU package power: powercap `intel-rapl:<N>/energy_uj` (`package-<N>`), where readable.
 //! * Uptime `/proc/uptime`, open files `/proc/sys/fs/file-nr`, threads `/proc/loadavg`.
 //!
@@ -143,6 +144,8 @@ pub struct Collector {
     /// Used and total bytes of the file systems on each disk (device -> bytes), and when asked.
     disk_spaces: Storage,
     disk_spaces_at: Option<Instant>,
+    /// Each drive's own temperature from its hwmon chip, read on a worker thread (#225).
+    drive_temps: super::drive_temp::Poll,
     prev_net: Option<NetMark>,
     /// Static cpufreq figures (kHz) read once: max, base.
     freq_max: Option<u64>,
@@ -194,6 +197,7 @@ impl Collector {
             disk_models: HashMap::new(),
             disk_spaces: Storage::default(),
             disk_spaces_at: None,
+            drive_temps: super::drive_temp::Poll::new(super::drive_temp::hwmon::SysfsReader::new("/")),
             prev_net: None,
             freq_max: read_u64(cpu0.join("cpuinfo_max_freq")),
             freq_base: read_u64(cpu0.join("base_frequency")).or_else(|| read_u64(cpu0.join("amd_pstate_nominal_freq"))),
@@ -344,6 +348,7 @@ impl Collector {
             d.space = self.disk_spaces.each.get(&d.id).copied();
         }
         snap.disk.space = self.disk_spaces.all;
+        self.drive_temps.fill(&mut drives);
         snap.disk.drives = drives;
         self.prev_disk_stats = stats;
     }
@@ -442,6 +447,11 @@ impl Collector {
         let mut chips = Vec::new();
         for h in entries("/sys/class/hwmon", "hwmon") {
             let Some(name) = read(h.join("name")).map(|n| n.trim().to_string()) else { continue };
+            // A drive's own chip (nvme, drivetemp) is that drive's temperature on the Disk view,
+            // read seldom and off this thread; asking it here each tick would ask the drive.
+            if super::drive_temp::drive_chip(&name) {
+                continue;
+            }
             let dev = h.join("device");
             let gpu = read(dev.join("class")).is_some_and(|c| c.trim().starts_with("0x03"));
             let mut power = power_of(&dev);

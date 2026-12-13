@@ -1459,6 +1459,8 @@ impl App {
         let disks_separated = self.settings.window.disks_separated && snap.disk.drives.len() >= 2;
         // Only where it is shown: elsewhere a hybrid laptop's discrete GPU stays free to power down.
         crate::metrics::set_gpu_detail((gpus_separated || self.perf.gpu_activity) && self.page == Page::Performance && self.device == Device::Gpu);
+        // The drives are asked for their temperature only while the Disk or Thermals view lists it.
+        crate::metrics::drive_temp::set_wanted(self.page == Page::Performance && matches!(self.device, Device::Disk | Device::Thermal));
         let fd = FrameData { snap: &snap, hist: &hist, rows: &rows, smooth: &smooth, pal, metric_colors: self.metric_colors(), bloom: self.bloom(), phase, glide: hf && interval.is_some(), time: ctx.input(|i| i.time), show_self: self.settings.general.show_self_in_reports, lasting, gpus_separated, disks_separated };
 
         if self.popout_only {

@@ -341,6 +341,7 @@ impl App {
         // Nothing shows them now; the next shown frame turns them back on where needed.
         crate::process::netio::set_wanted(false);
         crate::metrics::set_gpu_detail(false);
+        crate::metrics::drive_temp::set_wanted(false);
     }
 
     /// The Settings section.

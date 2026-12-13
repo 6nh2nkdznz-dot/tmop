@@ -219,7 +219,7 @@ pub fn volumes_storage(disks: &[DiskUse], space_of: impl Fn(&str) -> Option<(u64
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn windows_drive(d: &DiskUse, model: &str, firmware: &str) -> DiskDrive {
     let name = format!("Disk {}", d.0);
-    DiskDrive { id: d.0.to_string(), title: disk_title(&name, &d.1), name, volumes: d.1.clone(), model: model.to_string(), firmware: firmware.to_string(), active_pct: d.2, read_bps: d.3, write_bps: d.4, space: None }
+    DiskDrive { id: d.0.to_string(), title: disk_title(&name, &d.1), name, volumes: d.1.clone(), model: model.to_string(), firmware: firmware.to_string(), active_pct: d.2, read_bps: d.3, write_bps: d.4, space: None, temperature: None }
 }
 
 /// A disk's model from the vendor and product its device reports, either of which may be empty
