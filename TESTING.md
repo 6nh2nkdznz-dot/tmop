@@ -65,7 +65,9 @@ make it pass.
 
 CI measures it (`.github/workflows/coverage.yml`): the same tests as `cargo test --locked`, on
 Windows and Linux, on pushes to main and on pull requests that touch code. It is report only: it
-has no target and never fails a pull request. The job summary has line coverage per module, and
+has no target and never fails a pull request, not even when the coverage tooling itself fails (a
+download error, say): the job stays green and its summary and a warning say that coverage was not
+measured in that run. The job summary has line coverage per module, and
 the lcov and HTML reports are attached as an artifact (`coverage-Windows`, `coverage-Linux`).
 The tests that need root (see above) are not part of the coverage run.
 
