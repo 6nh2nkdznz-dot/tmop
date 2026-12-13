@@ -1131,7 +1131,7 @@ impl App {
         let net_note = net_reason.or_else(|| process::netio::events_lost().note());
         // What the "Power (est.)" column is, and the package power no process was given (#226).
         let package_w = fd.snap.cpu.power.as_ref().map(|p| p.watts);
-        let power_note = process::power::header_note(package_w, process::power::unattributed(fd.rows, package_w));
+        let power_note = process::power::header_note(package_w, process::power::unattributed(fd.rows, package_w), fd.snap.cpu.power_idle_w);
         // The columns in the order the user chose (Name stays first, it carries the tree); hidden
         // ones keep their place for when they return. `shown[place]` indexes `ORDER`, and each
         // trend column travels with its data column (`places`).
@@ -2847,7 +2847,7 @@ mod tests {
         let mut lone = row(20, 1, 7, "busy.exe");
         lone.cpu_pct = 5.0;
         let mut rows = vec![host, child, lone];
-        process::power::split(&mut rows, Some(44.0), Some(29.0));
+        process::power::split(&mut rows, Some(44.0), Some(29.0), 0.0);
         let visible = vec![0, 1, 2];
         let g = group_rows(Os::Windows, &rows, &visible, true, Column::Power, true, rows.len());
         assert_eq!(g.bg, vec![0, 2], "the group ranks by its total");
@@ -2865,7 +2865,7 @@ mod tests {
         let shown = vec![rows[0].clone(), rows[2].clone(), rows[1].clone()];
         let g = group_rows(Os::Windows, &shown, &visible, true, Column::Power, true, 2);
         assert_eq!(g.aggs[&0].power(), shown[0].power_w);
-        process::power::split(&mut rows, None, Some(29.0));
+        process::power::split(&mut rows, None, Some(29.0), 0.0);
         let g = group_rows(Os::Windows, &rows, &visible, true, Column::Power, true, rows.len());
         assert_eq!(g.aggs[&0].power(), None);
         let csv = csv_of(&rows, rows.len(), &entries, &g.aggs, &cols, false, 16, false, "");

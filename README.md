@@ -493,11 +493,16 @@ command also expects the fork's GitHub Pages site with `install.sh`).
 - **Power per process (*Power (est.)*):** no operating system measures power per program, so
   this column is an estimate, made from figures TMOP reads anyway. TMOP takes the CPU package
   power above the machine's idle level (the 5th percentile of the last 3600 readings, once it has ten)
-  and splits it between the programs by the CPU time each used in that update; the idle and base
-  power, and work no listed program did (such as interrupts), go to no program and show as *system
-  idle / not attributed* in the header's tooltip. The part given out is never less than the
+  and splits it by the CPU time used in that update: each program gets its part of all the CPU's
+  busy time. The idle and base power, and the share of the work no listed program did (such as
+  interrupts, or programs that started and ended within the update), go to no program and show as
+  *system idle / not attributed* in the header's tooltip. The part given out is never less than the
   programs' share of the CPU's whole capacity, so right after TMOP starts, before it knows the idle
-  level, that share is what you see. Why not simpler: splitting all of the package power would give
+  level, that share is what you see, and it is lower. TMOP learns the idle level while it runs (3600
+  readings are an hour at one update a second, longer at a slower speed), so the same work can show
+  different watts in different sessions: fewer right after start, in a session that was busy all
+  along and after an hour of steady load. The header's tooltip shows the idle level in use.
+  Why not simpler: splitting all of the package power would give
   an idle PC's 25 to 30 W to whatever tiny program happened to run; splitting only by the share of
   the CPU's capacity gave a busy single-thread loop 2.7 W on a 16-thread desktop whose package power
   it raised from 30 to 44 W. The figures are as good as the CPU's own power estimate, react to

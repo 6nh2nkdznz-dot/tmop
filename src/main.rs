@@ -100,7 +100,7 @@ fn dump(out: &mut dyn Write) -> io::Result<()> {
     let (s, mut procs) = c.collect();
     let package_w = s.cpu.power.as_ref().map(|p| p.watts);
     // Two samples hold no idle level: the estimate here is the capacity share only.
-    tmop::process::power::split(&mut procs, package_w, None);
+    tmop::process::power::split(&mut procs, package_w, None, s.cpu.total_pct);
     writeln!(out, "CPU     {:5.1}%  kernel {:4.1}%  cores {}  clock {} MHz", s.cpu.total_pct, s.cpu.kernel_pct, s.cpu.per_core_pct.len(), opt(s.cpu.current_mhz))?;
     if cfg!(windows) {
         writeln!(

@@ -97,6 +97,9 @@ pub struct CpuSample {
     pub name: String,
     /// Package power (#216), where the system reports it; see [`cpu_power`].
     pub power: Option<cpu_power::CpuPower>,
+    /// The idle level the "Power (est.)" column measured this sample against (#226), set by the
+    /// sampler; `None` while it is not known yet.
+    pub power_idle_w: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1011,7 +1014,7 @@ impl Sampler {
                             // Invariant: CPU% normalisers divide by it.
                             snap.cpu.logical_count = snap.cpu.logical_count.max(1);
                             // The "Power (est.)" column (#226): arithmetic on this sample's figures.
-                            power_split.attribute(&mut procs, snap.cpu.power.as_ref().map(|p| p.watts));
+                            snap.cpu.power_idle_w = power_split.attribute(&mut procs, snap.cpu.power.as_ref().map(|p| p.watts), snap.cpu.total_pct);
                             let (snap, procs) = (Arc::new(snap), Arc::new(procs));
                             if let Ok(mut g) = shared.lock() {
                                 // Copy-on-write: clones only if a frame still holds the old one.
