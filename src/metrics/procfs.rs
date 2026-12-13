@@ -563,6 +563,21 @@ softirq 1 2 3
         assert!((busy - 17.0).abs() < 1e-3 && (kern - 7.0).abs() < 1e-3, "{busy} {kern}");
     }
 
+    /// Review of #249: `tick_delta_pct` gives no share once a counter it is given went back. The
+    /// kernel's iowait field does go back (Documentation/filesystems/proc.rst: "The value of iowait
+    /// field in /proc/stat will decrease in certain conditions"): a sleeping CPU's time moves from
+    /// iowait to idle when the task it waited for wakes elsewhere. Idle and iowait are added up
+    /// before the shares are taken, so that move is not a counter going back and the share stays.
+    #[test]
+    fn iowait_going_back_into_idle_keeps_the_share() {
+        // One second of a core at USER_HZ 100: +5 user, +2 system, +1 softirq, idle +97 while
+        // iowait gave back 5 ticks of what it had counted to idle.
+        let (_, a) = parse_stat("cpu0 81234 12 20456 3412339 9015 0 3121 0 0 0\n");
+        let (_, b) = parse_stat("cpu0 81239 12 20458 3412436 9010 0 3122 0 0 0\n");
+        let (busy, kern) = super::super::common::tick_delta_pct(a[0].1, b[0].1).expect("a share, not a gap");
+        assert!((busy - 8.0).abs() < 1e-3 && (kern - 3.0).abs() < 1e-3, "{busy} {kern}");
+    }
+
     const MEMINFO: &str = "MemTotal:       16303580 kB
 MemFree:         9812516 kB
 MemAvailable:   13512300 kB
