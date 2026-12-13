@@ -1,0 +1,82 @@
+name: Coverage
+
+# Report only (#240): how much of the code the tests reach, per module and per OS. It has no
+# target and never gates a pull request; the tests themselves are gated by the CI workflow. Runs
+# on pushes to main and on pull requests that touch code, tests or build inputs.
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'tests/**', 'engine/**', 'build.rs', 'Cargo.toml', 'Cargo.lock', 'scripts/coverage-summary.ps1', '.github/workflows/coverage.yml']
+  pull_request:
+    paths: ['src/**', 'tests/**', 'engine/**', 'build.rs', 'Cargo.toml', 'Cargo.lock', 'scripts/coverage-summary.ps1', '.github/workflows/coverage.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  coverage:
+    name: Coverage (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    # Report only: a hiccup of the instrumented build must not turn a pull request red. A failing
+    # test fails the normal test jobs, which are the gate.
+    continue-on-error: true
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: Linux
+            os: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage-${{ matrix.name }}
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
+
+      # The same headless X server as the Linux test job, so x11_finds_a_window runs and counts.
+      - name: Xvfb
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb x11-utils libxkbcommon-x11-0
+          Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 &
+          for _ in $(seq 50); do xdpyinfo -display :99 >/dev/null 2>&1 && break; sleep 0.1; done
+          xdpyinfo -display :99 | grep -q X-Resource
+          echo "TMOP_TEST_X11_DISPLAY=:99" >> "$GITHUB_ENV"
+
+      # The same run as `cargo test --locked` in the CI workflow (default features, all targets),
+      # instrumented. --no-fail-fast and --ignore-run-fail: a failing test still gives a report.
+      - name: Test with coverage
+        run: cargo llvm-cov --locked --no-report --no-fail-fast --ignore-run-fail
+
+      - name: Reports
+        run: |
+          mkdir -p coverage
+          cargo llvm-cov report --lcov --output-path coverage/lcov.info
+          cargo llvm-cov report --html --output-dir coverage
+          cargo llvm-cov report --summary-only | tee coverage/summary.txt
+
+      - name: Summary per module
+        run: pwsh -NoProfile -File scripts/coverage-summary.ps1 -Lcov coverage/lcov.info -Title "${{ matrix.name }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: coverage-${{ matrix.name }}
+          path: coverage
+          if-no-files-found: error
