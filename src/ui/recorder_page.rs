@@ -5,6 +5,7 @@ use super::pro_pages::{clock_of, TOOLBAR_H, TOOLBAR_ROW_GAP, fmt_span, hm_of, li
 use super::theme::{self, with_alpha};
 use super::widgets::{self, draw_graph, Button, ButtonKind, Graph, GraphLine, Icon, ScrollArea029 as _};
 use super::{fmt_hms, App, FrameData};
+use crate::metrics::reading::pct0;
 use crate::metrics::Series;
 use crate::pro::recorder::{self, EventKind, Record};
 use crate::process::format_bytes;
@@ -337,7 +338,7 @@ impl App {
                 }
                 s
             };
-            let (cpu, mem, disk, gpu) = (series(&|r| r.cpu), series(&|r| r.mem_pct), series(&|r| r.disk_pct), series(&|r| r.gpu));
+            let (cpu, mem, disk, gpu) = (series(&|r| r.cpu_reading().graph()), series(&|r| r.mem_pct), series(&|r| r.disk_pct), series(&|r| r.gpu));
             let smooth = self.settings.graphs.smooth_curves;
             // TODO(#242): the records are placed one step apart. The ring and the recorded files
             // keep a wall-clock time to the second only, so samples taken faster than once a second
@@ -381,7 +382,7 @@ impl App {
             }
             let r = records[hovered.map(|h| h.1).unwrap_or(n - 1)];
             let top = r.top.split('|').next().unwrap_or("");
-            let mut text = format!("{} \u{b7} CPU {:.0}% \u{b7} RAM {:.0}% \u{b7} Disk {:.0}% \u{b7} GPU {:.0}%", clock_of(&r.time), r.cpu, r.mem_pct, r.disk_pct, r.gpu);
+            let mut text = format!("{} \u{b7} CPU {} \u{b7} RAM {:.0}% \u{b7} Disk {:.0}% \u{b7} GPU {:.0}%", clock_of(&r.time), r.cpu_reading().text(pct0), r.mem_pct, r.disk_pct, r.gpu);
             if !top.is_empty() {
                 text.push_str(&format!(" \u{b7} {top}"));
             }

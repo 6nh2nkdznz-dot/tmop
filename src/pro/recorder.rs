@@ -7,6 +7,7 @@
 //! (or a folder the user picks) until stopped or until an optional time limit.
 
 use crate::docker::model::Totals;
+use crate::metrics::reading::{parse_cell, Reading};
 use crate::metrics::Snapshot;
 use crate::process::ProcessRow;
 use std::collections::{HashMap, VecDeque};
@@ -21,8 +22,9 @@ pub const CSV_HEADER: &str = "time,cpu_pct,kernel_pct,clock_mhz,memory_pct,memor
 pub struct Record {
     /// Local time `YYYY-MM-DD HH:MM:SS`.
     pub time: String,
-    pub cpu: f32,
-    pub kernel: f32,
+    /// CPU busy and kernel share (%); `None`, an empty cell, for a sample without a share (#243).
+    pub cpu: Option<f32>,
+    pub kernel: Option<f32>,
     pub clock_mhz: u32,
     pub mem_pct: f32,
     pub mem_used: u64,
@@ -51,14 +53,24 @@ pub struct Record {
 }
 
 impl Record {
+    /// The CPU busy share: measured, as [`crate::metrics::CpuSample::total`].
+    pub fn cpu_reading(&self) -> Reading<f32> {
+        Reading::measured(self.cpu)
+    }
+
+    /// The CPU kernel share: measured.
+    pub fn kernel_reading(&self) -> Reading<f32> {
+        Reading::measured(self.kernel)
+    }
+
     pub fn from_snapshot(s: &Snapshot, rows: &[ProcessRow]) -> Self {
         let mut top: Vec<&ProcessRow> = rows.iter().filter(|r| r.pid != 0).collect();
         top.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
         let top = top.iter().take(3).map(|r| format!("{} {:.1}%", r.name.replace([',', '|', '\n'], " "), r.cpu_pct)).collect::<Vec<_>>().join("|");
         Record {
             time: super::display_stamp(),
-            cpu: s.cpu.total_pct,
-            kernel: s.cpu.kernel_pct,
+            cpu: s.cpu.total().value(),
+            kernel: s.cpu.kernel().value(),
             clock_mhz: s.cpu.current_mhz.unwrap_or(0),
             mem_pct: s.memory.used_pct,
             mem_used: s.memory.total.saturating_sub(s.memory.available),
@@ -79,10 +91,10 @@ impl Record {
 
     pub fn to_csv(&self) -> String {
         format!(
-            "{},{:.2},{:.2},{},{:.2},{},{:.2},{:.0},{:.0},{:.0},{:.0},{:.2},{},{},{},{},{:.2},{},{},{}",
+            "{},{},{},{},{:.2},{},{:.2},{:.0},{:.0},{:.0},{:.0},{:.2},{},{},{},{},{:.2},{},{},{}",
             self.time,
-            self.cpu,
-            self.kernel,
+            self.cpu_reading().cell(|v| format!("{v:.2}")),
+            self.kernel_reading().cell(|v| format!("{v:.2}")),
             self.clock_mhz,
             self.mem_pct,
             self.mem_used,
@@ -113,8 +125,9 @@ impl Record {
         }
         Some(Record {
             time: f[0].to_string(),
-            cpu: f[1].parse().ok()?,
-            kernel: f[2].parse().ok()?,
+            // An empty cell is no reading (#243); older files always have a number here.
+            cpu: parse_cell(f[1])?,
+            kernel: parse_cell(f[2])?,
             clock_mhz: f[3].parse().unwrap_or(0),
             mem_pct: f[4].parse().ok()?,
             mem_used: f[5].parse().unwrap_or(0),
@@ -403,7 +416,7 @@ mod tests {
 
     fn snap(seq: u64, cpu: f32) -> Snapshot {
         let mut s = Snapshot { seq, ..Default::default() };
-        s.cpu.total_pct = cpu;
+        s.cpu.total_pct = Some(cpu);
         s.memory.total = 1000;
         s.memory.available = 400;
         s.memory.used_pct = 60.0;
@@ -423,7 +436,7 @@ mod tests {
         r.docker_mem = 512 * 1024 * 1024;
         r.hard_faults = Some(12.25);
         let back = Record::from_csv(&r.to_csv()).unwrap();
-        assert_eq!(back.cpu, 12.5);
+        assert_eq!(back.cpu, Some(12.5));
         assert_eq!(back.mem_used, 600);
         assert_eq!(back.top, r.top);
         assert_eq!(back.docker_running, 3);
@@ -448,11 +461,44 @@ mod tests {
         assert_eq!(Record::from_csv(&before_faults).map(|o| (o.docker_mem, o.hard_faults, o.cpu_power_w)), Some((512 * 1024 * 1024, None, None)));
     }
 
+    /// A sample without a CPU share (#243) is recorded as empty cells and loads as no reading,
+    /// not as 0 %; a cell that is not a number drops the row, as before.
+    #[test]
+    fn a_sample_without_a_cpu_share_is_an_empty_cell() {
+        let mut s = snap(1, 0.0);
+        s.cpu.total_pct = None;
+        let r = Record::from_snapshot(&s, &[]);
+        assert_eq!((r.cpu, r.kernel), (None, None));
+        let line = r.to_csv();
+        assert!(line.split(',').nth(1) == Some("") && line.split(',').nth(2) == Some(""), "{line}");
+        let back = Record::from_csv(&line).unwrap();
+        assert_eq!((back.cpu, back.kernel, back.mem_pct), (None, None, 60.0));
+        let garbage = line.replacen(",,", ",x,", 1);
+        assert_eq!(Record::from_csv(&garbage), None);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(crate::metrics::props::config(256))]
+
+        /// Rule 36 for a Flight Recorder row: whether each CPU share was there survives the file.
+        #[test]
+        fn a_row_keeps_whether_the_cpu_shares_were_there(cpu in proptest::option::of(0.0..100.0f32), kernel in proptest::option::of(0.0..100.0f32)) {
+            let r = Record { time: "2026-12-13 10:00:00".into(), cpu, kernel, ..Default::default() };
+            let back = Record::from_csv(&r.to_csv()).expect("a row TMOP wrote loads");
+            for (was, is) in [(cpu, back.cpu), (kernel, back.kernel)] {
+                proptest::prop_assert_eq!(was.is_some(), is.is_some());
+                if let (Some(a), Some(b)) = (was, is) {
+                    proptest::prop_assert!((a - b).abs() <= 0.005 + a * f32::EPSILON * 4.0, "{a} came back as {b}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn legacy_csv_row_parses_with_zero_docker_totals() {
         let legacy = "2026-10-15 10:00:00,12.50,3.00,2400,55.00,1000,1.00,0,0,0,0,0.00,45.0,120,a 1.0%|b 2.0%";
         let r = Record::from_csv(legacy).unwrap();
-        assert_eq!(r.cpu, 12.5);
+        assert_eq!(r.cpu, Some(12.5));
         assert_eq!(r.processes, 120);
         assert_eq!(r.top, "a 1.0%|b 2.0%");
         assert_eq!((r.docker_running, r.docker_cpu, r.docker_mem), (0, 0.0, 0));
@@ -477,7 +523,7 @@ mod tests {
         assert_eq!(rec.stop(), Some(path.clone()));
         let rows = load(&path).unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].cpu, 7.0);
+        assert_eq!(rows[1].cpu, Some(7.0));
         let flight = rec.save_flight().unwrap();
         assert_eq!(load(&flight).unwrap().len(), 3);
         assert!(list(&dir).len() >= 2);

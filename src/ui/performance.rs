@@ -14,6 +14,7 @@ use super::widgets::{self, draw_graph, Button, ButtonSize, Graph, GraphLine, Ico
 use super::{App, Device, FrameData};
 use crate::docker::model::{Container, EngineStatus};
 use crate::metrics::drive_temp::Level as DriveLevel;
+use crate::metrics::reading::{pct0, Reading};
 use crate::metrics::{Clock, DiskDrive, History, SampleStamps, GpuAdapter, GpuTempKind, Series, SOURCES};
 use crate::process::{format_bytes, format_rate};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Shape, Stroke};
@@ -327,7 +328,7 @@ impl App {
         match d {
             Device::Cpu => {
                 let ghz = s.cpu.current_mhz.filter(|_| self.caps.clocks).map(|m| format!(" \u{b7} {:.2} GHz", m as f32 / 1000.0)).unwrap_or_default();
-                DevView { value: format!("{:.0}%{ghz}", s.cpu.total_pct), lines: vec![(&fd.hist.cpu, c, (0.0, 100.0))], dashed_second: false }
+                DevView { value: format!("{}{ghz}", s.cpu.total().text(pct0)), lines: vec![(&fd.hist.cpu, c, (0.0, 100.0))], dashed_second: false }
             }
             Device::Memory => DevView {
                 value: bytes_pair(s.memory.total.saturating_sub(s.memory.available), s.memory.total),
@@ -496,11 +497,11 @@ impl App {
                     (c, Some(b)) => format!("{c} cores \u{b7} {threads} threads \u{b7} base {:.2} GHz", b as f32 / 1000.0),
                     (c, None) => format!("{c} cores \u{b7} {threads} threads"),
                 };
-                let hd = Head { title: &name, sub, value: (format!("{:.0}", fd.smooth.cpu), "%".into()), side: format!("{:.0}% kernel", s.cpu.kernel_pct) };
+                let hd = Head { title: &name, sub, value: fd.smooth.cpu_share().text_unit(|v| format!("{v:.0}"), "%"), side: format!("{} kernel", s.cpu.kernel().text(pct0)) };
                 cy += head(&p, &pal, ix, cy, iw, &hd) + 10.0;
                 let accent = pal.accent;
                 let lines = [PlotLine::new(&fd.hist.cpu, accent, (0.0, 100.0)), PlotLine::new(&fd.hist.kernel, pal.text_faint, (0.0, 100.0)).dashed(pal.text_faint)];
-                let readout = |age: usize| format!("{} \u{b7} {:.0}% \u{b7} {:.0}%", pc.ago(age), at(&fd.hist.cpu, age), at(&fd.hist.kernel, age));
+                let readout = |age: usize| format!("{} \u{b7} {} \u{b7} {}", pc.ago(age), share_at(&fd.hist.cpu, age), share_at(&fd.hist.kernel, age));
                 let (ph, hover) = plot(ui, &pc, "cpu", ix, cy, gw, 200.0, 36.0, &percent_labels(), &lines, &readout);
                 if figure {
                     let temp = s.thermal.cpu.as_ref().map(|c| c.1).or_else(|| s.thermal.board_max_c()).map(|t| self.temp(t)).unwrap_or_else(|| "\u{2014}".to_string());
@@ -1008,21 +1009,21 @@ impl App {
             for (i, series) in fd.hist.per_core.iter().enumerate() {
                 let (col, row) = (i % cols, i / cols);
                 let cell = Rect::from_min_size(pos2(c.left() + col as f32 * (cw + 6.0), cy + row as f32 * 62.0), vec2(cw, 56.0));
-                let pct = fd.smooth.per_core.get(i).copied().unwrap_or_else(|| series.last());
-                let f = (pct / 100.0).clamp(0.0, 1.0);
+                let pct = fd.smooth.core_share(i);
+                let f = (pct.bar() / 100.0).clamp(0.0, 1.0);
                 match self.perf.core_view {
                     CoreView::Graphs => {
                         p.rect_filled(cell, 4.0, pal.well());
                         widgets::sparkline_timed(&p, Rect::from_min_max(pos2(cell.left() + 1.0, cell.top() + 18.0), cell.max - vec2(1.0, 1.0)), &[(series, pal.accent, (0.0, 100.0))], 0.2, false, fd.hist.sample_clock());
                         p.rect_stroke(cell, 4.0, Stroke::new(1.0_f32, pal.row_rule()), egui::StrokeKind::Outside);
                         p.text(cell.left_top() + vec2(6.0, 5.0), Align2::LEFT_TOP, i.to_string(), theme::mono(10.0), pal.text_faint);
-                        p.text(cell.right_top() + vec2(-6.0, 4.0), Align2::RIGHT_TOP, format!("{pct:.0}%"), theme::mono(11.0), pal.text_dim);
+                        p.text(cell.right_top() + vec2(-6.0, 4.0), Align2::RIGHT_TOP, pct.text(pct0), theme::mono(11.0), pal.text_dim);
                     }
                     CoreView::Heatmap => {
                         p.rect_filled(cell, 4.0, mix(pal.well(), pal.accent, f));
                         p.rect_stroke(cell, 4.0, Stroke::new(1.0_f32, pal.row_rule()), egui::StrokeKind::Outside);
                         let ink = if f > 0.55 { pal.body } else { pal.text };
-                        p.text(cell.center(), Align2::CENTER_CENTER, format!("{pct:.0}%"), theme::mono(11.0), ink);
+                        p.text(cell.center(), Align2::CENTER_CENTER, pct.text(pct0), theme::mono(11.0), ink);
                     }
                 }
             }
@@ -1103,7 +1104,7 @@ impl App {
             .into_iter()
             .filter(|_| self.caps.clocks)
             .chain([
-            ("Kernel time", format!("{:.1}%", s.cpu.kernel_pct)),
+            ("Kernel time", s.cpu.kernel().text(|v| format!("{v:.1}%"))),
             (crate::pro::power::scheme_words().0, plan),
             ("Sockets", det.sockets.max(1).to_string()),
             ("Physical cores", det.cores.to_string()),
@@ -1408,6 +1409,12 @@ fn at(s: &Series, age: usize) -> f32 {
     s.values.len().checked_sub(1 + age).and_then(|i| s.values.get(i)).copied().unwrap_or(0.0)
 }
 
+/// A CPU share `age` updates old as the hover readout writes it: "\u{2014}" for a sample without
+/// one (NaN in the history, #243) or one the series does not have.
+fn share_at(s: &Series, age: usize) -> String {
+    Reading::measured(s.values.len().checked_sub(1 + age).and_then(|i| s.values.get(i)).copied()).text(pct0)
+}
+
 /// "-m:ss" for a sample `age` updates old.
 fn ago(iv: Option<Duration>, age: usize) -> String {
     match iv {
@@ -1667,7 +1674,7 @@ mod tests {
         let (one, two) = (Some(Duration::from_secs(1)), Some(Duration::from_secs(2)));
         for i in 0..50 {
             let mut snap = crate::metrics::Snapshot::default();
-            snap.cpu.total_pct = i as f32;
+            snap.cpu.total_pct = Some(i as f32);
             let (t, iv) = if i < 30 { (i as f64, one) } else { (31.0 + 2.0 * (i - 30) as f64, two) };
             h.push_at(&snap, t, iv);
         }

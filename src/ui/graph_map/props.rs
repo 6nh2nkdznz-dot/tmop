@@ -49,7 +49,7 @@ fn history(samples: &[Sample], cap: usize) -> History {
     for s in samples {
         ms += s.after_ms;
         let mut snap = Snapshot::default();
-        snap.cpu.total_pct = s.value;
+        snap.cpu.total_pct = Some(s.value);
         h.push_at(&snap, ms as f64 / 1000.0, s.interval);
     }
     h
@@ -224,7 +224,7 @@ proptest! {
         let (mut all, mut some) = (History::new(64), History::new(64));
         for (i, (s, t)) in samples.iter().zip(&times).enumerate() {
             let mut snap = Snapshot::default();
-            snap.cpu.total_pct = i as f32;
+            snap.cpu.total_pct = Some(i as f32);
             all.push_at(&snap, *t as f64 / 1000.0, s.interval);
             if keep[i] || i + 1 == samples.len() {
                 some.push_at(&snap, *t as f64 / 1000.0, s.interval);
@@ -452,8 +452,8 @@ impl Source for FixedSource {
         let mut snap = Snapshot::default();
         self.seq += 1;
         snap.seq = self.seq;
-        // As the collectors do: no share without an earlier reading shows as 0 % (rule 8).
-        snap.cpu.total_pct = self.prev.as_ref().and_then(|(p, _)| tick_delta_pct(*p, ticks)).map_or(0.0, |(busy, _)| busy);
+        // As the collectors do: no share without an earlier reading, no reading (rule 8, #243).
+        snap.cpu.total_pct = self.prev.as_ref().and_then(|(p, _)| tick_delta_pct(*p, ticks)).map(|(busy, _)| busy);
         snap.network = net_delta(self.prev.as_ref().map(|(_, m)| m), now, &counters, 0);
         self.prev = Some((ticks, (now, counters)));
         (snap, Vec::new())
@@ -513,8 +513,10 @@ fn the_whole_chain_gives_the_expected_points_and_text() {
     assert_eq!(hist.step, 0.125);
     assert_eq!(hist.times.iter().map(|s| s.t).collect::<Vec<_>>(), offsets.iter().map(|o| o.as_secs_f64()).collect::<Vec<_>>());
     assert_eq!(hist.times.iter().map(|s| s.gap).collect::<Vec<_>>(), [false, false, false, false, true, false, false, false]);
+    // The first sample has no share: a gap (NaN), not 0 % (#243).
     let cpu: Vec<f32> = hist.cpu.values.iter().copied().collect();
-    assert_eq!(cpu, [0.0, 25.0, 50.0, 10.0, 100.0, 0.0, 75.0, 40.0]);
+    assert!(cpu[0].is_nan(), "{cpu:?}");
+    assert_eq!(cpu[1..], [25.0, 50.0, 10.0, 100.0, 0.0, 75.0, 40.0]);
     let net: Vec<f32> = hist.net_rx.values.iter().copied().collect();
     // Bytes over 0.125 s, and over the 1 s of the pause.
     assert_eq!(net, [0.0, 1_024_000.0, 204_800.0, 512.0, 1_000_000.0, 0.0, 102_400.0, 1024.0]);
@@ -531,9 +533,9 @@ fn the_whole_chain_gives_the_expected_points_and_text() {
         points(&mut t, &hist.cpu.values, 100.0),
         vec![
             (vec![(370.0, 0.0), (380.0, 100.0), (390.0, 25.0), (400.0, 60.0)], true),
-            (vec![(260.0, 100.0), (270.0, 75.0), (280.0, 50.0), (290.0, 90.0)], false),
+            (vec![(270.0, 75.0), (280.0, 50.0), (290.0, 90.0)], false),
         ],
-        "CPU: by time, broken at the pause"
+        "CPU: by time, broken at the pause, no point for the first sample"
     );
     let top = round_top(peak(&hist.net_rx.values, 1024.0), 1024.0);
     assert_eq!(top, 1_024_000.0, "the peak is a round top already");
@@ -547,7 +549,7 @@ fn the_whole_chain_gives_the_expected_points_and_text() {
     );
 
     // The text: what the cards print from the snapshot is the newest drawn sample's text.
-    assert_eq!(format!("{:.0}%", snap.cpu.total_pct), "40%");
+    assert_eq!(snap.cpu.total().text(crate::metrics::reading::pct0), "40%");
     assert_eq!(format!("{:.0}%", current(&hist.cpu.values).expect("a reading")), "40%");
     assert_eq!(format_rate(snap.network.rx_bps), "1.0 KB/s");
     assert_eq!(format_rate(current(&hist.net_rx.values).expect("a reading") as f64), "1.0 KB/s");

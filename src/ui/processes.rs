@@ -820,6 +820,12 @@ struct StripTile<'a> {
     net: bool,
 }
 
+/// The CPU tile's value and unit: "23" "%", or "\u{2014}" and no unit for a sample without a
+/// share (#243), never "\u{2014}%".
+fn cpu_strip_value(snap: &crate::metrics::Snapshot) -> (String, String) {
+    snap.cpu.total().text_unit(|v| format!("{v:.0}"), "%")
+}
+
 /// The four history tiles: the newest minute of CPU, memory, disk and network.
 fn history_strip(p: &egui::Painter, rect: Rect, fd: &FrameData<'_>, pal: &Palette, iv: Option<Duration>) {
     let tiles = kit::tile_strip(p, rect, pal, 4);
@@ -834,7 +840,7 @@ fn history_strip(p: &egui::Painter, rect: Rect, fd: &FrameData<'_>, pal: &Palett
     let net_hi = rx.max().max(tx.max()).max(100.0 * 1024.0);
     let disk_rate = format_rate(fd.snap.disk.read_bps + fd.snap.disk.write_bps);
     let net_rate = format_rate(net);
-    let first = format!("{:.0}", fd.snap.cpu.total_pct);
+    let (first, first_unit) = cpu_strip_value(fd.snap);
     let second = format!("{:.1}", used / (1u64 << 30) as f64);
     let (disk_v, disk_u) = split_unit(&disk_rate);
     let (net_v, net_u) = split_unit(&net_rate);
@@ -847,7 +853,7 @@ fn history_strip(p: &egui::Painter, rect: Rect, fd: &FrameData<'_>, pal: &Palett
         None => (format!("{n}"), format!("{}", n / 2)),
     };
     let cells = [
-        StripTile { label: "CPU", value: &first, unit: "%".into(), lines: vec![(&cpu, fd.metric("cpu"), (0.0, 100.0))], net: false },
+        StripTile { label: "CPU", value: &first, unit: first_unit, lines: vec![(&cpu, fd.metric("cpu"), (0.0, 100.0))], net: false },
         StripTile { label: "Memory", value: &second, unit: " GB".into(), lines: vec![(&mem, fd.metric("memory"), auto_range(&mem, fd.snap.memory.total as f32 * 0.02))], net: false },
         StripTile { label: "Disk", value: disk_v, unit: format!(" {disk_u}"), lines: vec![(&disk, fd.metric("disk"), (0.0, disk.max().max(1024.0 * 1024.0)))], net: false },
         StripTile { label: "Network", value: net_v, unit: format!(" {net_u}"), lines: vec![(&rx, fd.metric("network"), (0.0, net_hi)), (&tx, fd.metric("network"), (0.0, net_hi))], net: true },
@@ -3418,6 +3424,16 @@ mod tests {
     fn the_history_strip_yields_to_the_table() {
         assert_eq!(strip_height(500.0), STRIP_H);
         assert_eq!(strip_height(300.0), 0.0);
+    }
+
+    /// The CPU tile of the strip: a share with its unit; without one a dash and no unit (#243),
+    /// as the first sample after start has.
+    #[test]
+    fn the_strip_shows_no_unit_without_a_cpu_share() {
+        let mut s = crate::metrics::Snapshot::default();
+        assert_eq!(cpu_strip_value(&s), ("\u{2014}".to_string(), String::new()));
+        s.cpu.total_pct = Some(23.4);
+        assert_eq!(cpu_strip_value(&s), ("23".to_string(), "%".to_string()));
     }
 
     /// The history strip, every kind of cell and the context menu draw without panicking.

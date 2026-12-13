@@ -277,18 +277,19 @@ impl Collector {
         let (total, cores) = procfs::parse_stat(&stat);
         c.logical_count = if cores.is_empty() { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { cores.len() };
         if let Some(cur) = total {
-            if let Some((busy, kern)) = self.prev_sys.and_then(|p| tick_delta_pct(p, cur)) {
-                c.total_pct = busy;
-                c.kernel_pct = kern;
-            }
+            // No share (the first sample, a counter that went back): no reading, not 0 % (#243).
+            let share = self.prev_sys.and_then(|p| tick_delta_pct(p, cur));
+            c.total_pct = share.map(|s| s.0);
+            c.kernel_pct = share.map(|s| s.1);
             self.prev_sys = Some(cur);
         }
-        // Per logical CPU, matched by number (CPUs can go offline between samples).
+        // Per logical CPU, matched by number (CPUs can go offline between samples); one without a
+        // share (just online, a counter that went back) has no reading.
         let (mut pct, mut kpct) = (Vec::with_capacity(cores.len()), Vec::with_capacity(cores.len()));
         for (n, cur) in &cores {
-            let d = self.prev_cores.iter().find(|p| p.0 == *n).and_then(|p| tick_delta_pct(p.1, *cur)).unwrap_or((0.0, 0.0));
-            pct.push(d.0);
-            kpct.push(d.1);
+            let d = self.prev_cores.iter().find(|p| p.0 == *n).and_then(|p| tick_delta_pct(p.1, *cur));
+            pct.push(d.map(|d| d.0));
+            kpct.push(d.map(|d| d.1));
         }
         c.per_core_pct = pct;
         c.per_core_kernel_pct = kpct;

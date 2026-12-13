@@ -2,6 +2,7 @@
 //! snapshot and the process list (Summary hero, popout health line), and the process list
 //! grouped into apps (Summary top consumers, Performance top CPU consumers).
 
+use crate::metrics::reading::pct0;
 use crate::metrics::Snapshot;
 use crate::process::ProcessRow;
 use std::collections::{HashMap, HashSet};
@@ -80,7 +81,11 @@ pub struct Tracker {
 
 impl Tracker {
     pub fn update(&mut self, snap: &Snapshot, now: Instant) -> Lasting {
-        fn track(since: &mut Option<Instant>, pct: f32, levels: (f32, f32), now: Instant) -> Duration {
+        // No reading (`None`) is no input (#243): it neither starts nor ends a stretch.
+        fn track(since: &mut Option<Instant>, pct: Option<f32>, levels: (f32, f32), now: Instant) -> Duration {
+            let Some(pct) = pct else {
+                return since.map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
+            };
             if level_of(pct, levels) == Level::Critical {
                 now.saturating_duration_since(*since.get_or_insert(now))
             } else {
@@ -88,7 +93,7 @@ impl Tracker {
                 Duration::ZERO
             }
         }
-        Lasting { cpu: track(&mut self.cpu, snap.cpu.total_pct, CPU_LEVELS, now), disk: track(&mut self.disk, snap.disk.active_pct, DISK_LEVELS, now) }
+        Lasting { cpu: track(&mut self.cpu, snap.cpu.total().value(), CPU_LEVELS, now), disk: track(&mut self.disk, Some(snap.disk.active_pct), DISK_LEVELS, now) }
     }
 }
 
@@ -299,8 +304,11 @@ pub fn health(snap: &Snapshot, rows: &[ProcessRow], since: Option<Instant>, last
 
 /// [`health`] with the busiest app (name, CPU %) given by the caller, e.g. smoothed over several samples.
 pub fn health_with(snap: &Snapshot, busiest: Option<(String, f32)>, since: Option<Instant>, lasting: Lasting) -> Health {
-    let (mem, cpu, disk) = (snap.memory.used_pct, snap.cpu.total_pct, snap.disk.active_pct);
-    let levels = [(level_of(mem, MEMORY_LEVELS), 0), (settled(level_of(cpu, CPU_LEVELS), lasting.cpu), 1), (settled(level_of(disk, DISK_LEVELS), lasting.disk), 2)];
+    let (mem, disk) = (snap.memory.used_pct, snap.disk.active_pct);
+    // A sample without a CPU share says nothing about the CPU (#243): it is not under pressure.
+    let cpu_level = snap.cpu.total().value().map_or(Level::Good, |c| settled(level_of(c, CPU_LEVELS), lasting.cpu));
+    let cpu = snap.cpu.total().text(pct0);
+    let levels = [(level_of(mem, MEMORY_LEVELS), 0), (cpu_level, 1), (settled(level_of(disk, DISK_LEVELS), lasting.disk), 2)];
     // The worst resource decides; on a tie memory beats CPU beats disk.
     let (level, which) = levels.iter().rev().fold((Level::Good, 0), |best, &(l, i)| if l >= best.0 && l != Level::Good { (l, i) } else { best });
     let busy = busiest.as_ref().map(|(n, c)| format!("{n} is the busiest app right now ({c:.0}% CPU)."));
@@ -312,8 +320,8 @@ pub fn health_with(snap: &Snapshot, busiest: Option<(String, f32)>, since: Optio
             "almost full",
             format!("{mem:.0}% of memory is in use, so {} moves data to disk to free some, which makes apps feel slow.{}", crate::platform::os_subject(), lasted(since)),
         ),
-        (Level::Elevated, 1) => ("CPU is busy.".into(), "busy", format!("The processor is at {cpu:.0}%. {}", busy.unwrap_or_default()).trim().to_string()),
-        (Level::Critical, 1) => ("CPU is under heavy load.".into(), "under heavy load", format!("The processor is at {cpu:.0}%. {}{}", busy.unwrap_or_default(), lasted(since)).trim().to_string()),
+        (Level::Elevated, 1) => ("CPU is busy.".into(), "busy", format!("The processor is at {cpu}. {}", busy.unwrap_or_default()).trim().to_string()),
+        (Level::Critical, 1) => ("CPU is under heavy load.".into(), "under heavy load", format!("The processor is at {cpu}. {}{}", busy.unwrap_or_default(), lasted(since)).trim().to_string()),
         (Level::Elevated, _) => ("Disk is busy.".into(), "busy", format!("The disk is active {disk:.0}% of the time. {}", busy.unwrap_or_default()).trim().to_string()),
         (Level::Critical, _) => ("Disk is saturated.".into(), "saturated", format!("The disk is active {disk:.0}% of the time, so anything waiting for it feels slow.{}", lasted(since))),
     };
@@ -344,7 +352,7 @@ mod tests {
     fn snap(mem: f32, cpu: f32, disk: f32) -> Snapshot {
         let mut s = Snapshot::default();
         s.memory.used_pct = mem;
-        s.cpu.total_pct = cpu;
+        s.cpu.total_pct = Some(cpu);
         s.disk.active_pct = disk;
         s
     }

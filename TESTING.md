@@ -93,6 +93,32 @@ painting itself (line width, glow, fill, the easing of an auto-scaled top); for 
 compare headless renders before and after (run a frame, tessellate, rasterise on the CPU) or look
 at the running program.
 
+## Readings
+
+A value TMOP shows, records or prints is measured, estimated or not there at all (#243). The
+snapshot holds a value that can be missing as an `Option`, never as 0; whether a field is
+measured or estimated is fixed per field, in its accessor (`CpuSample::total`, ...), which wraps
+it in a `Reading` (`src/metrics/reading.rs`). That type is the one way from such a field to text
+("—" for no reading, " (est.)" after an estimate), to `--dump` ("n/a"), to a CSV cell (empty) and
+to a graph value (NaN, which the graphs never draw). The CPU shares are the first values that go
+this way; the others follow in later steps.
+
+Rules 33-37, written out at the top of `reading.rs`, continue the numbered list: no reading is
+never shown as a number, a value shows as itself, an estimate always carries its mark, a CSV
+cell (and a Flight Recorder row) reads back as written, and an alert takes no input from no
+reading and fires only on a stretch its values stand for (no more than three samples in a row
+without one). They are checked with generated inputs in `reading.rs`, `src/pro/recorder.rs` and
+`src/alerts.rs`.
+
+`TMOP --dump` is written by a pure function of one sample (`src/dump.rs`). Its golden tests print
+a fixed sample with measured values, an estimate and values without a reading, and compare the
+text line for line, so a change in what is printed is always deliberate: change the expected
+text in the same commit.
+
+```sh
+cargo test --locked --lib -- metrics::reading dump:: pro::recorder alerts::   # the readings
+```
+
 ## Measuring coverage
 
 CI measures it (`.github/workflows/coverage.yml`): the same tests as `cargo test --locked`, on

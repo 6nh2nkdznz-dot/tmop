@@ -530,20 +530,19 @@ impl Collector {
             }
         };
         c.logical_count = loads.len();
-        c.per_core_pct = vec![0.0; loads.len()];
-        c.per_core_kernel_pct = vec![0.0; loads.len()];
+        // A core without a share (the first sample, no ticks counted) has no reading, not 0 % (#243).
+        c.per_core_pct = vec![None; loads.len()];
+        c.per_core_kernel_pct = vec![None; loads.len()];
         if self.prev_cores.len() == loads.len() {
             let deltas: Vec<Ticks> = self.prev_cores.iter().zip(&loads).map(|(p, l)| load_delta(*p, *l)).collect();
             for (i, d) in deltas.iter().enumerate() {
-                if let Some((busy, kern)) = tick_delta_pct(Ticks::default(), *d) {
-                    c.per_core_pct[i] = busy;
-                    c.per_core_kernel_pct[i] = kern;
-                }
+                let share = tick_delta_pct(Ticks::default(), *d);
+                c.per_core_pct[i] = share.map(|s| s.0);
+                c.per_core_kernel_pct[i] = share.map(|s| s.1);
             }
-            if let Some((busy, kern)) = tick_delta_pct(Ticks::default(), sum_ticks(deltas)) {
-                c.total_pct = busy;
-                c.kernel_pct = kern;
-            }
+            let share = tick_delta_pct(Ticks::default(), sum_ticks(deltas));
+            c.total_pct = share.map(|s| s.0);
+            c.kernel_pct = share.map(|s| s.1);
         }
         self.prev_cores = loads;
     }
@@ -689,7 +688,7 @@ mod tests {
         assert!(s.errors.is_empty(), "{:?}", s.errors);
         assert!(!s.cpu.name.is_empty());
         assert!(s.cpu.logical_count >= 1 && s.cpu.per_core_pct.len() == s.cpu.logical_count);
-        assert!(s.cpu.total_pct > 0.0 && s.cpu.total_pct <= 100.0, "{}", s.cpu.total_pct);
+        assert!(s.cpu.total_pct.is_some_and(|c| c > 0.0 && c <= 100.0), "{:?}", s.cpu.total_pct);
         assert!(s.memory.total > 0 && s.memory.available > 0 && s.memory.available < s.memory.total);
         assert!(s.memory.swap_total.is_some() && s.memory.commit_used.is_none());
         assert!(s.disk.available, "no IOBlockStorageDriver statistics");

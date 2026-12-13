@@ -9,6 +9,7 @@ use super::health::{self, app_groups, level_of, AppGroup, Bottleneck, Health, Le
 use super::theme::{self, lighten, mix, with_alpha, Status};
 use super::widgets::{self, Button, ButtonSize, Icon};
 use super::{kit, App, Device, FrameData, Page};
+use crate::metrics::reading::pct0;
 use crate::metrics::{History, Series};
 use crate::pro::recorder::EventKind;
 use crate::process::{format_bytes, format_rate, Action, Column};
@@ -115,7 +116,8 @@ impl App {
     fn verdict(&mut self, fd: &FrameData<'_>, busiest: Option<(String, f32)>, now: Instant) -> Verdict {
         let s = fd.snap;
         let levels = [
-            health::settled(level_of(s.cpu.total_pct, CPU_LEVELS), fd.lasting.cpu),
+            // No CPU share in this sample: nothing to say about the CPU (#243).
+            s.cpu.total().value().map_or(Level::Good, |c| health::settled(level_of(c, CPU_LEVELS), fd.lasting.cpu)),
             level_of(s.memory.used_pct, MEMORY_LEVELS),
             health::settled(level_of(s.disk.active_pct, DISK_LEVELS), fd.lasting.disk),
             if s.gpu.available { level_of(s.gpu.utilization_pct, GPU_LEVELS) } else { Level::Good },
@@ -223,7 +225,7 @@ impl App {
         let s = fd.snap;
         let gpu_text = if s.gpu.available { format!("GPU {:.0}%", fd.smooth.gpu) } else { "GPU \u{2014}".to_string() };
         let items = [
-            (format!("CPU {:.0}%", fd.smooth.cpu), cpu_c, v.levels[0]),
+            (format!("CPU {}", fd.smooth.cpu_share().text(pct0)), cpu_c, v.levels[0]),
             (format!("Memory {:.0}%", fd.smooth.memory), mem_c, v.levels[1]),
             (format!("Disk {:.0}%", fd.smooth.disk), disk_c, v.levels[2]),
             (gpu_text, gpu_c, v.levels[3]),
@@ -249,7 +251,7 @@ impl App {
         let cy = rect.top() + pad_y + main_h / 2.0;
         let k = ring / 120.0;
         let frac = |f: f32| (f / 100.0).clamp(0.0, 1.0);
-        let fracs = [(frac(fd.smooth.cpu), cpu_c), (frac(fd.smooth.memory), mem_c), (frac(fd.smooth.disk), disk_c), (frac(fd.smooth.gpu), gpu_c)];
+        let fracs = [(frac(fd.smooth.cpu_share().bar()), cpu_c), (frac(fd.smooth.memory), mem_c), (frac(fd.smooth.disk), disk_c), (frac(fd.smooth.gpu), gpu_c)];
         widgets::rings(&p, pos2(cx, cy), &[52.0 * k, 44.0 * k, 36.0 * k, 28.0 * k], 5.0 * k, &fracs, with_alpha(pal.text, 0.07));
         let (glyph, glyph_c, glyph_s) = match h.level {
             Level::Good => (Icon::Check, st.ok, 26.0),
@@ -396,9 +398,9 @@ impl App {
             Res {
                 label: "CPU".into(),
                 device: Device::Cpu,
-                frac: frac(fd.smooth.cpu),
+                frac: frac(fd.smooth.cpu_share().bar()),
                 color: lc(pal.accent, v.levels[0]),
-                value: (format!("{:.0}", fd.smooth.cpu), "%".into()),
+                value: fd.smooth.cpu_share().text_unit(|v| format!("{v:.0}"), "%"),
                 hardware: Hardware::Cpu,
                 lines: vec![(&fd.hist.cpu, lc(pal.accent, v.levels[0]), (0.0, 100.0))],
                 footer: cpu_footer,
@@ -548,7 +550,8 @@ impl App {
             kit::empty_state(&p, Rect::from_min_max(pos2(c.left(), c.top() + 32.0), c.max), &pal, "No processes");
             return;
         }
-        let busy_total = fd.snap.cpu.total_pct;
+        // The whole CPU's share, the scale of the bars; no bars in a sample without one (#243).
+        let busy_total = fd.snap.cpu.total().value();
         for (i, g) in order.iter().enumerate() {
             let ry = c.top() + 32.0 + i as f32 * CONSUMER_ROW_H;
             let row = Rect::from_min_size(pos2(c.left(), ry), vec2(c.width(), CONSUMER_ROW_H));
@@ -578,7 +581,7 @@ impl App {
                 };
                 let color = if dim { pal.text_faint } else { pal.text_table() };
                 let tr = p.text(pos2(e - 12.0, cy), Align2::RIGHT_CENTER, text, theme::mono(12.0), color);
-                if ci == 0 {
+                if let (0, Some(busy_total)) = (ci, busy_total) {
                     let share = (g.cpu / busy_total.max(g.cpu).max(0.1)).clamp(0.0, 1.0);
                     widgets::bar(&p, Rect::from_min_size(pos2(tr.left() - 10.0 - 60.0, cy - 1.5), vec2(60.0, 3.0)), share, pal.accent);
                 }
@@ -772,7 +775,7 @@ impl App {
         let tw = (tiles_w - GAP_X) / 2.0;
         let gpu_value = if s.gpu.available { format!("{:.0}", fd.smooth.gpu) } else { "\u{2014}".to_string() };
         let tiles = [
-            ("CPU", Device::Cpu, format!("{:.0}", fd.smooth.cpu), 0usize, String::new()),
+            ("CPU", Device::Cpu, fd.smooth.cpu_share().text(|v| format!("{v:.0}")), 0usize, String::new()),
             ("Memory", Device::Memory, format!("{:.0}", fd.smooth.memory), 1, format!("{} free", format_bytes(s.memory.available as f64))),
             ("Disk", Device::Disk, if s.disk_known() { format!("{:.0}", fd.smooth.disk) } else { "\u{2014}".to_string() }, 2, String::new()),
             ("GPU", Device::Gpu, gpu_value, 3, String::new()),

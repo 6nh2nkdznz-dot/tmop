@@ -24,6 +24,10 @@ pub const MIN_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Samples further apart than this (updates were paused, the PC slept) do not count as one
 /// unbroken stretch above the limit.
 pub const MAX_GAP: Duration = Duration::from_secs(30);
+/// More samples than this in a row without a value (no reading: no sensor this time, no CPU
+/// share) break a stretch above the limit (#243): what the value did over them is not known.
+/// Fewer are let through, so a sensor that drops out now and then cannot keep an alert quiet.
+pub const MAX_MISSING: u32 = 3;
 
 /// What an alert watches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +96,8 @@ pub struct Tracker {
     phase: Phase,
     last_fire: Option<Duration>,
     last_sample: Option<Duration>,
+    /// Samples without a value since the last value.
+    missing: u32,
 }
 
 impl Tracker {
@@ -99,8 +105,15 @@ impl Tracker {
     /// failed read). Returns what, if anything, happened.
     ///
     /// * A disabled alert never fires and forgets any stretch above the limit.
-    /// * A missing sample, or a gap of more than [`MAX_GAP`] before this one, breaks a stretch
-    ///   above the limit; it cannot fire and does not re-arm a fired alert.
+    /// * A stretch above the limit begins at a value above the limit and lasts while the values
+    ///   after it stay above the limit and stand for the time between them. It breaks at a value
+    ///   at or below the limit, at a value more than [`MAX_GAP`] after the one before (updates
+    ///   were paused, the PC slept), and at the sample that makes more than [`MAX_MISSING`] in a
+    ///   row without a value; the next value above the limit begins a new one. So an alert never
+    ///   fires on a few values far apart, whatever the hold time (#243).
+    /// * Otherwise a missing value (no reading: NaN and infinity count as one) is no input: it
+    ///   cannot fire or re-arm a fired alert, and up to [`MAX_MISSING`] in a row change nothing,
+    ///   as if those samples had not come.
     /// * Above means strictly above `limit`; re-arming needs strictly below `limit - margin`.
     /// * Within [`MIN_INTERVAL`] of the last fire it stays quiet, and fires once that has passed
     ///   if the value is still above the limit.
@@ -108,14 +121,17 @@ impl Tracker {
         if !rule.enabled {
             self.phase = Phase::Idle;
             self.last_sample = None;
+            self.missing = 0;
             return None;
         }
         let Some(v) = value.filter(|v| v.is_finite()) else {
-            if matches!(self.phase, Phase::Above { .. }) {
+            self.missing = self.missing.saturating_add(1);
+            if self.missing > MAX_MISSING && matches!(self.phase, Phase::Above { .. }) {
                 self.phase = Phase::Idle;
             }
             return None;
         };
+        self.missing = 0;
         let gap = self.last_sample.map(|t| now.saturating_sub(t));
         self.last_sample = Some(now);
         if gap.is_some_and(|g| g > MAX_GAP) && matches!(self.phase, Phase::Above { .. }) {
@@ -214,7 +230,8 @@ impl Monitor {
         let mut out = Vec::new();
         for m in Metric::ALL {
             let value = match m {
-                Metric::Cpu => Some(snap.cpu.total_pct),
+                // No CPU share in this sample: no input (#243), not 0 %.
+                Metric::Cpu => snap.cpu.total().value(),
                 Metric::Memory => Some(snap.memory.used_pct),
                 Metric::Temperature => snap.thermal.max_c(),
             };
@@ -440,14 +457,133 @@ mod tests {
         assert!(run(&mut t, &rule(), &[(6000, Some(f32::NAN)), (6100, Some(f32::INFINITY))]).is_empty());
     }
 
+    /// No reading is no input (#243): it neither breaks the stretch nor counts as one below the
+    /// limit; the gap rule decides, as when the sample had not come.
     #[test]
-    fn a_missing_sample_breaks_the_stretch() {
+    fn a_missing_sample_neither_breaks_nor_fires() {
         let mut t = Tracker::default();
         let r = rule();
         assert!(run(&mut t, &r, &hold(95.0, 0, 50)).is_empty());
         assert_eq!(t.step(&r, s(51), None), None);
-        assert!(run(&mut t, &r, &hold(95.0, 52, 111)).is_empty());
-        assert_eq!(t.step(&r, s(112), Some(95.0)), Some(Event::Fire));
+        assert_eq!(t.step(&r, s(60), None), None, "the hold has passed, but there is no value to fire on");
+        assert_eq!(t.step(&r, s(61), Some(95.0)), Some(Event::Fire), "two samples without a value, 11 s: no break");
+        // Missing values for longer than MAX_GAP (and more than MAX_MISSING): the next value
+        // starts a new stretch.
+        let mut t = Tracker::default();
+        assert!(run(&mut t, &r, &hold(95.0, 0, 50)).is_empty());
+        let missing: Vec<_> = (51..=90).map(|at| (at, None)).collect();
+        assert!(run(&mut t, &r, &missing).is_empty());
+        assert_eq!(t.step(&r, s(91), Some(95.0)), None, "41 s since the last value: a gap");
+        assert!(run(&mut t, &r, &hold(95.0, 92, 150)).is_empty());
+        assert_eq!(t.step(&r, s(151), Some(95.0)), Some(Event::Fire));
+    }
+
+    /// A sensor that reports only now and then, sampled every second: a value above the limit
+    /// every 25 s is no stretch of a minute, though no value was ever below the limit and the
+    /// values are less than MAX_GAP apart (#243).
+    #[test]
+    fn a_few_values_far_apart_never_fire() {
+        let r = rule();
+        let sparse: Vec<_> = (0..=600).map(|at| (at, (at % 25 == 0).then_some(95.0))).collect();
+        assert!(run(&mut Tracker::default(), &r, &sparse).is_empty());
+        // A short hold, met by two values 25 s apart: still nothing.
+        let short = Rule { hold: s(20), ..r };
+        assert!(run(&mut Tracker::default(), &short, &sparse).is_empty());
+    }
+
+    /// Up to MAX_MISSING samples in a row without a value keep the stretch; one more breaks it.
+    #[test]
+    fn missing_values_break_the_stretch_after_max_missing_in_a_row() {
+        let r = rule();
+        let pattern = |missing: u64| -> Vec<(u64, Option<f32>)> { (0..=200).map(|at| (at, (at % (missing + 1) == 0).then_some(95.0))).collect() };
+        // Every other sample, and three in a row missing: a stretch from 0, fires at 60.
+        assert_eq!(run(&mut Tracker::default(), &r, &pattern(1)), vec![(60, Event::Fire)]);
+        assert_eq!(run(&mut Tracker::default(), &r, &pattern(MAX_MISSING as u64)), vec![(60, Event::Fire)]);
+        // Four in a row missing: every value begins a new stretch, none lasts a minute.
+        assert!(run(&mut Tracker::default(), &r, &pattern(MAX_MISSING as u64 + 1)).is_empty());
+        // A run of missing values does not re-arm a fired alert, however long.
+        let mut t = Tracker::default();
+        let short = Rule { hold: s(1), ..r };
+        assert_eq!(run(&mut t, &short, &hold(95.0, 0, 1)), vec![(1, Event::Fire)]);
+        let missing: Vec<_> = (2..=20).map(|at| (at, None)).collect();
+        assert!(run(&mut t, &short, &missing).is_empty());
+        assert_eq!(t.step(&short, s(21), Some(10.0)), Some(Event::Clear), "the next value decides");
+    }
+
+    /// Samples as the property tests generate them: values above the limit, any value, NaN, or
+    /// none, `dt` seconds apart.
+    fn samples(steps: &[(u64, Option<f32>)]) -> Vec<(u64, Option<f32>)> {
+        let mut at = 0u64;
+        steps.iter().map(|(dt, v)| {
+            at += dt;
+            (at, *v)
+        }).collect()
+    }
+
+    fn step_strategy() -> impl proptest::strategy::Strategy<Value = (u64, Option<f32>)> {
+        (0..40u64, proptest::option::of(proptest::prop_oneof![80.0..100.0f32, 0.0..100.0f32, proptest::strategy::Just(f32::NAN)]))
+    }
+
+    /// No more than `max` samples without a value in a row.
+    fn runs_of_none_at_most(s: &[(u64, Option<f32>)], max: usize) -> bool {
+        let mut run = 0;
+        s.iter().all(|(_, v)| {
+            run = if v.is_some_and(f32::is_finite) { 0 } else { run + 1 };
+            run <= max
+        })
+    }
+
+    proptest::proptest! {
+        #![proptest_config(crate::metrics::props::config(256))]
+
+        /// Rule 37 (#243): samples without a value are no input. Leaving up to MAX_MISSING in a
+        /// row out of any sequence changes none of the events, whatever the rule; alone they
+        /// never fire.
+        #[test]
+        fn no_reading_is_no_input(steps in proptest::collection::vec(step_strategy(), 1..120), hold_s in 0..90u64) {
+            let r = Rule { hold: s(hold_s), ..rule() };
+            let samples = samples(&steps);
+            if runs_of_none_at_most(&samples, MAX_MISSING as usize) {
+                let with = run(&mut Tracker::default(), &r, &samples);
+                let without: Vec<_> = samples.iter().copied().filter(|(_, v)| v.is_some_and(f32::is_finite)).collect();
+                proptest::prop_assert_eq!(&with, &run(&mut Tracker::default(), &r, &without));
+            }
+            let none: Vec<_> = samples.iter().map(|(t, _)| (*t, None)).collect();
+            proptest::prop_assert!(run(&mut Tracker::default(), &r, &none).is_empty());
+        }
+
+        /// Rule 37, the other side: an alert fires only on a stretch the values stand for. Before
+        /// every fire, the samples back to one at least the hold time earlier are all above the
+        /// limit or without a value, with no more than MAX_MISSING in a row without one and no
+        /// two values more than MAX_GAP apart.
+        #[test]
+        fn a_fire_is_backed_by_values_close_together(steps in proptest::collection::vec(step_strategy(), 1..160), hold_s in 0..90u64) {
+            let r = Rule { hold: s(hold_s), ..rule() };
+            let samples = samples(&steps);
+            let mut t = Tracker::default();
+            for (k, (at, v)) in samples.iter().enumerate() {
+                if t.step(&r, s(*at), *v) != Some(Event::Fire) {
+                    continue;
+                }
+                // Walk back from the fire along the stretch it is part of.
+                let (mut first, mut newer, mut missing) = (*at, *at, 0);
+                for (bt, bv) in samples[..k].iter().rev() {
+                    match bv.filter(|v| v.is_finite()) {
+                        None => {
+                            missing += 1;
+                            if missing > MAX_MISSING {
+                                break;
+                            }
+                        }
+                        Some(x) if x > r.limit && s(newer - bt) <= MAX_GAP => {
+                            (first, newer, missing) = (*bt, *bt, 0);
+                        }
+                        Some(_) => break,
+                    }
+                }
+                proptest::prop_assert!(s(at - first) >= r.hold, "fired at {at} on values back to {first} only: {samples:?}");
+            }
+        }
     }
 
     #[test]
@@ -547,7 +683,7 @@ mod tests {
 
     fn snap(cpu: f32, mem: f32, temp: Option<f32>) -> Snapshot {
         Snapshot {
-            cpu: CpuSample { total_pct: cpu, ..Default::default() },
+            cpu: CpuSample { total_pct: Some(cpu), ..Default::default() },
             memory: MemorySample { used_pct: mem, ..Default::default() },
             thermal: ThermalSample { zones: temp.map(|t| vec![("TZ".into(), t)]).unwrap_or_default(), ..Default::default() },
             ..Default::default()
@@ -596,6 +732,22 @@ mod tests {
         assert!(m.observe(s(1), &cfg, &busy, &rows).is_empty());
         let n = m.observe(s(2), &cfg, &busy, &rows);
         assert_eq!(n, vec![Notice { metric: Metric::Cpu, title: "CPU usage high".into(), body: "Above 90% for 2 s. Busiest: chrome.exe (45%)".into() }]);
+    }
+
+    /// A sample without a CPU share (#243) is no input to the CPU alert: not a 0 % that would
+    /// end the stretch above the limit.
+    #[test]
+    fn monitor_takes_no_cpu_share_as_no_input() {
+        let mut m = Monitor::default();
+        let cfg = all_on();
+        let rows = [row(4, "chrome.exe", 45.4, 5)];
+        let busy = snap(95.0, 10.0, None);
+        let mut none = busy.clone();
+        none.cpu.total_pct = None;
+        assert!(m.observe(s(0), &cfg, &busy, &rows).is_empty());
+        assert!(m.observe(s(1), &cfg, &none, &rows).is_empty(), "no share: nothing to fire on");
+        let n = m.observe(s(2), &cfg, &busy, &rows);
+        assert_eq!(n.iter().map(|n| n.metric).collect::<Vec<_>>(), [Metric::Cpu], "the stretch from 0 s held");
     }
 
     #[test]

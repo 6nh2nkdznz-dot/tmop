@@ -837,10 +837,10 @@ impl Collector {
         let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
         if unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.is_ok() {
             let cur = Ticks { idle: ft(idle), kernel: ft(kernel), user: ft(user) };
-            if let Some((busy, kern)) = self.prev_sys.and_then(|p| tick_delta_pct(p, cur)) {
-                snap.cpu.total_pct = busy;
-                snap.cpu.kernel_pct = kern;
-            }
+            // No share (the first sample, a counter that went back): no reading, not 0 % (#243).
+            let share = self.prev_sys.and_then(|p| tick_delta_pct(p, cur));
+            snap.cpu.total_pct = share.map(|s| s.0);
+            snap.cpu.kernel_pct = share.map(|s| s.1);
             self.prev_sys = Some(cur);
         }
         // Per logical processor (processor group 0 only).
@@ -849,12 +849,15 @@ impl Collector {
             let n = buf.len() / entry;
             let cores: Vec<ProcessorPerformance> =
                 (0..n).map(|i| unsafe { std::ptr::read_unaligned(buf.as_ptr().add(i * entry).cast()) }).collect();
-            if self.prev_cores.len() == cores.len() {
-                let ticks = |c: &ProcessorPerformance| Ticks { idle: c.idle as u64, kernel: c.kernel as u64, user: c.user as u64 };
-                let shares: Vec<(f32, f32)> = cores.iter().zip(&self.prev_cores).map(|(c, p)| tick_delta_pct(ticks(p), ticks(c)).unwrap_or((0.0, 0.0))).collect();
-                snap.cpu.per_core_pct = shares.iter().map(|s| s.0).collect();
-                snap.cpu.per_core_kernel_pct = shares.iter().map(|s| s.1).collect();
-            }
+            // A core without a share (the first sample, a counter that went back) has no reading.
+            let ticks = |c: &ProcessorPerformance| Ticks { idle: c.idle as u64, kernel: c.kernel as u64, user: c.user as u64 };
+            let shares: Vec<Option<(f32, f32)>> = if self.prev_cores.len() == cores.len() {
+                cores.iter().zip(&self.prev_cores).map(|(c, p)| tick_delta_pct(ticks(p), ticks(c))).collect()
+            } else {
+                vec![None; cores.len()]
+            };
+            snap.cpu.per_core_pct = shares.iter().map(|s| s.map(|s| s.0)).collect();
+            snap.cpu.per_core_kernel_pct = shares.iter().map(|s| s.map(|s| s.1)).collect();
             self.prev_cores = cores;
         }
         // Clock speed.

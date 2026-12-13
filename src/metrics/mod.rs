@@ -43,6 +43,7 @@ pub mod hwinfo;
 mod drm_clients;
 pub mod pawnio;
 pub mod procfs;
+pub mod reading;
 #[cfg(any(windows, target_os = "linux"))]
 mod nvml;
 pub mod mac_parse;
@@ -69,11 +70,17 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
 pub struct CpuSample {
-    pub total_pct: f32,
-    pub kernel_pct: f32,
-    pub per_core_pct: Vec<f32>,
-    /// Kernel share of each logical processor (%).
-    pub per_core_kernel_pct: Vec<f32>,
+    /// Busy share of all logical processors (%) since the sample before; `None` without one (the
+    /// first sample) or when the counters give no share (no time passed, a counter went back;
+    /// [`common::tick_delta_pct`]). Never 0 for "no reading" (#243); shown through
+    /// [`CpuSample::total`].
+    pub total_pct: Option<f32>,
+    /// Kernel share of all logical processors (%); `None` like [`CpuSample::total_pct`].
+    pub kernel_pct: Option<f32>,
+    /// Busy share of each logical processor (%), `None` for one without a share this sample.
+    pub per_core_pct: Vec<Option<f32>>,
+    /// Kernel share of each logical processor (%), `None` like [`CpuSample::per_core_pct`].
+    pub per_core_kernel_pct: Vec<Option<f32>>,
     /// Average clock (live when `clock_live`, else the static base). None where the OS reports
     /// no clocks (Apple Silicon).
     pub current_mhz: Option<u32>,
@@ -104,6 +111,30 @@ pub struct CpuSample {
     /// The idle level the "Power (est.)" column measured this sample against (#226), set by the
     /// sampler; `None` while it is not known yet.
     pub power_idle_w: Option<f32>,
+}
+
+/// The kind of each CPU share is stated here, once (#243): all are measured, shares of the
+/// system's tick counters.
+impl CpuSample {
+    /// The busy share of the whole CPU.
+    pub fn total(&self) -> reading::Reading<f32> {
+        reading::Reading::measured(self.total_pct)
+    }
+
+    /// The kernel share of the whole CPU.
+    pub fn kernel(&self) -> reading::Reading<f32> {
+        reading::Reading::measured(self.kernel_pct)
+    }
+
+    /// The busy share of logical processor `i`; no reading for one the sample does not have.
+    pub fn core(&self, i: usize) -> reading::Reading<f32> {
+        reading::Reading::measured(self.per_core_pct.get(i).copied().flatten())
+    }
+
+    /// The kernel share of logical processor `i`.
+    pub fn core_kernel(&self, i: usize) -> reading::Reading<f32> {
+        reading::Reading::measured(self.per_core_kernel_pct.get(i).copied().flatten())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -829,19 +860,20 @@ impl History {
 
     fn push_values(&mut self, snap: &Snapshot) {
         let cap = self.capacity();
-        self.cpu.push(snap.cpu.total_pct);
-        self.kernel.push(snap.cpu.kernel_pct);
+        // A sample without a CPU share is a gap (NaN), not 0 % (#243).
+        self.cpu.push(snap.cpu.total().graph());
+        self.kernel.push(snap.cpu.kernel().graph());
         if self.per_core.len() != snap.cpu.per_core_pct.len() {
             self.per_core = (0..snap.cpu.per_core_pct.len()).map(|_| Series::new(cap)).collect();
         }
-        for (s, v) in self.per_core.iter_mut().zip(&snap.cpu.per_core_pct) {
-            s.push(*v);
+        for (i, s) in self.per_core.iter_mut().enumerate() {
+            s.push(snap.cpu.core(i).graph());
         }
         if self.per_core_kernel.len() != snap.cpu.per_core_kernel_pct.len() {
             self.per_core_kernel = (0..snap.cpu.per_core_kernel_pct.len()).map(|_| Series::new(cap)).collect();
         }
-        for (s, v) in self.per_core_kernel.iter_mut().zip(&snap.cpu.per_core_kernel_pct) {
-            s.push(*v);
+        for (i, s) in self.per_core_kernel.iter_mut().enumerate() {
+            s.push(snap.cpu.core_kernel(i).graph());
         }
         self.memory.push(snap.memory.used_pct);
         self.disk.push(snap.disk.active_pct);
@@ -1078,7 +1110,7 @@ impl Sampler {
                             // Printed figures are the numbers the graphs draw (#242).
                             snap.round_rates_as_stored();
                             // The "Power (est.)" column (#226): arithmetic on this sample's figures.
-                            snap.cpu.power_idle_w = power_split.attribute(&mut procs, snap.cpu.power.as_ref().map(|p| p.watts), snap.cpu.total_pct);
+                            snap.cpu.power_idle_w = power_split.attribute(&mut procs, snap.cpu.power.as_ref().map(|p| p.watts), snap.cpu.total_pct.unwrap_or(f32::NAN));
                             let (snap, procs) = (Arc::new(snap), Arc::new(procs));
                             if let Ok(mut g) = shared.lock() {
                                 // Copy-on-write: clones only if a frame still holds the old one.
@@ -1491,7 +1523,10 @@ mod tests {
     #[test]
     fn collector_smoke() {
         let mut c = Collector::new();
-        let _ = c.collect();
+        let (first, _) = c.collect();
+        // The first sample has nothing to take a share from: no reading, not 0 % (#243).
+        assert_eq!(first.cpu.total_pct, None);
+        assert!(first.cpu.per_core_pct.iter().all(Option::is_none), "{:?}", first.cpu.per_core_pct);
         // Keep one core busy so the CPU reading cannot be a legitimate 0.
         let t = Instant::now();
         while t.elapsed() < Duration::from_millis(300) {
@@ -1500,7 +1535,7 @@ mod tests {
         let (snap, procs) = c.collect();
         assert!(snap.memory.total > 0 && snap.memory.available > 0);
         assert!(snap.cpu.logical_count > 0);
-        assert!(snap.cpu.total_pct > 0.0 && snap.cpu.total_pct <= 100.0, "cpu {}", snap.cpu.total_pct);
+        assert!(snap.cpu.total_pct.is_some_and(|c| c > 0.0 && c <= 100.0), "cpu {:?}", snap.cpu.total_pct);
         assert!(snap.uptime > Duration::ZERO);
         if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert_eq!(snap.cpu.per_core_pct.len(), snap.cpu.logical_count);
