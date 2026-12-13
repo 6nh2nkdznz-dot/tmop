@@ -341,14 +341,24 @@ mod io {
     use std::time::Duration;
 
     const TIMEOUT: Duration = Duration::from_secs(15);
-    /// The user's manager answers fast or not at all; it must not hold up the system list.
-    const USER_TIMEOUT: Duration = Duration::from_secs(5);
+    /// The user's manager answers fast or not at all; it must not hold up the system list. This
+    /// is for all its questions together, not for each.
+    const USER_BUDGET: Duration = Duration::from_secs(5);
     const SHOW_PROPS: &str = "Id,Type,MainPID,ExecStart,FragmentPath,Documentation,LoadState,ActiveState,SubState,Description,UnitFileState,CanStart,CanStop";
 
     /// The service rows of the system manager, or with `user` of the user's own manager
-    /// (`systemctl --user`, the same questions).
-    fn list(user: bool, timeout: Duration) -> Result<Vec<Service>, String> {
+    /// (`systemctl --user`, the same questions). Each `systemctl` gets at most `timeout`, and
+    /// with `budget` all of them together get at most that.
+    fn list(user: bool, timeout: Duration, budget: Option<Duration>) -> Result<Vec<Service>, String> {
+        let deadline = budget.map(|b| std::time::Instant::now() + b);
         let ctl = |args: &[&str]| {
+            let timeout = match deadline {
+                Some(d) => timeout.min(d.saturating_duration_since(std::time::Instant::now())),
+                None => timeout,
+            };
+            if timeout.is_zero() {
+                return Err("systemctl: no time left".to_string());
+            }
             let mut all: Vec<&str> = Vec::with_capacity(args.len() + 1);
             if user {
                 all.push("--user");
@@ -385,7 +395,7 @@ mod io {
         if !user_manager_reachable(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), euid, &owner) {
             return Vec::new();
         }
-        list(true, USER_TIMEOUT).unwrap_or_default()
+        list(true, USER_BUDGET, Some(USER_BUDGET)).unwrap_or_default()
     }
 
     pub fn services() -> Result<Vec<Service>, String> {
@@ -396,7 +406,7 @@ mod io {
         // Both managers are asked at the same time, so the list takes about as long as before.
         let (system, user) = std::thread::scope(|s| {
             let user = s.spawn(user_services);
-            (list(false, TIMEOUT), user.join().unwrap_or_default())
+            (list(false, TIMEOUT, None), user.join().unwrap_or_default())
         });
         Ok(merge_scopes(system?, user))
     }
