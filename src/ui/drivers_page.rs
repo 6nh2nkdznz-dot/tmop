@@ -523,6 +523,32 @@ mod tests {
         }
     }
 
+    /// The columns as they were before the Scope column came: on Windows and macOS every table,
+    /// and the Linux drivers table, are unchanged (titles, widths, alignment, rigidity, order);
+    /// Linux services have Scope after the unit name and are otherwise unchanged.
+    #[test]
+    fn columns_are_unchanged_apart_from_scope() {
+        let shape = |drivers| columns(drivers).iter().map(|(_, c)| (c.title, c.width, c.numeric, c.rigid)).collect::<Vec<_>>();
+        let (name, display, path) = match OS {
+            Os::Linux => ("Unit", "Description", "Program"),
+            Os::MacOs => ("Label", "Program", "Program path"),
+            _ => ("Name", "Display name", "Image path"),
+        };
+        let mut services = vec![(name, 190.0, false, false), (display, 330.0, false, false), ("Status", 100.0, false, true), ("Start", 100.0, false, true), ("Type", 120.0, false, false), ("PID", 70.0, true, true), (path, 360.0, false, false)];
+        if OS == Os::Linux {
+            services.insert(1, ("Scope", 80.0, false, true));
+        }
+        assert_eq!(shape(false), services);
+        let d = match OS {
+            Os::Linux => ["Name", "Description", "Status", "Use", "Type", "Author", "Version", "File"],
+            Os::MacOs => ["Bundle id", "Name", "Status", "Use", "Type", "Vendor", "Version", "Bundle"],
+            _ => ["Name", "Description", "Status", "Start", "Type", "Company", "Version", "Image path"],
+        };
+        let widths = [170.0, 280.0, 100.0, 90.0, 100.0, 200.0, 150.0, 320.0];
+        let drivers: Vec<_> = d.iter().zip(widths).enumerate().map(|(i, (t, w))| (*t, w, false, i == 2 || i == 3)).collect();
+        assert_eq!(shape(true), drivers);
+    }
+
     /// A system and a user unit of the same name: the page draws both and the panel follows the
     /// selected one by its key.
     #[test]
