@@ -47,7 +47,7 @@ rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", 
 # libappindicator at build and run time.
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.27.0", default-features = false }
-global-hotkey = "0.10.0"
+global-hotkey = "0.11.0"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62.2"
