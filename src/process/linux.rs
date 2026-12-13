@@ -190,7 +190,7 @@ impl Enumerator {
         }
     }
 
-    pub fn collect(&mut self, logical_cpus: usize, gpu_by_pid: &HashMap<u32, f32>) -> Result<(Vec<ProcessRow>, Totals), String> {
+    pub fn collect(&mut self, logical_cpus: usize, gpu_by_pid: Option<&HashMap<u32, f32>>) -> Result<(Vec<ProcessRow>, Totals), String> {
         let dir = std::fs::read_dir("/proc").map_err(|e| format!("cannot list /proc: {e}"))?;
         let now = Instant::now();
         let elapsed_100ns = self.last.map(|t| now.duration_since(t).as_nanos() as f64 / 100.0).unwrap_or(0.0);
@@ -262,7 +262,9 @@ impl Enumerator {
                 cpu_pct: cpu_pct.clamp(0.0, 100.0),
                 cpu_time,
                 io_bps: read_bps + write_bps,
-                gpu_pct: gpu_by_pid.get(&pid).copied().unwrap_or(0.0),
+                // Only the DRM clients TMOP could read have a figure; any other process has no
+                // reading, never 0 (#243).
+                gpu_pct: gpu_by_pid.and_then(|m| m.get(&pid).copied()),
                 create_time,
                 efficiency: efficiency.contains(&(pid, create_time)),
                 has_window: false,
@@ -782,7 +784,7 @@ mod tests {
     }
 
     fn row_of(e: &mut Enumerator, pid: u32) -> ProcessRow {
-        let (rows, totals) = e.collect(2, &HashMap::new()).expect("collect");
+        let (rows, totals) = e.collect(2, None).expect("collect");
         assert!(totals.processes == rows.len() && totals.threads >= rows.len());
         rows.into_iter().find(|r| r.pid == pid).expect("pid enumerated")
     }
@@ -815,7 +817,7 @@ mod tests {
         let now_ft = procfs::FILETIME_UNIX + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 * 10_000_000;
         assert!(r.create_time <= now_ft + 600_000_000 && r.create_time > now_ft - 864_000_000_000, "{} vs {now_ft}", r.create_time);
         // pid 1 is there, and kernel threads (where visible) carry no image.
-        let (rows, _) = e.collect(2, &HashMap::new()).unwrap();
+        let (rows, _) = e.collect(2, None).unwrap();
         assert!(rows.iter().any(|r| r.pid == 1));
         if rows.iter().any(|r| r.pid == 2 && r.name == "kthreadd") {
             assert!(rows.iter().filter(|r| r.parent_pid == 2).all(|r| r.path.is_none() && r.user.as_deref() == Some("root")));
@@ -977,7 +979,7 @@ mod tests {
     fn window_owners_without_x_are_heuristic() {
         // Whatever the session, the call answers (an X server may or may not exist here).
         let mut e = Enumerator::new();
-        let (rows, _) = e.collect(1, &HashMap::new()).unwrap();
+        let (rows, _) = e.collect(1, None).unwrap();
         assert!(rows.iter().filter(|r| r.has_window).all(|r| r.pid > 1));
     }
 }

@@ -15,7 +15,7 @@ use super::{App, Device, FrameData};
 use crate::docker::model::{Container, EngineStatus};
 use crate::metrics::drive_temp::Level as DriveLevel;
 use crate::metrics::reading::{ghz, pct0, Reading, NONE_TEXT};
-use crate::metrics::{Clock, DiskDrive, History, SampleStamps, GpuAdapter, GpuTempKind, Series, SOURCES};
+use crate::metrics::{Clock, DiskDrive, History, SampleStamps, GpuAdapter, GpuRead, GpuTempKind, Series, SOURCES};
 use crate::process::{format_bytes, format_rate};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Shape, Stroke};
 use super::widgets::ScrollArea029 as _;
@@ -189,11 +189,13 @@ impl App {
     }
 
     /// Whether `d` is in the device list and the strip: Docker per [`App::docker_listed`],
-    /// Thermals where this machine has a temperature source (or a hint for one).
-    fn device_listed(&self, d: Device) -> bool {
+    /// Thermals where this machine has a temperature source (or a hint for one), the GPU where
+    /// there is one ([`FrameData::gpu_shown`], #243 rule 42).
+    fn device_listed(&self, d: Device, fd: &FrameData<'_>) -> bool {
         match d {
             Device::Docker => self.docker_listed(),
             Device::Thermal => self.caps.thermal,
+            Device::Gpu => fd.gpu_shown(),
             _ => true,
         }
     }
@@ -203,6 +205,7 @@ impl App {
         let gone = match self.device {
             Device::Docker => !self.docker_visible() || self.docker.last_status == EngineStatus::Unreachable,
             Device::Thermal => !self.caps.thermal,
+            Device::Gpu => !fd.gpu_shown(),
             _ => false,
         };
         if gone {
@@ -337,7 +340,7 @@ impl App {
                 dashed_second: false,
             },
             Device::Gpu => DevView {
-                value: if s.gpu.available { format!("{:.0}%", s.gpu.utilization_pct) } else { "\u{2014}".to_string() },
+                value: s.gpu.utilization().text(pct0),
                 lines: vec![(&fd.hist.gpu, c, (0.0, 100.0))],
                 dashed_second: false,
             },
@@ -390,7 +393,7 @@ impl App {
         // One card per entry: a separated GPU or disk is a device of its own here, told apart by
         // its position among its kind.
         let mut entries: Vec<(Device, Option<usize>)> = Vec::new();
-        for d in Device::ALL.into_iter().filter(|d| self.device_listed(*d)) {
+        for d in Device::ALL.into_iter().filter(|d| self.device_listed(*d, fd)) {
             if d == Device::Gpu && fd.gpus_separated {
                 entries.extend((0..fd.snap.gpu.adapters.len()).map(|i| (d, Some(i))));
             } else if d == Device::Disk && fd.disks_separated {
@@ -435,7 +438,7 @@ impl App {
                 p.rect_stroke(r, 8.0, Stroke::new(1.0_f32, pal.raise(0.08)), egui::StrokeKind::Outside);
             }
             let view = match (adapter.and_then(|a| Some((a, fd.hist.gpu_adapter(&a.id)?))), drive.and_then(|v| Some((v, fd.hist.disk_drive(&v.id)?)))) {
-                (Some((a, series)), _) => DevView { value: format!("{:.0}%", a.utilization_pct), lines: vec![(series, fd.metric("gpu"), (0.0, 100.0))], dashed_second: false },
+                (Some((a, series)), _) => DevView { value: a.utilization().text(pct0), lines: vec![(series, fd.metric("gpu"), (0.0, 100.0))], dashed_second: false },
                 (_, Some((v, series))) => DevView { value: v.active().text(pct0), lines: vec![(&series.active, fd.metric("disk"), (0.0, 100.0))], dashed_second: false },
                 _ => self.dev_view(d, fd),
             };
@@ -588,28 +591,36 @@ impl App {
                         *act = Some(Act::GpuMenu(m));
                     }
                 });
-                // The grouped figures, or those of the GPU shown on its own.
+                // The grouped figures, or those of the GPU shown on its own. Each is a reading:
+                // none is "—", never 0 % or "0 B" (#243, rule 42).
                 let one = self.selected_adapter(fd);
                 let title = one.map_or_else(|| "GPU".to_string(), |(i, a)| adapter_title(i, a));
                 let series = one.and_then(|(_, a)| fd.hist.gpu_adapter(&a.id)).unwrap_or(&fd.hist.gpu);
                 let (util, shown_util, engines, dedicated) = match one {
-                    Some((_, a)) => (a.utilization_pct, a.utilization_pct, &a.engines, a.dedicated_used),
-                    None => (s.gpu.utilization_pct, fd.smooth.gpu, &s.gpu.engines, Some(s.gpu.dedicated_used)),
+                    Some((_, a)) => (a.utilization(), a.utilization(), &a.engines, a.dedicated_used),
+                    None => (s.gpu.utilization(), fd.smooth.gpu_share(), &s.gpu.engines, s.gpu.dedicated_used),
                 };
-                // (used, total) of dedicated and of shared memory.
-                let (ded_total, shared) = match one {
-                    Some((_, a)) => (a.dedicated_total, (a.shared_used, a.shared_total)),
-                    None => (s.gpu.dedicated_total, (s.gpu.shared_used, s.gpu.shared_total)),
+                // (used, total) of dedicated and of shared memory; whether the memory is unified
+                // (Apple Silicon: no dedicated memory, the shared figure is the unified memory,
+                // rule 43); and whether a figure is held or the GPU asleep (rule 44).
+                let (ded_total, shared, unified, read) = match one {
+                    Some((_, a)) => (a.dedicated_total, (a.shared_used, a.shared_total), a.unified, Some(a.read).filter(|r| *r != GpuRead::Now)),
+                    None => (s.gpu.dedicated_total, (s.gpu.shared_used, s.gpu.shared_total), s.gpu.unified(), s.gpu.not_read_now()),
                 };
-                let value = if s.gpu.available { (format!("{shown_util:.0}"), "%".into()) } else { ("\u{2014}".to_string(), String::new()) };
-                let sub = if one.is_some() { "Busiest engine of this GPU" } else { SOURCES.gpu };
+                let known = util.value().is_some();
+                let value = shown_util.text_unit(|v| format!("{v:.0}"), "%");
+                let sub = match one {
+                    Some(_) if self.caps.gpu_engines => "Busiest engine of this GPU",
+                    Some(_) => "Utilization of this GPU",
+                    None => SOURCES.gpu,
+                };
                 // The GPUs this card speaks for: the one shown on its own, or all of them.
                 let shown: Vec<&GpuAdapter> = match one {
                     Some((_, a)) => vec![a],
                     None => s.gpu.adapters.iter().collect(),
                 };
                 // Beside the utilisation, when it is one GPU's: the one shown, or the only one reporting.
-                let mut reporting = shown.iter().filter_map(|a| a.temperature_c);
+                let mut reporting = shown.iter().filter_map(|a| a.temperature().value());
                 let gpu_temp = match (reporting.next(), reporting.next()) {
                     (Some(t), None) => Some(self.temp(t)),
                     _ => None,
@@ -617,29 +628,27 @@ impl App {
                 let hd = Head { title: &title, sub: sub.into(), value, side: gpu_temp.clone().unwrap_or_default() };
                 cy += head(&p, &pal, ix, cy, iw, &hd) + 10.0;
                 let lines = [PlotLine::new(series, c, (0.0, 100.0))];
-                let readout = |age: usize| format!("{} \u{b7} {:.0}%", pc.ago(age), at(series, age));
+                let readout = |age: usize| format!("{} \u{b7} {}", pc.ago(age), share_at(series, age));
                 let (ph, hover) = plot(ui, &pc, "gpu", ix, cy, gw, 200.0, 36.0, &percent_labels(), &lines, &readout);
+                // Dedicated memory, or unified memory where that is what the GPU has.
+                let memory = if unified { ("Unified memory", dash_or(gpu_memory(shared.0, shared.1))) } else { ("Dedicated memory", dash_or(gpu_memory(dedicated, ded_total))) };
                 if figure {
-                    let g = &s.gpu;
-                    let on = |v: String| dash_or(g.available.then_some(v));
                     let top = engines.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(e, v)| format!("{e} \u{b7} {v:.0}%"));
                     // The temperature where one GPU reports it, else the engine count as before.
                     let last = match gpu_temp.clone() {
                         Some(t) => ("Temperature", t),
-                        None => ("Engines", on(format!("{} reported", engines.len()))),
+                        None => ("Engines", dash_or((known && !engines.is_empty()).then(|| format!("{} reported", engines.len())))),
                     };
-                    let labels = [
-                        ("Utilization", on(format!("{util:.0}%"))),
-                        ("Busiest engine", dash_or(top.filter(|_| g.available))),
-                        ("Dedicated memory", dash_or(gpu_memory(dedicated, ded_total).filter(|_| g.available))),
-                        last,
-                    ];
+                    let labels = [("Utilization", util.text(pct0)), ("Busiest engine", dash_or(top.filter(|_| known))), (memory.0, memory.1.clone()), last];
                     figure_at(&p, &pal, Exploded::Gpu, ix + gw, cy, 200.0, &labels);
                 }
                 cy += ph + 10.0;
                 legend_row(&p, &pal, ix + 36.0, cy + 12.0, &[("Utilization", c, false)], hover.as_deref(), ix + gw);
                 cy += 30.0;
-                if !s.gpu.available {
+                if let Some(note) = read.and_then(GpuRead::note) {
+                    // Asleep or held: what the figures are (#243, rule 44).
+                    cy += widgets::text_wrapped(&p, pos2(ix, cy), note, theme::ui(12.0), pal.text_faint, iw, 3).height() + 8.0;
+                } else if !known {
                     p.text(pos2(ix, cy), Align2::LEFT_TOP, SOURCES.no_gpu, theme::ui(12.0), theme::status(&pal).warn);
                     cy += 22.0;
                 } else if let Some(note) = s.gpu.note.as_deref().filter(|_| one.is_none_or(|(_, a)| a.partial)) {
@@ -652,23 +661,22 @@ impl App {
                     p.text(pos2(ix + iw, cy + 8.0), Align2::RIGHT_CENTER, format!("{v:.0}%"), theme::mono(12.0), pal.text_table());
                     cy += 24.0;
                 }
-                let mut facts = vec![("Utilization".to_string(), format!("{util:.1}%")), ("Dedicated memory".to_string(), dash_or(gpu_memory(dedicated, ded_total)))];
-                // Only where the system reports it (Windows, amdgpu): a dash would read as "none".
-                if let Some(text) = gpu_memory(shared.0, shared.1) {
+                let mut facts = vec![("Utilization".to_string(), util.text(|v| format!("{v:.1}%"))), (memory.0.to_string(), memory.1)];
+                // Shared memory only where the system reports it (Windows, amdgpu): a dash would
+                // read as "none". Unified memory is the row above.
+                if let Some(text) = gpu_memory(shared.0, shared.1).filter(|_| !unified) {
                     facts.push(("Shared memory".to_string(), text));
                 }
                 if self.caps.gpu_engines {
-                    facts.push((if one.is_some() { "Engines" } else { "Engines reported" }.to_string(), engines.len().to_string()));
+                    let count = (known || !engines.is_empty()).then(|| engines.len().to_string());
+                    facts.push((if one.is_some() { "Engines" } else { "Engines reported" }.to_string(), dash_or(count)));
                 }
                 // Each temperature a source reports, named by what it measures and where it came
                 // from; with several GPUs grouped, by GPU too. None reported: no row.
                 facts.extend(gpu_temp_facts(&shown, one.is_none() && shown.len() > 1, |t| self.temp(t)));
                 cy += dl(&p, &pal, ix, cy + 4.0, iw, &facts) + 4.0;
                 if let Some((_, a)) = one {
-                    let sensors = vec![
-                        ("Power".to_string(), dash_or(a.power_w.map(|w| format!("{w:.0} W")))),
-                        ("Clock".to_string(), dash_or(a.clock_mhz.map(|m| format!("{m} MHz")))),
-                    ];
+                    let sensors = vec![("Power".to_string(), a.power().text(|w| format!("{w:.0} W"))), ("Clock".to_string(), a.clock().text(|m| format!("{m} MHz")))];
                     cy += dl(&p, &pal, ix, cy + 12.0, iw, &sensors) + 12.0;
                 }
             }
@@ -890,7 +898,7 @@ impl App {
     fn other_resources(&self, ui: &mut egui::Ui, fd: &FrameData<'_>, x: f32, y: f32, w: f32, act: &mut Option<Act>) -> f32 {
         let pal = fd.pal;
         let p = ui.painter().clone();
-        let others: Vec<Device> = Device::ALL.into_iter().filter(|d| *d != self.device && self.device_listed(*d)).collect();
+        let others: Vec<Device> = Device::ALL.into_iter().filter(|d| *d != self.device && self.device_listed(*d, fd)).collect();
         if others.is_empty() {
             return 0.0;
         }
@@ -1508,7 +1516,7 @@ fn figure_at(p: &egui::Painter, pal: &Palette, kind: Exploded, gx: f32, y: f32, 
 }
 
 /// "0.2 / 6.0 GB" with a known size, else what is known of use and size.
-fn gpu_memory(used: Option<u64>, total: Option<u64>) -> Option<String> {
+pub(super) fn gpu_memory(used: Option<u64>, total: Option<u64>) -> Option<String> {
     match (used, total) {
         (Some(u), Some(t)) => Some(bytes_pair(u, t)),
         (Some(u), None) => Some(format!("{} in use", format_bytes(u as f64))),

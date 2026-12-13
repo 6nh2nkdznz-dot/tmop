@@ -83,8 +83,10 @@ impl App {
             if snap.disk_known() || !snap.disk.drives.is_empty() {
                 readouts.push(("DISK", self.smooth.disk_share().text(pct0)));
             }
-            if snap.gpu.available {
-                readouts.push(("GPU", format!("{:.0}%", self.smooth.gpu)));
+            // The same for a GPU without a reading (asleep, no counters this sample); none where
+            // there is no GPU at all (#243, rule 42).
+            if snap.gpu.present() {
+                readouts.push(("GPU", self.smooth.gpu_share().text(pct0)));
             }
             let show_readouts = full.width() >= READOUTS_MIN_W;
             if show_readouts {

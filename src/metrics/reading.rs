@@ -29,8 +29,9 @@
 //! 35. An estimate always carries [`ESTIMATE_MARK`] in text; a measurement never does.
 //! 36. A CSV cell reads back as written: no reading stays none, a value comes back within the
 //!     rounding of its format; a Flight Recorder row keeps whether each CPU share, the current
-//!     clock and each disk and network figure was there, and rows written before #243 (always a
-//!     number) still load, a clock of 0 in them as no reading (no running CPU reads 0 MHz).
+//!     clock, each disk and network figure and the GPU utilisation was there, and rows written
+//!     before #243 (always a number) still load, a clock of 0 in them as no reading (no running
+//!     CPU reads 0 MHz); a GPU of 0 in them stays 0 (it cannot be told from an idle GPU).
 //! 37. An alert takes no input from no reading: such samples alone never fire or re-arm it, and
 //!     leaving up to [`crate::alerts::MAX_MISSING`] of them in a row out of any sequence changes
 //!     none of its events. More in a row break a stretch above the limit, so an alert fires only
@@ -55,6 +56,22 @@
 //!     reading is missing. Before the second sample a missing CPU or disk reading is not yet
 //!     measured: the headline says the first readings are being taken. Checked in
 //!     [`crate::ui::health`].
+//! 42. A GPU figure the system does not report (utilisation of the whole, of a GPU or of an
+//!     engine; memory in use or its size; temperature, power, fan, clock; a process's GPU use
+//!     where it cannot be read) is no reading, never 0 or "0 B": "—" in a card that is shown,
+//!     n/a in `--dump`, an empty CSV cell, a gap in a graph. A GPU without engine counters, one
+//!     asleep and one that is gone have no utilisation; a GPU read that no process uses is 0. A
+//!     machine on which no GPU is listed and none was ever read shows no GPU panel, ring, tile,
+//!     card, column or trace; a popout skin keeps its GPU tile ("N/A") so its layout never
+//!     changes. Checked in [`crate::metrics`], [`crate::metrics::common`],
+//!     [`crate::metrics::procfs`], [`crate::pro::recorder`] and [`crate::dump`].
+//! 43. Memory a GPU shares with the system as its only memory (Apple Silicon) is "Unified
+//!     memory", never dedicated memory and never next to a "Shared" figure. Checked in
+//!     [`crate::metrics::mac_parse`] and [`crate::dump`].
+//! 44. A GPU's figures that are its last reading (an idle GPU that may power down, read only now
+//!     and then) are marked as held, and a GPU asleep is marked as asleep and has no figures:
+//!     a note on its card, "read held" / "read asleep" in `--dump`. Checked in
+//!     [`crate::metrics::procfs`] and [`crate::dump`].
 
 use std::fmt;
 

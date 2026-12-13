@@ -10,6 +10,7 @@ use super::theme::{self, with_alpha, Palette};
 use super::graph_map;
 use super::widgets::{self, Button, ButtonKind, ButtonSize, Dot, Icon};
 use super::{App, FrameData};
+use crate::metrics::reading::Reading;
 use crate::metrics::{Clock, History, SampleStamps, Series};
 use crate::pro::connections::{Conn, Proto};
 use crate::platform::{Os, OS};
@@ -165,6 +166,8 @@ struct Agg {
     write: f64,
     /// Network send + receive.
     net: f64,
+    /// GPU use (%); NaN without a reading (#243): `f32::max` keeps a number over it, so a group
+    /// shows its busiest member's figure and none only when no member has one.
     gpu: f32,
     /// Estimated watts (#226); NaN without a CPU package reading, so a sum of them is NaN too.
     power: f32,
@@ -173,7 +176,12 @@ struct Agg {
 impl Agg {
     /// The values of `r` alone.
     fn own(r: &ProcessRow) -> Self {
-        Self { cpu: r.cpu_pct, mem: r.private_working_set, read: r.read_bps, write: r.write_bps, net: r.net_send_bps + r.net_recv_bps, gpu: r.gpu_pct, power: r.power_w.unwrap_or(f32::NAN) }
+        Self { cpu: r.cpu_pct, mem: r.private_working_set, read: r.read_bps, write: r.write_bps, net: r.net_send_bps + r.net_recv_bps, gpu: r.gpu().graph(), power: r.power_w.unwrap_or(f32::NAN) }
+    }
+
+    /// GPU use, measured as [`ProcessRow::gpu`].
+    fn gpu(&self) -> Reading<f32> {
+        Reading::measured(Some(self.gpu))
     }
 
     /// The estimated watts, `None` without a figure.
@@ -244,7 +252,7 @@ fn sort_entries(v: &mut [usize], rows: &[ProcessRow], aggs: &HashMap<usize, Agg>
                     Column::Network => f(x.net, y.net),
                     // No figure sorts below every figure (never a NaN in the comparison).
                     Column::Power => f(x.power().map_or(-1.0, f64::from), y.power().map_or(-1.0, f64::from)),
-                    _ => f(x.gpu as f64, y.gpu as f64),
+                    _ => f(x.gpu().value().map_or(-1.0, f64::from), y.gpu().value().map_or(-1.0, f64::from)),
                 }
             }
             _ => process::compare(&rows[*a], &rows[*b], col),
@@ -454,7 +462,8 @@ fn follow_selection(proc: &mut ProcState, hist: &History, seq: u64, r: Option<&P
     if !proc.sel_times.take(hist, seq, SEL_LEN) {
         return false;
     }
-    let values = [r.cpu_pct, r.private_working_set as f32, (r.read_bps + r.write_bps) as f32, r.gpu_pct];
+    // No GPU reading is a gap in its trend, never 0 (#243).
+    let values = [r.cpu_pct, r.private_working_set as f32, (r.read_bps + r.write_bps) as f32, r.gpu().graph()];
     for (s, v) in [&mut proc.sel_cpu, &mut proc.sel_mem, &mut proc.sel_disk, &mut proc.sel_gpu].into_iter().zip(values) {
         if let Some(s) = s.as_mut() {
             s.push(v);
@@ -1646,21 +1655,26 @@ impl App {
                 // Placed by the time of each sample (#210), as is the span in the title.
                 let sel_clock = self.proc.sel_times.clock();
                 let inner = kit::section_card(&p, res, &pal, &format!("Resources \u{b7} last {}", sel_span(spark_w, self.proc.sel_cpu.as_ref(), sel_clock, interval)), "");
-                let cols = kit::hsplit(inner, &[1.0; 4], 20.0);
+                // GPU only where the system has per-process GPU figures (#243): not on macOS.
+                let gpu_col = self.caps.proc.gpu_details;
+                let cols = kit::hsplit(inner, if gpu_col { &[1.0; 4] } else { &[1.0; 3] }, 20.0);
                 let cpu_txt = format!("{:.1}", self.shown_cpu(r.cpu_pct, logical));
                 let mem_txt = format_bytes(r.private_working_set as f64);
                 let disk_txt = format_rate(r.read_bps + r.write_bps);
-                let gpu_txt = format!("{:.0}", r.gpu_pct);
+                // A process without a GPU reading (Linux: one TMOP could not read) is a dash, never 0.
+                let (gpu_txt, gpu_unit) = r.gpu().text_unit(|g| format!("{g:.0}"), "%");
                 let mem_range = self.proc.sel_mem.as_ref().map(|s| auto_range(s, s.max() * 0.02)).unwrap_or((0.0, 1.0));
                 let cpu_hi = self.proc.sel_cpu.as_ref().map(|s| (s.max() * 1.25).max(2.0)).unwrap_or(2.0);
                 let disk_hi = self.proc.sel_disk.as_ref().map(|s| s.max().max(64.0 * 1024.0)).unwrap_or(1.0);
                 let gpu_hi = self.proc.sel_gpu.as_ref().map(|s| (s.max() * 1.25).max(5.0)).unwrap_or(5.0);
-                let cells = [
+                let mut cells = vec![
                     ResColumn { label: "CPU", value: &cpu_txt, unit: "%", series: self.proc.sel_cpu.as_ref(), color: fd.metric("cpu"), range: (0.0, cpu_hi) },
                     ResColumn { label: "Memory", value: split_unit(&mem_txt).0, unit: split_unit(&mem_txt).1, series: self.proc.sel_mem.as_ref(), color: fd.metric("memory"), range: mem_range },
                     ResColumn { label: "Disk", value: split_unit(&disk_txt).0, unit: split_unit(&disk_txt).1, series: self.proc.sel_disk.as_ref(), color: fd.metric("disk"), range: (0.0, disk_hi) },
-                    ResColumn { label: "GPU", value: &gpu_txt, unit: "%", series: self.proc.sel_gpu.as_ref(), color: fd.metric("gpu"), range: (0.0, gpu_hi) },
                 ];
+                if gpu_col {
+                    cells.push(ResColumn { label: "GPU", value: &gpu_txt, unit: &gpu_unit, series: self.proc.sel_gpu.as_ref(), color: fd.metric("gpu"), range: (0.0, gpu_hi) });
+                }
                 for (rc, ResColumn { label, value, unit, series, color, range }) in cols.iter().zip(cells) {
                     widgets::tracked_text(&p, rc.left_top(), Align2::LEFT_TOP, &label.to_uppercase(), theme::ui(11.0), pal.text_faint, 0.14);
                     let vr = p.text(pos2(rc.left(), rc.top() + 20.0), Align2::LEFT_TOP, value, theme::light(26.0), pal.text);
@@ -2048,7 +2062,7 @@ fn cell_ui(ui: &mut egui::Ui, r: &ProcessRow, pc: PCol, pal: &Palette, cx: CellC
             Column::DiskWrite => (a.write as f32 / cx.max_io).clamp(0.0, 1.0).sqrt(),
             Column::Disk => ((a.read + a.write) as f32 / (2.0 * cx.max_io)).clamp(0.0, 1.0).sqrt(),
             Column::Network if !cx.net_off => (a.net as f32 / NET_HOT).clamp(0.0, 1.0).sqrt(),
-            Column::Gpu => (a.gpu / 15.0).clamp(0.0, 1.0),
+            Column::Gpu => (a.gpu().bar() / 15.0).clamp(0.0, 1.0),
             Column::Power => (a.power().unwrap_or(0.0) / POWER_HOT).clamp(0.0, 1.0).sqrt(),
             _ => 0.0,
         }
@@ -2108,7 +2122,7 @@ fn cell_ui(ui: &mut egui::Ui, r: &ProcessRow, pc: PCol, pal: &Palette, cx: CellC
         Column::DiskWrite => a.write >= 10.0 * 1048576.0,
         Column::Disk => a.read + a.write >= 10.0 * 1048576.0,
         Column::Network => !cx.net_off && a.net >= NET_HOT as f64,
-        Column::Gpu => a.gpu >= 20.0,
+        Column::Gpu => a.gpu().value().is_some_and(|g| g >= 20.0),
         Column::Power => a.power().is_some_and(|w| w >= POWER_HOT),
         _ => false,
     };
@@ -2247,7 +2261,7 @@ fn cell_text(r: &ProcessRow, c: Column, cx: &CellCtx<'_>) -> String {
         // No figure while the counters do not run (not elevated); the header says why.
         Column::Network if cx.net_off => "\u{2014}".to_string(),
         Column::Network => format_rate(a.net),
-        Column::Gpu => format!("{:.1}%", a.gpu),
+        Column::Gpu => a.gpu().text(|g| format!("{g:.1}%")),
         Column::Power => process::power::format_watts(a.power()),
         _ => cell(r, c),
     }
@@ -2297,7 +2311,7 @@ pub fn cell(r: &ProcessRow, c: Column) -> String {
         Column::DiskWrite => format_rate(r.write_bps),
         Column::Disk => format_rate(r.io_bps),
         Column::Network => format_rate(r.net_send_bps + r.net_recv_bps),
-        Column::Gpu => format!("{:.1}%", r.gpu_pct),
+        Column::Gpu => r.gpu().text(|g| format!("{g:.1}%")),
         Column::Power => process::power::format_watts(r.power_w),
         Column::PeakMemory => format_bytes(r.peak_working_set as f64),
         Column::PageFaults => r.page_faults.to_string(),
@@ -3297,7 +3311,7 @@ mod tests {
                 r.cpu_pct = ((k * 37) % 23) as f32;
                 r.private_working_set = 1_000_000 + ((k * 13) % 7) as u64 * 4096;
                 r.read_bps = ((k * 11) % 5) as f64 * 1e5;
-                r.gpu_pct = (k % 3) as f32;
+                r.gpu_pct = Some((k % 3) as f32);
                 sel_sample(&mut proc, &mut hist, &mut seq, 100.0 + k as f64 * step, iv, Some(&r), true);
             }
             let clock = proc.sel_times.clock();

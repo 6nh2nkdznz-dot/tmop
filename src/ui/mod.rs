@@ -303,7 +303,8 @@ pub struct Smooth {
     /// Disk active time, network utilisation and the current clock (MHz); `None` like
     /// [`Smooth::cpu`] while the sample has no reading (#243, rules 38-40).
     pub disk: Option<f32>,
-    pub gpu: f32,
+    /// GPU utilisation; `None` like [`Smooth::cpu`] while the sample has none (#243, rule 42).
+    pub gpu: Option<f32>,
     pub thermal: f32,
     pub clock: Option<f32>,
     pub net: Option<f32>,
@@ -326,6 +327,11 @@ impl Smooth {
     /// The eased disk active time, measured as [`crate::metrics::DiskSample::active`].
     pub fn disk_share(&self) -> Reading<f32> {
         Reading::measured(self.disk)
+    }
+
+    /// The eased GPU utilisation, measured as [`crate::metrics::GpuSample::utilization`].
+    pub fn gpu_share(&self) -> Reading<f32> {
+        Reading::measured(self.gpu)
     }
 
     /// The eased network utilisation, measured as [`crate::metrics::NetworkSample::utilization`].
@@ -373,9 +379,9 @@ impl Smooth {
         }
         settle_share(&mut self.disk, s.disk.active().value());
         settle_share(&mut self.net, s.network.utilization().value());
+        settle_share(&mut self.gpu, s.gpu.utilization().value());
         settle_opt(&mut self.clock, s.cpu.clock().value().map(|m| m as f32), SETTLED_MHZ);
         settle(&mut self.memory, s.memory.used_pct, SETTLED);
-        settle(&mut self.gpu, s.gpu.utilization_pct, SETTLED);
         settle(&mut self.thermal, s.thermal.max_c().unwrap_or(0.0), SETTLED);
         if self.per_core_mhz.len() != s.cpu.per_core_mhz.len() {
             self.per_core_mhz = s.cpu.per_core_mhz.iter().map(|m| *m as f32).collect();
@@ -436,6 +442,12 @@ impl FrameData<'_> {
             Some(c) => c,
             None => theme::darken_for(&self.pal, theme::default_metric_color(key)),
         }
+    }
+
+    /// Whether the pages show a GPU: one is listed or read now, or was read in the history (#243,
+    /// rule 42). A machine without any shows no GPU card, ring, tile or device, not a dash.
+    pub fn gpu_shown(&self) -> bool {
+        self.snap.gpu.present() || self.hist.gpu.values.iter().any(|v| v.is_finite())
     }
 }
 
@@ -1744,7 +1756,7 @@ mod tests {
         assert!(!off.step(&s, dt, false));
         assert_eq!(off.cpu, Some(40.0));
         // A reading that is not a number cannot keep the frames going.
-        s.gpu.utilization_pct = f32::NAN;
+        s.gpu.utilization_pct = Some(f32::NAN);
         assert!(!sm.step(&s, dt, true));
         assert!(!sm.step(&s, dt, true), "nor later");
     }
@@ -1798,18 +1810,19 @@ mod tests {
         s.cpu.current_mhz = Some(4800);
         s.disk.active_pct = Some(50.0);
         s.network.utilization_pct = Some(20.0);
+        s.gpu.utilization_pct = Some(10.0);
         let mut sm = Smooth::default();
         sm.step(&s, dt, false);
         assert_eq!(sm.clock().text(crate::metrics::reading::ghz), "4.80 GHz");
         let none = Snapshot::default();
         assert!(!sm.step(&none, dt, true), "no reading holds no frames");
-        assert_eq!((sm.clock, sm.disk, sm.net), (None, None, None));
-        for r in [sm.disk_share(), sm.net_share()] {
+        assert_eq!((sm.clock, sm.disk, sm.net, sm.gpu), (None, None, None, None));
+        for r in [sm.disk_share(), sm.net_share(), sm.gpu_share()] {
             assert_eq!((r.text(crate::metrics::reading::pct0), r.bar()), ("\u{2014}".to_string(), 0.0));
         }
         assert_eq!(sm.clock().text(crate::metrics::reading::ghz), "\u{2014}");
         sm.step(&s, dt, true);
-        assert_eq!((sm.clock, sm.disk, sm.net), (Some(4800.0), Some(50.0), Some(20.0)), "no easing from no reading");
+        assert_eq!((sm.clock, sm.disk, sm.net, sm.gpu), (Some(4800.0), Some(50.0), Some(20.0), Some(10.0)), "no easing from no reading");
     }
 
     /// Every eased value holds the frames while it moves, alone: the popout's meters show
@@ -1826,6 +1839,7 @@ mod tests {
             s.cpu.current_mhz = Some(1000);
             s.disk.active_pct = Some(0.0);
             s.network.utilization_pct = Some(0.0);
+            s.gpu.utilization_pct = Some(0.0);
             s
         };
         type Change = (&'static str, fn(&mut Snapshot));
@@ -1834,7 +1848,7 @@ mod tests {
             ("kernel", |s| s.cpu.kernel_pct = Some(30.0)),
             ("memory", |s| s.memory.used_pct = 30.0),
             ("disk", |s| s.disk.active_pct = Some(30.0)),
-            ("gpu", |s| s.gpu.utilization_pct = 30.0),
+            ("gpu", |s| s.gpu.utilization_pct = Some(30.0)),
             ("temperature", |s| s.thermal.zones = vec![("zone".into(), 70.0)]),
             ("clock", |s| s.cpu.current_mhz = Some(4000)),
             ("network", |s| s.network.utilization_pct = Some(30.0)),

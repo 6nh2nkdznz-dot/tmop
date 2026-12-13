@@ -307,13 +307,17 @@ impl NetworkSample {
 
 #[derive(Clone, Debug, Default)]
 pub struct GpuSample {
-    pub available: bool,
-    /// Busiest engine type of the busiest adapter, like Windows Task Manager.
-    pub utilization_pct: f32,
-    pub dedicated_used: u64,
+    /// Busiest engine type of the busiest adapter (%), like Windows Task Manager. `None` without a
+    /// reading: no utilisation counters on this system, none this sample, every GPU asleep
+    /// (#243, rule 42); never 0 for "no reading". Shown through [`GpuSample::utilization`].
+    pub utilization_pct: Option<f32>,
+    /// Dedicated memory in use, the GPUs' figures added up; `None` when no GPU reports one (an
+    /// integrated GPU, Apple Silicon's unified memory, no counter), never 0 for "none".
+    pub dedicated_used: Option<u64>,
     /// The GPUs' dedicated memory added up, when a size is known.
     pub dedicated_total: Option<u64>,
-    /// Shared (system) memory the GPUs use, added up.
+    /// Shared (system) memory the GPUs use, added up; on Apple Silicon the unified memory in use
+    /// ([`GpuAdapter::unified`]).
     pub shared_used: Option<u64>,
     /// How much system memory a GPU may share: the largest GPU's limit, as they draw on the same
     /// RAM.
@@ -330,21 +334,85 @@ pub struct GpuSample {
     pub note: Option<String>,
 }
 
+/// The GPU figures are measured: shares of the engines' running time and the memory the driver
+/// counts (#243). An engine's share is a share of time, so it is no estimate either.
+impl GpuSample {
+    pub fn utilization(&self) -> reading::Reading<f32> {
+        reading::Reading::measured(self.utilization_pct)
+    }
+
+    /// Whether this sample has a GPU utilisation.
+    pub fn known(&self) -> bool {
+        self.utilization().value().is_some()
+    }
+
+    /// Whether there is a GPU to speak of: one listed (even without a reading this sample: asleep,
+    /// no counters) or a utilisation read. Without, the pages show no GPU at all (rule 42).
+    pub fn present(&self) -> bool {
+        !self.adapters.is_empty() || self.known()
+    }
+
+    /// Whether the GPUs' memory is the system's own (Apple Silicon): then there is no dedicated
+    /// memory, and [`GpuSample::shared_used`] is unified memory, labelled as such (rule 43).
+    pub fn unified(&self) -> bool {
+        !self.adapters.is_empty() && self.adapters.iter().all(|a| a.unified)
+    }
+
+    /// Whether any GPU's figures this sample are a held reading or none because it sleeps.
+    pub fn not_read_now(&self) -> Option<GpuRead> {
+        let reads = self.adapters.iter().map(|a| a.read);
+        reads.filter(|r| *r != GpuRead::Now).max()
+    }
+}
+
+/// How this sample's figures of one GPU came about (#243). A GPU that may power down (the
+/// discrete GPU of a hybrid laptop) is not woken to be read: TMOP reads it seldom while it is
+/// idle and not at all while it sleeps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GpuRead {
+    /// Read this sample.
+    #[default]
+    Now,
+    /// Some of its figures are its last reading, taken while it was idle: Linux reads such a GPU
+    /// every [`procfs::SLEEPY_GPU_PERIOD`]; Windows asks an idle laptop GPU for its temperature
+    /// again only after [`common::WDDM_TEMP_HOLD`]. Marked where they are shown (rule 44).
+    Held,
+    /// Powered down and not woken to be read: no utilisation, memory in use, temperature, power
+    /// or clock this sample (no reading, never 0); its name and sizes stay.
+    Asleep,
+}
+
+impl GpuRead {
+    /// The one line the GPU card shows about it; `None` for a GPU read now.
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            GpuRead::Now => None,
+            GpuRead::Held => Some("Idle, so it is read only now and then and can power down: some figures are its last reading."),
+            GpuRead::Asleep => Some("Asleep: TMOP does not wake it to read it, so it has no reading now."),
+        }
+    }
+}
+
 /// One GPU. A figure its source does not report is `None`, never 0.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GpuAdapter {
     /// Stable across samples (Windows: the LUID).
     pub id: String,
     pub name: String,
-    /// Busiest engine type.
-    pub utilization_pct: f32,
+    /// Busiest engine type (%); `None` without a reading (no engine counters this sample, asleep).
+    /// An adapter no process uses while the others' counters are read is a measured 0.
+    pub utilization_pct: Option<f32>,
     /// (engine type, %).
     pub engines: Vec<(String, f32)>,
     pub dedicated_used: Option<u64>,
     pub dedicated_total: Option<u64>,
+    /// System memory this GPU uses; with [`GpuAdapter::unified`] the unified memory it has in use.
     pub shared_used: Option<u64>,
     /// System memory this GPU may use (Windows: DXGI's shared system memory, amdgpu: GTT).
     pub shared_total: Option<u64>,
+    /// Its memory is the system's unified memory (Apple Silicon): no dedicated memory exists, and
+    /// [`GpuAdapter::shared_used`] is what it has in use, shown as "Unified memory" (rule 43).
+    pub unified: bool,
     /// The GPU temperature ([`GpuTempKind::Gpu`] of [`GpuAdapter::temps`]), kept for readers that
     /// want the one figure.
     pub temperature_c: Option<f32>,
@@ -354,9 +422,34 @@ pub struct GpuAdapter {
     pub clock_mhz: Option<u32>,
     /// Its figures cover only the processes TMOP could read ([`GpuSample::note`] says so).
     pub partial: bool,
+    /// Read now, a held reading or asleep (rule 44).
+    pub read: GpuRead,
 }
 
+/// As [`GpuSample`]'s: measured.
 impl GpuAdapter {
+    pub fn utilization(&self) -> reading::Reading<f32> {
+        reading::Reading::measured(self.utilization_pct)
+    }
+
+    pub fn power(&self) -> reading::Reading<f32> {
+        reading::Reading::measured(self.power_w)
+    }
+
+    /// The GPU clock; a clock of 0 is none.
+    pub fn clock(&self) -> reading::Reading<u32> {
+        reading::Reading::measured(self.clock_mhz.filter(|m| *m > 0))
+    }
+
+    /// The GPU's main temperature.
+    pub fn temperature(&self) -> reading::Reading<f32> {
+        reading::Reading::measured(self.temperature_c)
+    }
+
+    /// Whether it ever has dedicated memory to show: not with unified memory (rule 43).
+    pub fn has_dedicated(&self) -> bool {
+        !self.unified
+    }
     /// The reading of `kind`, when a source reports one.
     pub fn temp(&self, kind: GpuTempKind) -> Option<&GpuTemp> {
         self.temps.iter().find(|t| t.kind == kind)
@@ -987,15 +1080,17 @@ impl History {
         }
         self.net_rx.push(snap.network.rx().graph());
         self.net_tx.push(snap.network.tx().graph());
-        self.gpu.push(snap.gpu.utilization_pct);
-        // A GPU that vanishes (eGPU, driver reset) keeps its history, reading 0, for when it returns.
+        // No GPU reading is a gap (NaN), not 0 % (#243, rule 42).
+        self.gpu.push(snap.gpu.utilization().graph());
+        // A GPU that vanishes (eGPU, driver reset) keeps its history for when it returns; while it
+        // is gone or asleep it has no reading, a gap.
         for a in &snap.gpu.adapters {
             if !self.gpu_adapters.iter().any(|(id, _)| *id == a.id) {
                 self.gpu_adapters.push((a.id.clone(), Series::new(cap)));
             }
         }
         for (id, s) in &mut self.gpu_adapters {
-            s.push(snap.gpu.adapters.iter().find(|a| a.id == *id).map_or(0.0, |a| a.utilization_pct));
+            s.push(snap.gpu.adapters.iter().find(|a| a.id == *id).map_or(f32::NAN, |a| a.utilization().graph()));
         }
         // No reading is a gap (NaN), not 0 °C: graphs leave it out and the readout says so.
         self.thermal.push(snap.thermal.max_c().unwrap_or(f32::NAN));
@@ -1518,16 +1613,21 @@ mod tests {
 
     #[test]
     fn history_tracks_each_gpu_by_id() {
-        let snap = |ids: &[(&str, f32)]| {
+        let snap = |ids: &[(&str, Option<f32>)]| {
             let adapters = ids.iter().map(|(id, u)| GpuAdapter { id: id.to_string(), utilization_pct: *u, ..Default::default() }).collect();
             Snapshot { gpu: GpuSample { adapters, ..Default::default() }, ..Default::default() }
         };
         let mut h = History::new(8);
-        h.push(&snap(&[("a", 10.0), ("b", 20.0)]));
-        h.push(&snap(&[("b", 30.0)]));
-        assert_eq!(h.gpu_adapter("a").unwrap().last(), 0.0);
+        h.push(&snap(&[("a", Some(10.0)), ("b", Some(20.0))]));
+        h.push(&snap(&[("b", Some(30.0))]));
+        // A GPU that is gone has no reading, a gap, never 0 (#243, rule 42); so has one asleep.
+        assert!(h.gpu_adapter("a").unwrap().last().is_nan());
         assert_eq!(h.gpu_adapter("b").unwrap().last(), 30.0);
         assert!(h.gpu_adapter("c").is_none());
+        h.push(&snap(&[("a", None), ("b", Some(0.0))]));
+        assert!(h.gpu_adapter("a").unwrap().last().is_nan());
+        assert_eq!(h.gpu_adapter("b").unwrap().last(), 0.0, "a measured 0 stays 0");
+        assert!(h.gpu.last().is_nan(), "no grouped reading: a gap");
         h.resize(1);
         assert_eq!(h.gpu_adapter("b").unwrap().capacity, 2);
     }

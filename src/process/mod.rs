@@ -223,7 +223,12 @@ pub struct ProcessRow {
     pub cpu_time: u64,
     /// Read+write transfer rate (bytes/s); includes non-disk I/O.
     pub io_bps: f64,
-    pub gpu_pct: f32,
+    /// GPU use (%): the busiest engine type's running time on the process's behalf, as the OS
+    /// counts it per process (Windows: the GPU engine counters). `None` without a reading: no
+    /// per-process source on this system (macOS), a process TMOP could not read (Linux), no
+    /// engine counters this sample (#243); never 0 for "no reading". Shown through
+    /// [`ProcessRow::gpu`].
+    pub gpu_pct: Option<f32>,
     /// Creation FILETIME (100 ns since 1601), used to detect PID reuse. Other backends give a
     /// start stamp in the same unit.
     pub create_time: i64,
@@ -249,6 +254,15 @@ pub struct ProcessRow {
     pub power_w: Option<f32>,
     /// FileDescription of the image.
     pub description: Option<String>,
+}
+
+/// The GPU share is measured: the engines' running time the OS counts for the process (#243).
+/// It is the OS's own attribution of counted time, not a model, so it carries no estimate mark;
+/// the "Power (est.)" column is the estimate here.
+impl ProcessRow {
+    pub fn gpu(&self) -> crate::metrics::reading::Reading<f32> {
+        crate::metrics::reading::Reading::measured(self.gpu_pct)
+    }
 }
 
 /// Status values: Running, Suspended, Not responding (Stopped/Exited are not shown; Unix
@@ -436,7 +450,7 @@ pub fn compare(a: &ProcessRow, b: &ProcessRow, col: Column) -> Ordering {
         Column::Memory => a.private_working_set.cmp(&b.private_working_set),
         Column::Disk => f(a.io_bps, b.io_bps),
         Column::Network => f(a.net_send_bps + a.net_recv_bps, b.net_send_bps + b.net_recv_bps),
-        Column::Gpu => f(a.gpu_pct as f64, b.gpu_pct as f64),
+        Column::Gpu => f(a.gpu_pct.map_or(-1.0, f64::from), b.gpu_pct.map_or(-1.0, f64::from)),
         // No figure sorts below every figure (a total order: no NaN reaches the comparison).
         Column::Power => f(a.power_w.map_or(-1.0, f64::from), b.power_w.map_or(-1.0, f64::from)),
         Column::Threads => a.threads.cmp(&b.threads),

@@ -720,7 +720,13 @@ impl Collector {
                     };
                     c
                 }
-                TempPoll::Keep => last.map(|l| l.1),
+                // The last reading, marked as held (#243, rule 44).
+                TempPoll::Keep => {
+                    if last.is_some() {
+                        a.read = GpuRead::Held;
+                    }
+                    last.map(|l| l.1)
+                }
                 TempPoll::Drop => {
                     self.wddm_temps.remove(&a.id);
                     None
@@ -745,7 +751,8 @@ impl Collector {
         self.cpu(&mut snap);
         self.memory(&mut snap);
         self.network(&mut snap);
-        let mut gpu_by_pid = HashMap::new();
+        // Per-process GPU use: `None` without the engine counters this sample (#243).
+        let mut gpu_by_pid = None;
         let mut gpu_counters = None;
         // The disk figures are there only when PDH or the disks' own counters gave them this
         // sample: otherwise no reading, never 0 (#243, rule 39). The PDH error below says why.
@@ -765,10 +772,11 @@ impl Collector {
             if !engines.is_empty() {
                 let (gpu, by_pid) = aggregate_gpu(&engines);
                 snap.gpu = gpu;
-                gpu_by_pid = by_pid;
+                gpu_by_pid = Some(by_pid);
             }
+            // The grouped memory figures are the adapters' added up (`group_memory`): none
+            // reported is no reading, never "0 B" (#243, rule 42).
             let gpu_mem = pdh.array("gpu_mem");
-            snap.gpu.dedicated_used = gpu_mem.iter().map(|(_, v)| *v as u64).sum();
             let gpu_shared = pdh.counters.contains_key("gpu_shared").then(|| pdh.array("gpu_shared"));
             gpu_counters = Some((engines, gpu_mem, gpu_shared));
             // Thermal (Kelvin -> Celsius); zones read 0 when the sensor is not implemented.
@@ -812,7 +820,7 @@ impl Collector {
         if let Some((engines, gpu_mem, gpu_shared)) = gpu_counters {
             super::cost::time(super::cost::Part::Gpu, || self.gpu_adapters(&mut snap, &engines, &gpu_mem, gpu_shared));
         }
-        let rows = match super::cost::time(super::cost::Part::Processes, || self.procs.collect(self.logical, &gpu_by_pid)) {
+        let rows = match super::cost::time(super::cost::Part::Processes, || self.procs.collect(self.logical, gpu_by_pid.as_ref())) {
             Ok((rows, t)) => {
                 snap.process_count = t.processes;
                 snap.thread_count = t.threads;
@@ -1167,7 +1175,7 @@ mod tests {
             ("pid_1_luid_0x00000000_0x0000D1B5_phys_0_eng_5_engtype_VideoDecode".into(), 40.0),
         ];
         let (g, per) = aggregate_gpu(&items);
-        assert!((g.utilization_pct - 55.0).abs() < 0.01);
+        assert!((g.utilization_pct.unwrap() - 55.0).abs() < 0.01);
         assert_eq!(per[&1], 40.0);
         assert_eq!(per[&1234], 30.0);
     }

@@ -192,13 +192,14 @@ pub struct AccelStats {
 }
 
 /// The busiest accelerator's utilisation and the memory in use summed over all of them. No
-/// engine breakdown exists on macOS, so `engines` stays empty; `available` needs a utilisation.
-pub fn fold_accel(stats: &[AccelStats]) -> GpuSample {
-    let util = stats.iter().filter_map(|s| s.utilization).max();
-    GpuSample {
-        available: util.is_some(),
-        utilization_pct: util.unwrap_or(0).clamp(0, 100) as f32,
-        dedicated_used: stats.iter().filter_map(|s| s.vram_used.or(s.system_used)).map(|b| b.max(0) as u64).sum(),
+/// engine breakdown exists on macOS, so `engines` stays empty; no utilisation reported is no
+/// reading, never 0 (#243, rule 42). A discrete GPU's "vramUsedBytes" is dedicated memory; the
+/// system memory a GPU has in use is shared memory, which on Apple Silicon (`unified`) is the
+/// unified memory and labelled so, never "Dedicated" (rule 43).
+pub fn fold_accel(stats: &[AccelStats], unified: bool) -> GpuSample {
+    let bytes = |b: Option<i64>| b.map(|b| b.max(0) as u64);
+    let mut g = GpuSample {
+        utilization_pct: stats.iter().filter_map(|s| s.utilization).max().map(|u| u.clamp(0, 100) as f32),
         engines: Vec::new(),
         adapters: stats
             .iter()
@@ -207,14 +208,19 @@ pub fn fold_accel(stats: &[AccelStats]) -> GpuSample {
             .map(|(i, u, s)| GpuAdapter {
                 id: format!("gpu{i}"),
                 name: "GPU".into(),
-                utilization_pct: u.clamp(0, 100) as f32,
-                dedicated_used: s.vram_used.or(s.system_used).map(|b| b.max(0) as u64),
+                utilization_pct: Some(u.clamp(0, 100) as f32),
+                dedicated_used: bytes(s.vram_used),
+                // A discrete GPU's figure is its VRAM; only one without it shows system memory.
+                shared_used: if s.vram_used.is_some() { None } else { bytes(s.system_used) },
+                unified: unified && s.vram_used.is_none(),
                 ..Default::default()
             })
             .collect(),
         processes: Vec::new(),
         ..Default::default()
-    }
+    };
+    super::common::group_memory(&mut g);
+    g
 }
 
 #[cfg(test)]
@@ -337,16 +343,25 @@ mod tests {
 
     #[test]
     fn accelerators_fold() {
-        let g = fold_accel(&[
-            AccelStats { utilization: Some(12), vram_used: Some(1 << 30), system_used: Some(5) },
-            AccelStats { utilization: Some(140), vram_used: None, system_used: Some(1 << 20) },
-        ]);
-        assert!(g.available && g.engines.is_empty());
-        assert_eq!(g.utilization_pct, 100.0);
-        assert_eq!(g.dedicated_used, (1 << 30) + (1 << 20));
-        let g = fold_accel(&[AccelStats { utilization: None, vram_used: Some(10), system_used: None }]);
-        assert!(!g.available);
-        assert_eq!(g.dedicated_used, 10);
-        assert!(!fold_accel(&[]).available);
+        // An Intel Mac: a discrete GPU with VRAM and the integrated one using system memory.
+        let g = fold_accel(
+            &[
+                AccelStats { utilization: Some(12), vram_used: Some(1 << 30), system_used: Some(5) },
+                AccelStats { utilization: Some(140), vram_used: None, system_used: Some(1 << 20) },
+            ],
+            false,
+        );
+        assert!(g.known() && g.engines.is_empty());
+        assert_eq!(g.utilization_pct, Some(100.0));
+        assert_eq!((g.dedicated_used, g.shared_used), (Some(1 << 30), Some(1 << 20)), "system memory is not dedicated");
+        assert!(!g.unified() && !g.adapters.iter().any(|a| a.unified));
+        let g = fold_accel(&[AccelStats { utilization: None, vram_used: Some(10), system_used: None }], false);
+        assert!(!g.known() && g.utilization_pct.is_none(), "no utilisation: no reading, not 0");
+        assert!(!fold_accel(&[], false).known() && !fold_accel(&[], true).present());
+        // Apple Silicon: unified memory, never "Dedicated" (#243, rule 43).
+        let g = fold_accel(&[AccelStats { utilization: Some(7), vram_used: None, system_used: Some(3 << 30) }], true);
+        assert!(g.unified() && g.adapters[0].unified);
+        assert_eq!((g.dedicated_used, g.dedicated_total, g.shared_used), (None, None, Some(3 << 30)));
+        assert_eq!(g.adapters[0].dedicated_used, None);
     }
 }

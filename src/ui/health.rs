@@ -178,7 +178,9 @@ pub fn app_groups(rows: &[ProcessRow], show_self: bool) -> Vec<AppGroup> {
         e.cpu += r.cpu_pct;
         e.memory += r.private_working_set;
         e.io_bps += r.io_bps;
-        e.gpu += r.gpu_pct;
+        // Only the processes with a reading add up; the Summary shows the column only where the
+        // system has per-process GPU figures, and a sum below 0.05 % as a dash (#243).
+        e.gpu += r.gpu().value().unwrap_or(0.0);
         e.has_window |= r.has_window;
         if e.icon.is_none() && r.path.is_some() {
             e.icon = Some(i);

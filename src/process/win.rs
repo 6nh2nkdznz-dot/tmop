@@ -178,7 +178,7 @@ impl Enumerator {
         Self { prev: HashMap::new(), last: None, identity_cache: HashMap::new(), descriptions: HashMap::new() }
     }
 
-    pub fn collect(&mut self, logical_cpus: usize, gpu_by_pid: &HashMap<u32, f32>) -> Result<(Vec<ProcessRow>, Totals), String> {
+    pub fn collect(&mut self, logical_cpus: usize, gpu_by_pid: Option<&HashMap<u32, f32>>) -> Result<(Vec<ProcessRow>, Totals), String> {
         let buf = query_system_information(SYSTEM_PROCESS_INFORMATION_CLASS, 1 << 20)?;
         let now = Instant::now();
         let elapsed_100ns = self.last.map(|t| now.duration_since(t).as_nanos() as f64 / 100.0).unwrap_or(0.0);
@@ -263,7 +263,9 @@ impl Enumerator {
                 cpu_pct: cpu_pct.clamp(0.0, 100.0),
                 cpu_time,
                 io_bps: read_bps + write_bps,
-                gpu_pct: gpu_by_pid.get(&pid).copied().unwrap_or(0.0),
+                // Every process the engine counters cover: one not in them used no engine (0);
+                // without the counters no reading (#243).
+                gpu_pct: gpu_by_pid.map(|m| m.get(&pid).copied().unwrap_or(0.0)),
                 create_time: spi.create_time,
                 efficiency: efficiency.contains(&key),
                 has_window: windowed.contains_key(&pid),
@@ -693,7 +695,7 @@ pub(super) mod tests {
     #[test]
     fn creation_time_matches_the_enumerator() {
         let (mut c, start) = child();
-        let rows = Enumerator::new().collect(4, &HashMap::new()).unwrap().0;
+        let rows = Enumerator::new().collect(4, None).unwrap().0;
         let _ = c.kill();
         let _ = c.wait();
         assert_eq!(rows.iter().find(|r| r.pid == c.id()).map(|r| r.create_time), Some(start));

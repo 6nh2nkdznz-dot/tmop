@@ -37,7 +37,10 @@ pub struct Record {
     pub disk_write: Option<f64>,
     pub net_rx: Option<f64>,
     pub net_tx: Option<f64>,
-    pub gpu: f32,
+    /// GPU utilisation (%); `None`, an empty cell, for a sample without a reading (#243, rule 42).
+    /// In files written before, 0 stays 0: there it was also written for "no reading", which
+    /// cannot be told from an idle GPU.
+    pub gpu: Option<f32>,
     pub temp_c: Option<f32>,
     pub processes: usize,
     /// Top three processes by CPU, `name 12.3%|name 4.0%|...`.
@@ -77,6 +80,11 @@ impl Record {
         Reading::measured(self.disk_pct)
     }
 
+    /// GPU utilisation: measured, as [`crate::metrics::GpuSample::utilization`].
+    pub fn gpu_reading(&self) -> Reading<f32> {
+        Reading::measured(self.gpu)
+    }
+
     pub fn from_snapshot(s: &Snapshot, rows: &[ProcessRow]) -> Self {
         let mut top: Vec<&ProcessRow> = rows.iter().filter(|r| r.pid != 0).collect();
         top.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
@@ -93,7 +101,7 @@ impl Record {
             disk_write: s.disk.write().value(),
             net_rx: s.network.rx().value(),
             net_tx: s.network.tx().value(),
-            gpu: s.gpu.utilization_pct,
+            gpu: s.gpu.utilization().value(),
             temp_c: s.thermal.max_c(),
             hard_faults: s.memory.hard_faults,
             processes: s.process_count,
@@ -105,7 +113,7 @@ impl Record {
 
     pub fn to_csv(&self) -> String {
         format!(
-            "{},{},{},{},{:.2},{},{},{},{},{},{},{:.2},{},{},{},{},{:.2},{},{},{}",
+            "{},{},{},{},{:.2},{},{},{},{},{},{},{},{},{},{},{},{:.2},{},{},{}",
             self.time,
             self.cpu_reading().cell(|v| format!("{v:.2}")),
             self.kernel_reading().cell(|v| format!("{v:.2}")),
@@ -117,7 +125,7 @@ impl Record {
             rate_cell(self.disk_write),
             rate_cell(self.net_rx),
             rate_cell(self.net_tx),
-            self.gpu,
+            self.gpu_reading().cell(|v| format!("{v:.2}")),
             self.temp_c.map(|t| format!("{t:.1}")).unwrap_or_default(),
             self.processes,
             self.top,
@@ -153,7 +161,8 @@ impl Record {
             disk_write: parse_cell(f[8]).flatten(),
             net_rx: parse_cell(f[9]).flatten(),
             net_tx: parse_cell(f[10]).flatten(),
-            gpu: f[11].parse().unwrap_or(0.0),
+            // Empty is no reading (#243); never drops the row, as before.
+            gpu: parse_cell(f[11]).flatten(),
             temp_c: f[12].parse().ok(),
             processes: f[13].parse().unwrap_or(0),
             top: f.get(14).map(|s| s.to_string()).unwrap_or_default(),
@@ -506,21 +515,22 @@ mod tests {
         let mut s = snap(1, 10.0);
         s.cpu.base_mhz = Some(3400);
         let r = Record::from_snapshot(&s, &[]);
-        assert_eq!((r.clock_mhz, r.disk_pct, r.disk_read, r.disk_write, r.net_rx, r.net_tx), (None, None, None, None, None, None));
+        assert_eq!((r.clock_mhz, r.disk_pct, r.disk_read, r.disk_write, r.net_rx, r.net_tx, r.gpu), (None, None, None, None, None, None, None));
         let line = r.to_csv();
         let cells: Vec<&str> = line.split(',').collect();
         assert_eq!(&cells[3..4], [""], "the base clock is not the current clock: {line}");
-        assert_eq!(&cells[6..11], ["", "", "", "", ""], "{line}");
+        assert_eq!(&cells[6..12], ["", "", "", "", "", ""], "no GPU reading either (rule 42): {line}");
         let back = Record::from_csv(&line).expect("loads");
-        assert_eq!((back.clock_mhz, back.disk_pct, back.net_rx), (None, None, None));
+        assert_eq!((back.clock_mhz, back.disk_pct, back.net_rx, back.gpu), (None, None, None, None));
         assert_eq!(back.mem_pct, 60.0);
         // With readings: the cells as before (#243 changed nothing there).
         s.cpu.current_mhz = Some(4812);
         s.disk = crate::metrics::DiskSample { active_pct: Some(3.25), read_bps: Some(1024.0), write_bps: Some(0.0), ..Default::default() };
         s.network.rx_bps = Some(0.0);
         s.network.tx_bps = Some(512.4);
+        s.gpu.utilization_pct = Some(0.0);
         let line = Record::from_snapshot(&s, &[]).to_csv();
-        assert_eq!(line.split(',').skip(3).take(8).collect::<Vec<_>>(), ["4812", "60.00", "600", "3.25", "1024", "0", "0", "512"], "{line}");
+        assert_eq!(line.split(',').skip(3).take(9).collect::<Vec<_>>(), ["4812", "60.00", "600", "3.25", "1024", "0", "0", "512", "0.00"], "{line}");
     }
 
     /// Files written before #243 always hold a number in these columns. A clock of 0 was written
@@ -532,27 +542,30 @@ mod tests {
         let r = Record::from_csv(old).expect("an old row loads");
         assert_eq!(r.clock_mhz, None);
         assert_eq!((r.disk_pct, r.disk_read, r.net_rx, r.net_tx), (Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
+        // A GPU of 0 was written for an idle GPU and for none alike: it stays 0 (#243).
+        assert_eq!(r.gpu, Some(0.0));
         // A cell that is not a number in these columns never dropped a row and does not now.
-        let odd = old.replacen(",0,55.00,1000,0.00,", ",x,55.00,1000,y,", 1);
-        assert_eq!(Record::from_csv(&odd).map(|r| (r.clock_mhz, r.disk_pct)), Some((None, None)));
+        let odd = old.replacen(",0,55.00,1000,0.00,", ",x,55.00,1000,y,", 1).replacen(",0.00,,120,", ",z,,120,", 1);
+        assert_eq!(Record::from_csv(&odd).map(|r| (r.clock_mhz, r.disk_pct, r.gpu)), Some((None, None, None)));
     }
 
     proptest::proptest! {
         #![proptest_config(crate::metrics::props::config(256))]
 
-        /// Rule 36 for a Flight Recorder row: whether each CPU share, the clock and each disk and
-        /// network figure was there survives the file.
+        /// Rule 36 for a Flight Recorder row: whether each CPU share, the clock, each disk and
+        /// network figure and the GPU utilisation was there survives the file.
         #[test]
         fn a_row_keeps_whether_each_reading_was_there(
             cpu in proptest::option::of(0.0..100.0f32),
             kernel in proptest::option::of(0.0..100.0f32),
             disk in proptest::option::of(0.0..100.0f32),
             clock in proptest::option::of(1..10_000u32),
+            gpu in proptest::option::of(0.0..100.0f32),
             rates in proptest::collection::vec(proptest::option::of(0.0..1e10f64), 4),
         ) {
-            let r = Record { time: "2026-12-13 10:00:00".into(), cpu, kernel, clock_mhz: clock, disk_pct: disk, disk_read: rates[0], disk_write: rates[1], net_rx: rates[2], net_tx: rates[3], ..Default::default() };
+            let r = Record { time: "2026-12-13 10:00:00".into(), cpu, kernel, clock_mhz: clock, disk_pct: disk, disk_read: rates[0], disk_write: rates[1], net_rx: rates[2], net_tx: rates[3], gpu, ..Default::default() };
             let back = Record::from_csv(&r.to_csv()).expect("a row TMOP wrote loads");
-            for (was, is) in [(cpu, back.cpu), (kernel, back.kernel), (disk, back.disk_pct)] {
+            for (was, is) in [(cpu, back.cpu), (kernel, back.kernel), (disk, back.disk_pct), (gpu, back.gpu)] {
                 proptest::prop_assert_eq!(was.is_some(), is.is_some());
                 if let (Some(a), Some(b)) = (was, is) {
                     proptest::prop_assert!((a - b).abs() <= 0.005 + a * f32::EPSILON * 4.0, "{a} came back as {b}");

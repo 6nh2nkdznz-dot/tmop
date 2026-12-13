@@ -7,7 +7,7 @@
 
 use crate::metrics::drive_temp::DriveTemp;
 use crate::metrics::reading::Reading;
-use crate::metrics::{GpuAdapter, Snapshot, Sources};
+use crate::metrics::{GpuAdapter, GpuRead, Snapshot, Sources};
 use crate::platform::Os;
 use crate::process::{group, power, ProcessRow};
 use std::io::{self, Write};
@@ -25,21 +25,29 @@ fn pairs(v: &[(String, f32)], unit: &str) -> String {
     v.iter().map(|(k, n)| format!("{k} {n:.1}{unit}")).collect::<Vec<_>>().join(", ")
 }
 
-/// One GPU adapter as labelled fields; absent readings are `n/a`.
+/// One GPU adapter as labelled fields; absent readings are `n/a` (#243, rule 42). Unified memory
+/// (Apple Silicon) is printed as such, not as dedicated or shared (rule 43); a held reading or a
+/// GPU asleep says so at the end (rule 44).
 fn adapter_text(a: &GpuAdapter) -> String {
     let temps = if a.temps.is_empty() { "n/a".to_string() } else { a.temps.iter().map(|t| format!("{} {:.1} C ({})", t.kind.label(), t.c, t.source)).collect::<Vec<_>>().join(", ") };
+    let memory = if a.unified {
+        format!("unified {} bytes", opt(a.shared_used))
+    } else {
+        format!("dedicated {} / {} bytes  shared {} / {} bytes", opt(a.dedicated_used), opt(a.dedicated_total), opt(a.shared_used), opt(a.shared_total))
+    };
+    let read = match a.read {
+        GpuRead::Now => "",
+        GpuRead::Held => "  read held",
+        GpuRead::Asleep => "  read asleep",
+    };
     format!(
-        "id {}  name {}  utilization {:.1}%  engines {}  dedicated {} / {} bytes  shared {} / {} bytes  temps {temps}  power {} W  clock {} MHz",
+        "id {}  name {}  utilization {}  engines {}  {memory}  temps {temps}  power {} W  clock {} MHz{read}",
         a.id,
         a.name,
-        a.utilization_pct,
+        a.utilization().plain(|v| format!("{v:.1}%")),
         pairs(&a.engines, "%"),
-        opt(a.dedicated_used),
-        opt(a.dedicated_total),
-        opt(a.shared_used),
-        opt(a.shared_total),
-        opt(a.power_w.map(|w| format!("{w:.1}"))),
-        opt(a.clock_mhz),
+        a.power().plain(|w| format!("{w:.1}")),
+        a.clock().plain(|m| m.to_string()),
     )
 }
 
@@ -116,7 +124,7 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
         writeln!(out, "  {}  [{}]{firmware}  {}  read {}  write {}{space}  temp {}", d.title, d.model, share(d.active(), 6), rate(d.read(), "B/s"), rate(d.write(), "B/s"), drive_temp_text(d.temperature.as_ref()))?;
     }
     writeln!(out, "Network  rx {}  tx {}  link {}", rate(s.network.rx(), "B/s"), rate(s.network.tx(), "B/s"), rate(s.network.link(), "b/s"))?;
-    writeln!(out, "GPU      {:5.1}%  available {}  engines {}", s.gpu.utilization_pct, s.gpu.available, pairs(&s.gpu.engines, "%"))?;
+    writeln!(out, "GPU      {}  available {}  engines {}", share(s.gpu.utilization(), 6), s.gpu.known(), pairs(&s.gpu.engines, "%"))?;
     for (i, a) in s.gpu.adapters.iter().enumerate() {
         writeln!(out, "GPU {i}    {}", adapter_text(a))?;
     }
@@ -221,11 +229,10 @@ mod tests {
         s.network.tx_bps = Some(250.0);
         s.network.link_bps = Some(1e9);
         s.network.utilization_pct = Some(0.0);
-        s.gpu.available = true;
-        s.gpu.utilization_pct = 7.0;
+        s.gpu.utilization_pct = Some(7.0);
         s.gpu.engines = vec![("3D".into(), 7.0)];
         let temp = GpuTemp { kind: GpuTempKind::Gpu, c: 45.0, source: "WDDM" };
-        s.gpu.adapters = vec![GpuAdapter { id: "g0".into(), name: "Card".into(), utilization_pct: 7.0, engines: vec![("3D".into(), 7.0)], dedicated_used: Some(1 << 20), temperature_c: Some(45.0), temps: vec![temp], ..Default::default() }];
+        s.gpu.adapters = vec![GpuAdapter { id: "g0".into(), name: "Card".into(), utilization_pct: Some(7.0), engines: vec![("3D".into(), 7.0)], dedicated_used: Some(1 << 20), temperature_c: Some(45.0), temps: vec![temp], ..Default::default() }];
         s.thermal.cpu = Some(("Package".into(), 55.0));
         s.thermal.cpu_source = Some("PawnIO".into());
         s.thermal.gpu = vec![GpuThermal { label: "Card \u{b7} GPU (WDDM)".into(), kind: GpuTempKind::Gpu, c: 45.0, source: "WDDM" }];
@@ -376,5 +383,61 @@ Network  rx n/a  tx n/a  link 1000000000 b/s
         let got = text(&s, Os::Windows, &sources(Some(FAULTS), "Handles"));
         assert_eq!(lines_of(&got, &["CPU ", "Disk ", "  Disk ", "Network "]), want);
         assert!(!got.contains(" 0 B/s") && !got.contains("NaN"), "{got}");
+    }
+
+    /// GPUs (#243, rules 42 to 44): none at all; one with a utilisation but no memory figures;
+    /// one asleep beside one held; unified memory (Apple Silicon). No reading is n/a, never 0.
+    #[test]
+    fn the_report_of_each_gpu_case() {
+        let heads = ["GPU"];
+        let os = Os::Windows;
+        let src = sources(Some(FAULTS), "Handles");
+        // No GPU: no counters, no adapter.
+        let mut s = full();
+        s.gpu = crate::metrics::GpuSample::default();
+        s.thermal.gpu.clear();
+        let want = "\
+GPU         n/a  available false  engines n/a
+GPU      0 processes
+";
+        assert_eq!(lines_of(&text(&s, os, &src), &heads), want);
+
+        // A utilisation, no memory figures, no sensors.
+        let mut s = full();
+        s.gpu.adapters = vec![GpuAdapter { id: "g0".into(), name: "Card".into(), utilization_pct: Some(7.0), engines: vec![("3D".into(), 7.0)], ..Default::default() }];
+        let want = "\
+GPU        7.0%  available true  engines 3D 7.0%
+GPU 0    id g0  name Card  utilization 7.0%  engines 3D 7.0%  dedicated n/a / n/a bytes  shared n/a / n/a bytes  temps n/a  power n/a W  clock n/a MHz
+GPU      0 processes
+";
+        assert_eq!(lines_of(&text(&s, os, &src), &heads), want);
+
+        // A hybrid laptop: the integrated GPU read now and idle, the discrete one asleep (its
+        // name and size kept, no figure); then the discrete one held while idle.
+        let mut s = full();
+        s.gpu.utilization_pct = Some(0.0);
+        s.gpu.engines = vec![("3D".into(), 0.0)];
+        let igpu = GpuAdapter { id: "i".into(), name: "iGPU".into(), utilization_pct: Some(0.0), engines: vec![("3D".into(), 0.0)], ..Default::default() };
+        let dgpu = GpuAdapter { id: "d".into(), name: "dGPU".into(), dedicated_total: Some(8 << 30), read: GpuRead::Asleep, ..Default::default() };
+        s.gpu.adapters = vec![igpu, dgpu];
+        let want = "\
+GPU        0.0%  available true  engines 3D 0.0%
+GPU 0    id i  name iGPU  utilization 0.0%  engines 3D 0.0%  dedicated n/a / n/a bytes  shared n/a / n/a bytes  temps n/a  power n/a W  clock n/a MHz
+GPU 1    id d  name dGPU  utilization n/a  engines n/a  dedicated n/a / 8589934592 bytes  shared n/a / n/a bytes  temps n/a  power n/a W  clock n/a MHz  read asleep
+GPU      0 processes
+";
+        let got = text(&s, os, &src);
+        assert_eq!(lines_of(&got, &heads), want);
+        let d = &mut s.gpu.adapters[1];
+        (d.utilization_pct, d.dedicated_used, d.temperature_c, d.read) = (Some(0.0), Some(1 << 20), Some(38.0), GpuRead::Held);
+        d.temps = vec![GpuTemp { kind: GpuTempKind::Gpu, c: 38.0, source: "NVML" }];
+        assert!(text(&s, os, &src).contains("\nGPU 1    id d  name dGPU  utilization 0.0%  engines n/a  dedicated 1048576 / 8589934592 bytes  shared n/a / n/a bytes  temps GPU 38.0 C (NVML)  power n/a W  clock n/a MHz  read held\n"));
+
+        // Apple Silicon: the memory is unified, neither dedicated nor shared.
+        let mut s = full();
+        s.gpu.adapters = vec![GpuAdapter { id: "m".into(), name: "Apple M3".into(), utilization_pct: Some(7.0), shared_used: Some(3 << 30), unified: true, ..Default::default() }];
+        let got = text(&s, Os::MacOs, &sources(None, "Open files"));
+        assert!(got.contains("\nGPU 0    id m  name Apple M3  utilization 7.0%  engines n/a  unified 3221225472 bytes  temps n/a  power n/a W  clock n/a MHz\n"), "{got}");
+        assert!(!got.contains("dedicated"), "{got}");
     }
 }
