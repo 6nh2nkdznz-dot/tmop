@@ -1109,6 +1109,10 @@ impl eframe::App for App {
         // then): new samples are taken in here, so recording and App history go on meanwhile.
         let (snap, hist, rows) = self.snapshot();
         self.take_sample(&snap, &hist, &rows, Instant::now());
+        // `ui`, which turns them on, does not run while minimized: nothing shows them then.
+        if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            crate::metrics::drive_temp::set_wanted(false);
+        }
         // The sample rate follows low-power mode, the battery and a recording also while the
         // window is minimized (#194). Hidden in the notification area, `window_logic` sets its
         // own, slower rate (`tray::hidden_interval`, from this same interval).
@@ -1215,6 +1219,12 @@ fn gl_renderer(cc: &eframe::CreationContext<'_>) -> Option<String> {
 /// second kept one core or more busy (#46); without them TMOP redraws a few times a second.
 fn high_frequency(setting: bool, software_gl: bool) -> bool {
     setting && !software_gl
+}
+
+/// Whether the main window shows the drives' temperatures (#225): Performance → Disk or
+/// Thermals, in a window that is not hidden in the notification area. The popout lists none.
+fn drive_temps_shown(popout_only: bool, hidden: bool, page: Page, device: Device) -> bool {
+    !popout_only && !hidden && page == Page::Performance && matches!(device, Device::Disk | Device::Thermal)
 }
 
 /// Frame and sampling statistics, one line every 2 s, while `TMOP_PROFILE` is set (#194). Its
@@ -1459,6 +1469,9 @@ impl App {
         let disks_separated = self.settings.window.disks_separated && snap.disk.drives.len() >= 2;
         // Only where it is shown: elsewhere a hybrid laptop's discrete GPU stays free to power down.
         crate::metrics::set_gpu_detail((gpus_separated || self.perf.gpu_activity) && self.page == Page::Performance && self.device == Device::Gpu);
+        // The drives are asked for their temperature only while the Disk or Thermals view lists it:
+        // not for the popout alone, nor while hidden in the notification area with the popout open.
+        crate::metrics::drive_temp::set_wanted(drive_temps_shown(self.popout_only, self.tray_ui.vis.hidden, self.page, self.device));
         let fd = FrameData { snap: &snap, hist: &hist, rows: &rows, smooth: &smooth, pal, metric_colors: self.metric_colors(), bloom: self.bloom(), phase, glide: hf && interval.is_some(), time: ctx.input(|i| i.time), show_self: self.settings.general.show_self_in_reports, lasting, gpus_separated, disks_separated };
 
         if self.popout_only {
@@ -1598,6 +1611,17 @@ pub(crate) fn to_fahrenheit(c: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_temperatures_are_asked_only_where_shown() {
+        assert!(drive_temps_shown(false, false, Page::Performance, Device::Disk));
+        assert!(drive_temps_shown(false, false, Page::Performance, Device::Thermal));
+        assert!(!drive_temps_shown(false, false, Page::Performance, Device::Cpu));
+        assert!(!drive_temps_shown(false, false, Page::Summary, Device::Disk));
+        // Hidden in the notification area with the popout open, or the popout alone: not shown.
+        assert!(!drive_temps_shown(false, true, Page::Performance, Device::Disk));
+        assert!(!drive_temps_shown(true, false, Page::Performance, Device::Disk));
+    }
 
     /// A window asked to open maximized may report `false` first: that must not clear the setting.
     #[test]

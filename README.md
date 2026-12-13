@@ -40,7 +40,7 @@ curl -fsSL https://tekikaito.github.io/tmop/install.sh | sh
   between them (see [Platforms](#platforms)). Where a system can't provide something, TMOP hides
   it instead of showing zeros.
 - **More than processes and graphs.** Per-core CPU, memory (with hard faults: pages read back from disk), disk (each disk on its own if you
-  like), network and graphics card, with engines where the system reports them and its temperature (Windows and Linux; Intel, AMD and NVIDIA graphics on Linux); processes with
+  like, with the temperature the drive reports on Windows and Linux), network and graphics card, with engines where the system reports them and its temperature (Windows and Linux; Intel, AMD and NVIDIA graphics on Linux); processes with
   end task, suspend and priority; services you can start and stop, startup apps you can turn on and off, installed apps, connections; table
   columns you can put in any order; a Disk Space scan with a treemap; benchmarks; a flight recorder; and a Docker page.
 - **Skinnable.** Skins, palettes and fonts change how it looks. Skins use the `.tmogskin`
@@ -84,7 +84,7 @@ curl -fsSL https://tekikaito.github.io/tmop/install.sh | sh
 - **Take a table with you:** right-click a column header and choose *Copy table as CSV* or *Save
   table as CSV…*. You get the visible columns in their current order and the rows as filtered and
   sorted, ready for a spreadsheet or a bug report.
-- **Get told when something runs hot:** in *Settings → Alerts* TMOP sends a desktop notification when CPU usage, memory usage or the temperature stays above a limit you set for a while, naming the busiest process. All three are off by default, they also work while the window is minimized, and the temperature alert appears only where TMOP can read a temperature. It watches the hottest reading of the CPU, the board sensors and the graphics card's own temperature, and the notification names it ("Hottest: GPU 92°C (WDDM)"). A graphics card's hot spot and memory temperatures are shown but not watched: they run well above the card's own temperature in normal use.
+- **Get told when something runs hot:** in *Settings → Alerts* TMOP sends a desktop notification when CPU usage, memory usage or the temperature stays above a limit you set for a while, naming the busiest process. All three are off by default, they also work while the window is minimized, and the temperature alert appears only where TMOP can read a temperature. It watches the hottest reading of the CPU, the board sensors and the graphics card's own temperature, and the notification names it ("Hottest: GPU 92°C (WDDM)"). A graphics card's hot spot and memory temperatures are shown but not watched: they run well above the card's own temperature in normal use. Drive temperatures (*Performance → Disk*) are shown but not watched either: a drive has limits of its own, and its figure turns orange and red at them.
 - **Manage your Docker containers:** a *Docker* page shows your containers, images and volumes, with logs, stats and files; you can start, stop and remove them. On Windows it works with Docker Desktop or with TMOP's own engine, which you set up on the page's *Engine* tab (it needs WSL 2; without Docker installed, first switch on *Settings → Other options → Show the Docker page*). On Linux and macOS it uses the Docker you already run (Docker Engine, rootless Docker, Podman, Docker Desktop, Colima or OrbStack); its *Local Docker* tab shows which one TMOP found and how to start it.
 
 ## Privacy
@@ -258,6 +258,7 @@ showing zeros.
 | Summary and Performance (CPU, memory, disk, network) | ✔ | ✔ (*Swap* instead of *Page file*) | ✔ (*Swap*; no committed memory) |
 | Disks separately or grouped (right-click the Disk card) | ✔ | ✔ | ✔ |
 | Disk used / total storage, disk firmware revision (*Performance*) | ✔ | ✔ | — |
+| Drive temperature (*Performance → Disk*, *Thermals*) | Where the drive reports one to Windows (Windows 10 or newer; NVMe drives on Windows' own driver; other drives where their driver passes it on), without administrator rights | NVMe drives (`nvme` hwmon); SATA drives when the `drivetemp` module is loaded | — |
 | Hard faults per second (*Performance → Memory*): pages read back from disk | ✔ (disk reads for hard faults, Performance Monitor's *Page Reads/sec*; beside it *Pages read*, the pages those reads brought in, *Pages Input/sec*) | ✔ (major faults, `pgmajfault`) | ✔ as *Page-ins* (pages read in, `vm_stat`'s *Pageins*) |
 | Memory speed (*Performance → Memory*, *System Info*) | ✔ | Only where normal users may read the DMI table (most systems: root only) | — |
 | Graphics card | ✔ with engines (3D, copy, video …) | AMD and NVIDIA (with NVIDIA's own driver), with engines where the driver reports them; Intel (i915 from Linux 5.19, xe from 6.11) with engines, counted from the programs TMOP may read (without root your own, where the desktop, browsers and games run; as root all of them) | Usage and memory, no engines |
@@ -471,6 +472,19 @@ command also expects the fork's GitHub Pages site with `install.sh`).
   is idle and drives no display is not asked, so it can power down; it shows its last reading for
   30 s, then none. Hot spot and memory junction temperatures are not part
   of that report; TMOP shows them when HWiNFO runs with *Shared Memory Support* on.
+- **Drive temperature:** TMOP asks each drive for the temperature it measures itself (Windows:
+  `IOCTL_STORAGE_QUERY_PROPERTY`; Linux: the drive's `nvme` or `drivetemp` hwmon sensor), without
+  administrator rights, and shows it under *Performance → Disk* and on *Thermals*. A drive that
+  reports none (many USB enclosures, RAID and Storage Spaces volumes) shows no temperature. The
+  drives are asked only while one of those two views is open: a drive that does not spin every
+  10 s, a hard disk at most once a minute and only while it is reading or writing anyway, so TMOP
+  never wakes a hard disk or keeps it from spinning down. The figure turns orange at the drive's
+  own warning temperature and red at its critical one, where the drive reports them; it is shown,
+  not watched (it does not count toward the hottest reading or set off the temperature alert):
+  a drive has its own limits, which colour it, and they are not a processor's. On Linux these
+  sensors are no longer also listed as board sensors, except on a system with no other
+  temperature reading at all (some virtual machines): there the NVMe drive's sensors still are,
+  as before, and are what the Thermals headline and the temperature alert watch.
 - **CPU package power:** on Windows 11 TMOP reads the energy meter Windows' own processor driver
   keeps (the counter set *Energy Meter*, RAPL), without administrator rights or extra programs. Where
   Windows has none, it uses HWiNFO's *CPU Package Power* when HWiNFO runs with *Shared Memory

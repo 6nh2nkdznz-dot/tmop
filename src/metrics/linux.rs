@@ -10,7 +10,8 @@
 //!   column for Intel and amdgpu) and NVIDIA NVML (`dlopen`).
 //! * Thermal: hwmon (`k10temp`, `zenpower`, `coretemp` for the CPU) and `thermal_zone*`. A GPU
 //!   driver's hwmon chip (amdgpu edge / junction / mem, xe pkg / vram, i915 package) gives that
-//!   GPU its temperatures, matched by PCI device; NVML gives NVIDIA's.
+//!   GPU its temperatures, matched by PCI device; NVML gives NVIDIA's. A drive's chip (`nvme`,
+//!   `drivetemp`) gives that disk its temperature ([`super::drive_temp`]), not a board reading.
 //! * CPU package power: powercap `intel-rapl:<N>/energy_uj` (`package-<N>`), where readable.
 //! * Uptime `/proc/uptime`, open files `/proc/sys/fs/file-nr`, threads `/proc/loadavg`.
 //!
@@ -144,6 +145,8 @@ pub struct Collector {
     /// Used and total bytes of the file systems on each disk (device -> bytes), and when asked.
     disk_spaces: Storage,
     disk_spaces_at: Option<Instant>,
+    /// Each drive's own temperature from its hwmon chip, read on a worker thread (#225).
+    drive_temps: super::drive_temp::Poll,
     prev_net: Option<NetMark>,
     /// Static cpufreq figures (kHz) read once: max, base.
     freq_max: Option<u64>,
@@ -195,6 +198,7 @@ impl Collector {
             disk_models: HashMap::new(),
             disk_spaces: Storage::default(),
             disk_spaces_at: None,
+            drive_temps: super::drive_temp::Poll::new(super::drive_temp::hwmon::SysfsReader::new("/")),
             prev_net: None,
             freq_max: read_u64(cpu0.join("cpuinfo_max_freq")),
             freq_base: read_u64(cpu0.join("base_frequency")).or_else(|| read_u64(cpu0.join("amd_pstate_nominal_freq"))),
@@ -234,9 +238,17 @@ impl Collector {
         snap.gpu.note = super::drm_clients::note(&gpus).map(str::to_string);
         // A GPU driver's hwmon readings go to that GPU, matched by PCI device; the rest are zones.
         let card_devs: Vec<Option<PathBuf>> = snap.gpu.adapters.iter().map(|a| fs::canonicalize(Path::new("/sys/class/drm").join(&a.id).join("device")).ok()).collect();
-        let chips = procfs::attach_gpu_hwmon(&mut snap.gpu.adapters, &card_devs, self.hwmon_chips());
+        let (chips, nvme) = self.hwmon_chips();
+        let mut chips = procfs::attach_gpu_hwmon(&mut snap.gpu.adapters, &card_devs, chips);
         snap.thermal = thermal_fold(&chips);
         snap.thermal.gpu = gpu_thermal(&snap.gpu.adapters);
+        let stand_in = nvme_stand_in(&snap.thermal, &nvme);
+        if !stand_in.is_empty() {
+            chips.extend(stand_in);
+            let gpu = std::mem::take(&mut snap.thermal.gpu);
+            snap.thermal = thermal_fold(&chips);
+            snap.thermal.gpu = gpu;
+        }
         snap.thermal.sources.push_str(&format!(" \u{b7} {}", gpu_sources(&snap.gpu.adapters)));
         snap.handle_count = read("/proc/sys/fs/file-nr").and_then(|f| procfs::parse_file_nr(&f));
         snap.thread_count = read("/proc/loadavg").and_then(|l| procfs::parse_loadavg_threads(&l)).unwrap_or(0);
@@ -345,6 +357,7 @@ impl Collector {
             d.space = self.disk_spaces.each.get(&d.id).copied();
         }
         snap.disk.space = self.disk_spaces.all;
+        self.drive_temps.fill(&mut drives);
         snap.disk.drives = drives;
         self.prev_disk_stats = stats;
     }
@@ -438,11 +451,21 @@ impl Collector {
     /// hwmon chips, each with its (resolved) device directory when it is a GPU's. A chip of a
     /// powered-down device is not read (that would wake it); one of a GPU that may sleep is read
     /// seldom.
-    fn hwmon_chips(&mut self) -> Vec<(HwmonChip, Option<PathBuf>)> {
+    fn hwmon_chips(&mut self) -> (Vec<(HwmonChip, Option<PathBuf>)>, Vec<PathBuf>) {
         let now = Instant::now();
         let mut chips = Vec::new();
+        let mut nvme = Vec::new();
         for h in entries("/sys/class/hwmon", "hwmon") {
             let Some(name) = read(h.join("name")).map(|n| n.trim().to_string()) else { continue };
+            // A drive's own chip (nvme, drivetemp) is that drive's temperature on the Disk view,
+            // read seldom and off this thread; asking it here each tick would ask the drive. The
+            // NVMe chips are kept, unread, for [`nvme_stand_in`].
+            if super::drive_temp::drive_chip(&name) {
+                if name == "nvme" {
+                    nvme.push(h);
+                }
+                continue;
+            }
             let dev = h.join("device");
             let gpu = read(dev.join("class")).is_some_and(|c| c.trim().starts_with("0x03"));
             let mut power = power_of(&dev);
@@ -463,7 +486,7 @@ impl Collector {
             let gpu_dev = if gpu { fs::canonicalize(&dev).ok() } else { None };
             chips.push((HwmonChip { name, temps }, gpu_dev));
         }
-        chips
+        (chips, nvme)
     }
 }
 
@@ -495,6 +518,17 @@ fn hwmon_temps(h: &Path) -> Vec<(String, f32)> {
             Some((label, v))
         })
         .collect()
+}
+
+/// The NVMe drives' hwmon chips (`nvme`), read, when the thermal sample `t` has no reading at all
+/// (some VMs, a board without a sensor driver); else none. They then stand in as board sensors,
+/// as before #225, so the Thermals headline and the temperature alert keep their only source.
+/// Never drivetemp: reading it every tick could keep a hard disk from spinning down.
+fn nvme_stand_in(t: &super::ThermalSample, nvme: &[PathBuf]) -> Vec<HwmonChip> {
+    if t.max_c().is_some() {
+        return Vec::new();
+    }
+    nvme.iter().map(|h| HwmonChip { name: "nvme".into(), temps: hwmon_temps(h) }).filter(|c| !c.temps.is_empty()).collect()
 }
 
 /// The thermal zones with the hwmon `chips`, folded by [`procfs::fold_thermal`].
@@ -570,6 +604,32 @@ mod tests {
         assert_eq!(temps(&adapters[0]), [(GpuTempKind::Gpu, 39.0, "hwmon amdgpu")]);
         assert_eq!(temps(&adapters[1]), [(GpuTempKind::Gpu, 48.0, "hwmon amdgpu"), (GpuTempKind::HotSpot, 61.0, "hwmon amdgpu"), (GpuTempKind::Memory, 70.0, "hwmon amdgpu")]);
         assert_eq!(adapters[1].temperature_c, Some(48.0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An NVMe drive's chip is no board sensor (#225), unless there is no other reading at all:
+    /// then it is the Thermals headline and the alert's source, as before.
+    #[test]
+    fn nvme_stands_in_only_without_another_reading() {
+        let root = std::env::temp_dir().join(format!("tmop-nvme-stand-in-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let h = root.join("hwmon3");
+        fs::create_dir_all(&h).unwrap();
+        fs::write(h.join("name"), "nvme\n").unwrap();
+        fs::write(h.join("temp1_input"), "41850\n").unwrap();
+        fs::write(h.join("temp1_label"), "Composite\n").unwrap();
+        let none = super::super::ThermalSample::default();
+        let chips = nvme_stand_in(&none, std::slice::from_ref(&h));
+        assert_eq!(chips, [HwmonChip { name: "nvme".into(), temps: vec![("Composite".into(), 41.85)] }]);
+        let t = procfs::fold_thermal(&chips, vec![]);
+        assert_eq!((t.max_c(), t.zones.clone()), (Some(41.85), vec![("nvme Composite".to_string(), 41.85)]));
+        // A CPU, a zone or a GPU reading: the drive stays a drive.
+        let cpu = procfs::fold_thermal(&[HwmonChip { name: "k10temp".into(), temps: vec![("Tctl".into(), 50.0)] }], vec![]);
+        assert!(nvme_stand_in(&cpu, std::slice::from_ref(&h)).is_empty());
+        let zone = procfs::fold_thermal(&[], vec![("acpitz".into(), 30.0)]);
+        assert!(nvme_stand_in(&zone, std::slice::from_ref(&h)).is_empty());
+        let gpu = super::super::ThermalSample { gpu: vec![super::super::GpuThermal { label: "GPU".into(), kind: super::super::GpuTempKind::Gpu, c: 40.0, source: "x" }], ..Default::default() };
+        assert!(nvme_stand_in(&gpu, std::slice::from_ref(&h)).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 

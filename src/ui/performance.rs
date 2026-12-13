@@ -12,6 +12,7 @@ use super::theme::{self, lighten, mix, with_alpha, Palette};
 use super::widgets::{self, draw_graph, Button, ButtonSize, Graph, GraphLine, Icon};
 use super::{App, Device, FrameData};
 use crate::docker::model::{Container, EngineStatus};
+use crate::metrics::drive_temp::Level as DriveLevel;
 use crate::metrics::{Clock, DiskDrive, History, SampleStamps, GpuAdapter, GpuTempKind, Series, SOURCES};
 use crate::process::{format_bytes, format_rate};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Shape, Stroke};
@@ -725,7 +726,18 @@ impl App {
                 if let Some(space) = space {
                     facts.push(("Storage used".to_string(), disk_drives::space_text(space)));
                 }
-                cy += dl(&p, &pal, ix, cy, iw, &facts);
+                // The drive's own temperature, where it reports one: of the disk shown, else of
+                // each disk, named when there are several (as the GPU card lists its GPUs').
+                let shown: Vec<&DiskDrive> = match one {
+                    Some((d, _)) => vec![d],
+                    None => s.disk.drives.iter().collect(),
+                };
+                let mut tints = vec![None; facts.len()];
+                for (label, value, level) in drive_temp_facts(&shown, one.is_none() && shown.len() > 1, |t| self.temp(t)) {
+                    facts.push((label, value));
+                    tints.push(drive_level_tint(level, &pal));
+                }
+                cy += dl_tinted(&p, &pal, ix, cy, iw, &facts, &tints);
             }
             Device::Network => {
                 let c = fd.metric("network");
@@ -783,7 +795,9 @@ impl App {
                 cy += ph + 10.0;
                 legend_row(&p, &pal, ix + 36.0, cy + 12.0, &[("Hottest sensor", c, false)], hover.as_deref(), ix + gw);
                 cy += 30.0;
-                if s.thermal.max_c().is_none() && s.thermal.gpu.is_empty() {
+                let drives: Vec<&DiskDrive> = s.disk.drives.iter().collect();
+                let drive_temps = drive_temp_facts(&drives, true, |t| self.temp(t));
+                if s.thermal.max_c().is_none() && s.thermal.gpu.is_empty() && drive_temps.is_empty() {
                     // Wraps inside the card (the hint is long); more than three lines end in an ellipsis.
                     let hint = format!("No temperature source available. {}.", SOURCES.thermal_hint);
                     cy += widgets::text_wrapped(&p, pos2(ix, cy), &hint, theme::ui(12.0), theme::status(&pal).warn, iw, 3).height() + 8.0;
@@ -793,7 +807,15 @@ impl App {
                     // counts toward the hottest figure above.
                     facts.extend(s.thermal.gpu.iter().map(|g| (g.label.clone(), self.temp(g.c))));
                     facts.extend(s.thermal.zones.iter().map(|(z, c)| (z.clone(), self.temp(*c))));
-                    cy += dl(&p, &pal, ix, cy, iw, &facts);
+                    // The drives' own readings are listed too but, like a GPU's hot spot, neither
+                    // count toward the hottest figure nor set off the temperature alert: a drive has
+                    // limits of its own, which colour its figure.
+                    let mut tints = vec![None; facts.len()];
+                    for (label, value, level) in drive_temps {
+                        facts.push((label, value));
+                        tints.push(drive_level_tint(level, &pal));
+                    }
+                    cy += dl_tinted(&p, &pal, ix, cy, iw, &facts, &tints);
                 }
             }
             Device::Docker => {
@@ -1350,12 +1372,18 @@ fn dl_cell(x: f32, y: f32, w: f32, cols: usize, i: usize) -> Rect {
 
 /// Label / value facts in auto-fitting columns under a hairline. Returns the height used.
 fn dl(p: &egui::Painter, pal: &Palette, x: f32, y: f32, w: f32, items: &[(String, String)]) -> f32 {
+    dl_tinted(p, pal, x, y, w, items, &[])
+}
+
+/// [`dl`] with the value of item `i` drawn in `tints[i]` where that is set (a warning).
+fn dl_tinted(p: &egui::Painter, pal: &Palette, x: f32, y: f32, w: f32, items: &[(String, String)], tints: &[Option<Color32>]) -> f32 {
     p.line_segment([pos2(x, y + 0.5), pos2(x + w, y + 0.5)], Stroke::new(1.0_f32, pal.row_rule()));
     let cols = dl_layout(p, w, items);
     for (i, (k, v)) in items.iter().enumerate() {
         let cell = dl_cell(x, y, w, cols, i);
         widgets::tracked_text(p, cell.min, Align2::LEFT_TOP, &k.to_uppercase(), theme::ui(11.0), pal.text_faint, 0.12);
-        widgets::text_fit(p, cell.min + vec2(0.0, 15.0), Align2::LEFT_TOP, v, theme::light(17.0), pal.text, cell.width());
+        let color = tints.get(i).copied().flatten().unwrap_or(pal.text);
+        widgets::text_fit(p, cell.min + vec2(0.0, 15.0), Align2::LEFT_TOP, v, theme::light(17.0), color, cell.width());
     }
     let rows = items.len().div_ceil(cols).max(1);
     14.0 + rows as f32 * 48.0 - 12.0
@@ -1483,6 +1511,30 @@ fn gpu_temp_facts(adapters: &[&GpuAdapter], named: bool, fmt: impl Fn(f32) -> St
         }
     }
     rows
+}
+
+/// The temperature rows of the disks shown: "Temperature" for one disk, "<disk> · Temperature"
+/// for each of several grouped. A disk that reports none has no row. Each with how it stands
+/// against the drive's own limits.
+fn drive_temp_facts(drives: &[&DiskDrive], named: bool, fmt: impl Fn(f32) -> String) -> Vec<(String, String, DriveLevel)> {
+    drives
+        .iter()
+        .filter_map(|d| {
+            let t = d.temperature.as_ref()?;
+            let label = if named { format!("{} \u{b7} Temperature", d.title) } else { "Temperature".to_string() };
+            Some((label, fmt(t.c), t.level()))
+        })
+        .collect()
+}
+
+/// The colour a drive temperature is written in: the warning colour at the drive's warning
+/// limit, the danger colour at its critical one.
+fn drive_level_tint(level: DriveLevel, pal: &Palette) -> Option<Color32> {
+    match level {
+        DriveLevel::Normal => None,
+        DriveLevel::Warning => Some(theme::status(pal).warn),
+        DriveLevel::Critical => Some(theme::status(pal).danger),
+    }
 }
 
 /// A temperature of the history for the hover readout; a sample without a reading (NaN) says so.
@@ -1809,6 +1861,28 @@ mod tests {
         assert_eq!(s(gpu_temp_facts(&[&nv], false, fmt)), ["Temperature=52\u{b0}C \u{b7} WDDM", "Hot spot=64\u{b0}C \u{b7} HWiNFO"]);
         assert_eq!(s(gpu_temp_facts(&[&igpu, &nv], true, fmt))[0], "RTX 5070 \u{b7} Temperature=52\u{b0}C \u{b7} WDDM");
         assert!(gpu_temp_facts(&[&igpu], false, fmt).is_empty(), "no reading, no row");
+    }
+
+    #[test]
+    fn drive_temperatures_are_listed_where_reported() {
+        use crate::metrics::drive_temp::DriveTemp;
+        let t = |c: f32| Some(DriveTemp { c, sensors: vec![], warning_c: Some(70.0), critical_c: Some(80.0), source: "IOCTL" });
+        let nvme = DiskDrive { title: "Disk 0 (C:)".into(), temperature: t(46.0), ..Default::default() };
+        let hot = DiskDrive { title: "Disk 1 (D:)".into(), temperature: t(72.0), ..Default::default() };
+        let usb = DiskDrive { title: "Disk 2 (E:)".into(), ..Default::default() };
+        let c = |c: f32| format!("{c:.0} \u{b0}C");
+        assert_eq!(drive_temp_facts(&[&nvme], false, c), [("Temperature".to_string(), "46 \u{b0}C".to_string(), DriveLevel::Normal)]);
+        // Grouped: each disk that reports one, named; the one without has no row.
+        let rows = drive_temp_facts(&[&nvme, &usb, &hot], true, c);
+        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["Disk 0 (C:) \u{b7} Temperature", "Disk 1 (D:) \u{b7} Temperature"]);
+        assert_eq!(rows[1].2, DriveLevel::Warning);
+        assert!(drive_temp_facts(&[&usb], false, c).is_empty());
+        // The °F setting converts it as every other temperature.
+        let f = |c: f32| format!("{:.0} \u{b0}F", super::super::to_fahrenheit(c));
+        assert_eq!(drive_temp_facts(&[&nvme], false, f)[0].1, "115 \u{b0}F");
+        let pal = theme::DARK;
+        assert_eq!(drive_level_tint(DriveLevel::Normal, &pal), None);
+        assert_eq!(drive_level_tint(DriveLevel::Critical, &pal), Some(theme::status(&pal).danger));
     }
 
     #[test]
