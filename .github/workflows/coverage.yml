@@ -50,7 +50,9 @@ jobs:
           key: coverage-${{ matrix.name }}
 
       - id: install
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov-bogus-tool
         continue-on-error: true
 
       # The same headless X server as the Linux test job, so x11_finds_a_window runs and counts.
