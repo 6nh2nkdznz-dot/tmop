@@ -42,7 +42,7 @@ pub struct InventoryState {
     pub svc_action: Loader<Done>,
     pub svc_acting: Option<(Service, Action)>,
     /// The service acted on last, until the list read after the action arrives.
-    pub svc_verify: Option<(String, Action, Done)>,
+    pub svc_verify: Option<(Service, Action, Done)>,
     /// What the list read after the last action says about the service (page subtitle).
     pub svc_note: Option<String>,
     /// A failed action: (dialog title, the system's message).
@@ -269,18 +269,18 @@ fn poll_services(inv: &mut InventoryState) {
     if inv.svc_action.poll() {
         let acting = inv.svc_acting.take();
         match (inv.svc_action.error(), acting) {
-            (Some(e), Some((s, a))) => inv.svc_error = Some((format!("Could not {} **{}**", a.verb(), s.name), e.to_string())),
+            (Some(e), Some((s, a))) => inv.svc_error = Some((format!("Could not {} **{}**", a.verb(), s.label()), e.to_string())),
             (Some(e), None) => inv.svc_error = Some(("The service action failed".into(), e.to_string())),
             (None, Some((s, a))) => {
-                inv.svc_verify = Some((s.name, a, inv.svc_action.ok().cloned().unwrap_or_default()));
+                inv.svc_verify = Some((s, a, inv.svc_action.ok().cloned().unwrap_or_default()));
                 inv.services.start(crate::pro::inventory::services);
             }
             (None, None) => {}
         }
     }
     if inv.services.poll() {
-        if let (Some((name, action, done)), Some(list)) = (inv.svc_verify.take(), inv.services.ok()) {
-            inv.svc_note = Some(control::after_note(&name, action, &done, list));
+        if let (Some((before, action, done)), Some(list)) = (inv.svc_verify.take(), inv.services.ok()) {
+            inv.svc_note = Some(control::after_note(&before, action, &done, list));
         }
     }
     if let Some(c) = inv.svc_confirm.as_mut() {
@@ -809,11 +809,11 @@ impl App {
         }
         let count = inv.services.ok().map(|l| format!("{} services", l.len())).unwrap_or_default();
         let note = match &inv.svc_acting {
-            Some((s, a)) => format!("{} {}\u{2026}", a.progress(), s.name),
+            Some((s, a)) => format!("{} {}\u{2026}", a.progress(), s.label()),
             None => inv.svc_note.clone().unwrap_or_default(),
         };
         let privileged = crate::platform::is_elevated();
-        let selected: Option<Service> = inv.services.ok().and_then(|l| l.iter().find(|s| Some(&s.name) == inv.services_table.selected.as_ref()).cloned());
+        let selected: Option<Service> = inv.services.ok().and_then(|l| l.iter().find(|s| Some(&s.key()) == inv.services_table.selected.as_ref()).cloned());
         let body = self.page_title(ui, &pal, "Services", &subtitle(&[count, crate::pro::drivers::source(crate::pro::drivers::Kind::Services).into(), note, Page::Services.shortcut().into()]));
         let mut refresh = false;
         let mut chosen: Option<(Service, Action)> = None;

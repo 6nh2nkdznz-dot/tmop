@@ -1,6 +1,6 @@
 [package]
 name = "tmop"
-version = "0.23.0"
+version = "0.24.0"
 edition = "2021"
 description = "TMOP (Task Manager OverPowered): a skinnable system monitor for Windows, Linux and macOS in Rust, compatible with TMOG skins and settings"
 publish = false
@@ -109,6 +109,13 @@ libc = "0.2"
 # `with_app_id` reach Wayland and X11 window types work; winit itself already has both backends.
 [target.'cfg(target_os = "linux")'.dependencies]
 egui-winit = { version = "0.37.0", default-features = false, features = ["x11", "wayland"] }
+# The OpenGL backends for the window, for the same reason: eframe's glow feature gives glutin only
+# EGL (and WGL), and its x11/wayland features are what add the rest. Without `wayland` glutin cannot
+# make an EGL surface for a Wayland window ("provided native window is not supported", #224); without
+# `x11` it does not create the X11 window with the visual of the chosen GL config, and without `glx`
+# there is no GLX (eframe asks for GLX first, EGL as fallback, on X11). Same versions eframe uses.
+glutin = { version = "0.32.3", default-features = false, features = ["egl", "glx", "x11", "wayland"] }
+glutin-winit = { version = "0.5.0", default-features = false, features = ["egl", "glx", "x11", "wayland"] }
 # Which processes own a window on X11 (_NET_CLIENT_LIST + _NET_WM_PID, X-Resource for clients
 # without a pid) for the Processes page; the pure-Rust connection, already in the tree through
 # winit, so Cargo.lock gains no crate.

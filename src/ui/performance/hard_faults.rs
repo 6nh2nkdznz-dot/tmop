@@ -68,6 +68,13 @@ pub(super) fn fact(fd: &FrameData<'_>) -> Option<(String, String)> {
     Some((src.label.to_string(), rate_text(fd.snap.memory.hard_faults)))
 }
 
+/// The "Pages read" fact to put beside [`fact`] and its tooltip, where the system counts the
+/// pages apart from the reads (Windows) and the graph shows.
+pub(super) fn pages_read_fact(fd: &FrameData<'_>) -> Option<((String, String), &'static str)> {
+    let about = shown(fd.snap, fd.hist)?.pages_read?;
+    Some((("Pages read".to_string(), rate_text(fd.snap.memory.pages_read)), about))
+}
+
 /// Draws the graph and its legend at (`x`, `y`), `w` wide; returns the height used (0 where the
 /// system has no such figure).
 pub(super) fn section(ui: &mut egui::Ui, pc: &PlotCtx<'_>, fd: &FrameData<'_>, x: f32, y: f32, w: f32) -> f32 {
@@ -163,6 +170,45 @@ mod tests {
             blank.push(&s);
             assert_eq!(shown(&s, &blank).is_some(), SOURCES.hard_faults.is_some() && seq == 1, "sample {seq}");
         }
+    }
+
+    /// "Pages read" shows beside the hard faults only where the system counts pages apart from
+    /// the reads (Windows), as a rate or a dash (no zero) while there is none, and goes with the
+    /// graph when that hides.
+    #[test]
+    fn pages_read_shows_only_where_counted_and_with_the_graph() {
+        let mut hist = History::new(8);
+        let mut snap = Snapshot::default();
+        let smooth = crate::ui::Smooth::default();
+        let pal = theme::DARK;
+        let fact_of = |snap: &Snapshot, hist: &History| {
+            let fd = FrameData { snap, hist, rows: &[], smooth: &smooth, pal, metric_colors: Default::default(), bloom: 0.0, phase: 0.0, glide: false, time: 0.0, show_self: false, lasting: Default::default(), gpus_separated: false, disks_separated: false };
+            pages_read_fact(&fd)
+        };
+        let counted = SOURCES.hard_faults.and_then(|s| s.pages_read);
+        assert_eq!(counted.is_some(), cfg!(windows), "Windows only");
+        snap.seq = 1;
+        hist.push(&snap);
+        let first = fact_of(&snap, &hist);
+        assert_eq!(first.as_ref().map(|f| f.0.clone()), counted.map(|_| ("Pages read".to_string(), "\u{2014}".to_string())), "the first sample: a dash");
+        snap.seq = 2;
+        snap.memory.hard_faults = Some(3.0);
+        snap.memory.pages_read = Some(14.6);
+        hist.push(&snap);
+        let f = fact_of(&snap, &hist);
+        assert_eq!(f.as_ref().map(|f| f.0 .1.as_str()), counted.map(|_| "15/s"));
+        if let Some((_, about)) = f {
+            assert_eq!(about.matches(". ").count(), 0, "one sentence: {about}");
+            assert!(about.ends_with("Pages Input/sec."));
+        }
+        // No figure at all beyond the first sample: no graph, no fact.
+        let mut blank = History::new(8);
+        let mut s = Snapshot::default();
+        for seq in 1..=3 {
+            s.seq = seq;
+            blank.push(&s);
+        }
+        assert!(fact_of(&s, &blank).is_none());
     }
 
     #[test]
