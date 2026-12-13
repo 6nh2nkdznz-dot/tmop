@@ -32,7 +32,8 @@ impl App {
         let fastest = fastest_core(&s.cpu.per_core_mhz);
         let max = s.cpu.max_mhz.unwrap_or(0) as f32;
         let base = s.cpu.base_mhz.or(s.cpu.max_mhz).unwrap_or(0) as f32;
-        let cur = fd.smooth.clock;
+        // The current clock only; none without a live one (#243, rule 38).
+        let cur = fd.smooth.clock();
         let info = self.pro.power.ok().cloned();
         let battery = info.as_ref().and_then(|i| i.battery.clone());
         let ac = info.as_ref().and_then(|i| i.ac_online);
@@ -45,12 +46,12 @@ impl App {
         // No clock tiles or cards where the OS reports no clocks (Apple Silicon).
         let clocks = self.caps.clocks;
         if clocks {
-            let mut clock = StatTile::new("Clock", if cur > 0.0 { ghz(cur) } else { "N/A".into() }, "Average of all logical processors");
-            if max > 0.0 && cur > 0.0 {
-                clock = clock.bar((cur / max).min(1.0), pal.accent);
+            let mut clock = StatTile::new("Clock", cur.text(crate::metrics::reading::ghz), "Average of all logical processors");
+            if let Some(cur) = cur.value().filter(|_| max > 0.0) {
+                clock = clock.bar((cur as f32 / max).min(1.0), pal.accent);
             }
             tiles.push(clock);
-            let mut core = StatTile::new("Fastest core", if fastest.is_some() { ghz(fastest_mhz) } else { "N/A".into() }, fastest_sub(fastest.map(|f| f.0), base as u32));
+            let mut core = StatTile::new("Fastest core", if fastest.is_some() { ghz(fastest_mhz) } else { crate::metrics::reading::NONE_TEXT.into() }, fastest_sub(fastest.map(|f| f.0), base as u32));
             if max > 0.0 && fastest_mhz > 0.0 {
                 core = core.bar((fastest_mhz / max).min(1.0), st.warn);
             }
@@ -231,10 +232,16 @@ impl App {
             Some(s) => format!("Clock history \u{b7} {s}"),
             None => "Clock history".into(),
         };
-        let content = section_card(&p, rect, &pal, &title, &format!("{:.2} GHz", fd.smooth.clock / 1000.0));
+        let content = section_card(&p, rect, &pal, &title, &fd.smooth.clock().text(crate::metrics::reading::ghz));
         let graph = Rect::from_min_max(pos2(content.left() + 38.0, content.top() + 4.0), pos2(content.right(), content.bottom() - 28.0));
         if n < 2 || graph.height() < 20.0 {
             empty_state(&p, content, &pal, "Collecting samples\u{2026}");
+            return;
+        }
+        // No current clock in the whole history (a system without a live one, #243): say so, not
+        // an empty graph that reads as 0 GHz.
+        if !fd.hist.clock.values.iter().any(|v| v.is_finite()) {
+            empty_state(&p, content, &pal, "This system does not report the current clock");
             return;
         }
         let fastest = Some(&fd.hist.clock_max).filter(|s| s.max() > 0.0);
@@ -443,7 +450,8 @@ fn policy_empty_text() -> &'static str {
 
 /// The logical processor with the highest clock (the first of equals) and its MHz.
 fn fastest_core(clocks: &[u32]) -> Option<(usize, u32)> {
-    clocks.iter().enumerate().fold(None, |best, (i, &m)| match best {
+    // A core without a reading (0) is never the fastest.
+    clocks.iter().enumerate().filter(|(_, m)| **m > 0).fold(None, |best, (i, &m)| match best {
         Some((_, b)) if b >= m => best,
         _ => Some((i, m)),
     })
@@ -580,6 +588,7 @@ mod tests {
     fn fastest_core_is_the_first_of_equals() {
         assert_eq!(fastest_core(&[3000, 4200, 4200, 3900]), Some((1, 4200)));
         assert_eq!(fastest_core(&[]), None);
+        assert_eq!(fastest_core(&[0, 0]), None, "no reading is no clock");
     }
 
     #[test]

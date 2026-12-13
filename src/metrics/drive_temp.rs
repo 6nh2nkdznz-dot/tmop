@@ -231,7 +231,9 @@ impl Poll {
             let asks: Vec<(String, bool, bool)> = drives
                 .iter()
                 .filter_map(|d| {
-                    let busy = d.read_bps + d.write_bps > 0.0;
+                    // Without a rate (the first sample, no counters) it is not known to be busy: a spinning
+                    // disk is then left alone.
+                    let busy = d.read_bps.unwrap_or(0.0) + d.write_bps.unwrap_or(0.0) > 0.0;
                     let known = g.spins.get(&d.id).copied();
                     // Not yet asked whether it spins: the worker asks that first, which does not
                     // need the drive, and reads it only if it does not spin or is busy.
@@ -556,7 +558,7 @@ mod tests {
     }
 
     fn drive(id: &str, busy: bool) -> DiskDrive {
-        DiskDrive { id: id.into(), read_bps: if busy { 1.0 } else { 0.0 }, ..Default::default() }
+        DiskDrive { id: id.into(), read_bps: Some(if busy { 1.0 } else { 0.0 }), ..Default::default() }
     }
 
     /// Fills until the worker has answered (or a second passed).

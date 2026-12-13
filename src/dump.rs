@@ -55,6 +55,11 @@ fn share(r: Reading<f32>, width: usize) -> String {
     format!("{:>width$}", r.plain(|v| format!("{v:.1}%")))
 }
 
+/// A rate in whole units as the report prints it: "1024 B/s", or "n/a" without a reading.
+fn rate(r: Reading<f64>, unit: &str) -> String {
+    r.plain(|v| format!("{v:.0} {unit}"))
+}
+
 /// Writes the report of sample `s` and its processes `procs` (whose "Power (est.)" figures it
 /// sets, as the sampler would without an idle level) on `os`, whose backend names its sources in
 /// `sources`.
@@ -62,7 +67,9 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
     let package_w = s.cpu.power.as_ref().map(|p| p.watts);
     // Two samples hold no idle level: the estimate here is the capacity share only.
     power::split(procs, package_w, None, s.cpu.total_pct.unwrap_or(f32::NAN));
-    writeln!(out, "CPU     {}  kernel {}  cores {}  clock {} MHz", share(s.cpu.total(), 6), share(s.cpu.kernel(), 5), s.cpu.per_core_pct.len(), opt(s.cpu.current_mhz))?;
+    writeln!(out, "CPU     {}  kernel {}  cores {}  clock {} MHz", share(s.cpu.total(), 6), share(s.cpu.kernel(), 5), s.cpu.per_core_pct.len(), s.cpu.clock().plain(|m| m.to_string()))?;
+    // Whether the clock above is a live one; without, there is none (#243, rule 38).
+    let live = s.cpu.clock().value().is_some();
     if os == Os::Windows {
         writeln!(
             out,
@@ -72,11 +79,11 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
             opt(s.cpu.mhz_limit),
             opt(s.cpu.perf_pct),
             opt(s.cpu.pdh_freq_mhz),
-            s.cpu.clock_live
+            live
         )?;
     } else {
         let diag: String = s.cpu.diag.iter().map(|(k, v)| format!("  {k} {v}")).collect();
-        writeln!(out, "Clock    base {} MHz  max {}  boost {}  live {}{diag}", opt(s.cpu.base_mhz), opt(s.cpu.max_mhz), opt(s.cpu.boost_mhz), s.cpu.clock_live)?;
+        writeln!(out, "Clock    base {} MHz  max {}  boost {}  live {}{diag}", opt(s.cpu.base_mhz), opt(s.cpu.max_mhz), opt(s.cpu.boost_mhz), live)?;
     }
     match &s.cpu.power {
         Some(p) => {
@@ -102,13 +109,13 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
         let pages = f.pages_read.map(|_| format!("  pages read {}", opt(s.memory.pages_read.map(|r| format!("{r:.1}/s"))))).unwrap_or_default();
         writeln!(out, "Faults   {} {}{pages}", f.label.to_lowercase(), opt(s.memory.hard_faults.map(|r| format!("{r:.1}/s"))))?;
     }
-    writeln!(out, "Disk     {:5.1}%  read {:.0} B/s  write {:.0} B/s", s.disk.active_pct, s.disk.read_bps, s.disk.write_bps)?;
+    writeln!(out, "Disk     {}  read {}  write {}", share(s.disk.active(), 6), rate(s.disk.read(), "B/s"), rate(s.disk.write(), "B/s"))?;
     for d in &s.disk.drives {
         let space = d.space.map(|(used, total)| format!("  {used} / {total} bytes")).unwrap_or_default();
         let firmware = if d.firmware.is_empty() { String::new() } else { format!("  firmware {}", d.firmware) };
-        writeln!(out, "  {}  [{}]{firmware}  {:5.1}%  read {:.0} B/s  write {:.0} B/s{space}  temp {}", d.title, d.model, d.active_pct, d.read_bps, d.write_bps, drive_temp_text(d.temperature.as_ref()))?;
+        writeln!(out, "  {}  [{}]{firmware}  {}  read {}  write {}{space}  temp {}", d.title, d.model, share(d.active(), 6), rate(d.read(), "B/s"), rate(d.write(), "B/s"), drive_temp_text(d.temperature.as_ref()))?;
     }
-    writeln!(out, "Network  rx {:.0} B/s  tx {:.0} B/s  link {:.0} b/s", s.network.rx_bps, s.network.tx_bps, s.network.link_bps)?;
+    writeln!(out, "Network  rx {}  tx {}  link {}", rate(s.network.rx(), "B/s"), rate(s.network.tx(), "B/s"), rate(s.network.link(), "b/s"))?;
     writeln!(out, "GPU      {:5.1}%  available {}  engines {}", s.gpu.utilization_pct, s.gpu.available, pairs(&s.gpu.engines, "%"))?;
     for (i, a) in s.gpu.adapters.iter().enumerate() {
         writeln!(out, "GPU {i}    {}", adapter_text(a))?;
@@ -186,9 +193,10 @@ mod tests {
         ]
     }
 
-    /// A sample with measured values (CPU shares, memory, a disk, a GPU), an estimate (the
-    /// "Power (est.)" split of a package reading, itself the processor's estimate) and values
-    /// without a reading (clock, swap, a drive temperature, GPU memory sizes, hard faults).
+    /// A sample with measured values (CPU shares, the current clock, memory, a disk, the
+    /// network, a GPU), an estimate (the "Power (est.)" split of a package reading, itself the
+    /// processor's estimate) and values without a reading (swap, a drive temperature, GPU memory
+    /// sizes, hard faults).
     fn full() -> Snapshot {
         let mut s = Snapshot::default();
         s.cpu.total_pct = Some(25.0);
@@ -197,21 +205,22 @@ mod tests {
         s.cpu.logical_count = 2;
         s.cpu.base_mhz = Some(3000);
         s.cpu.max_mhz = Some(4000);
+        s.cpu.current_mhz = Some(3400);
+        s.cpu.perf_pct = Some(113.3);
         s.cpu.power = Some(CpuPower { watts: 20.0, packages: vec![(0, 20.0)], source: "RAPL" });
         s.memory.total = 16 << 30;
         s.memory.available = 12 << 30;
         s.memory.used_pct = 25.0;
         s.memory.swap_total = Some(1 << 30);
         s.memory.pages_read = Some(2.5);
-        s.disk.available = true;
-        s.disk.active_pct = 3.25;
-        s.disk.read_bps = 1024.0;
-        s.disk.write_bps = 2048.0;
-        s.disk.drives = vec![DiskDrive { id: "0".into(), name: "Disk 0".into(), title: "Disk 0 (C:)".into(), model: "SSD".into(), active_pct: 3.25, read_bps: 1024.0, write_bps: 2048.0, space: Some((100, 400)), ..Default::default() }];
-        s.network.available = true;
-        s.network.rx_bps = 500.0;
-        s.network.tx_bps = 250.0;
-        s.network.link_bps = 1e9;
+        s.disk.active_pct = Some(3.25);
+        s.disk.read_bps = Some(1024.0);
+        s.disk.write_bps = Some(2048.0);
+        s.disk.drives = vec![DiskDrive { id: "0".into(), name: "Disk 0".into(), title: "Disk 0 (C:)".into(), model: "SSD".into(), active_pct: Some(3.25), read_bps: Some(1024.0), write_bps: Some(2048.0), space: Some((100, 400)), ..Default::default() }];
+        s.network.rx_bps = Some(500.0);
+        s.network.tx_bps = Some(250.0);
+        s.network.link_bps = Some(1e9);
+        s.network.utilization_pct = Some(0.0);
         s.gpu.available = true;
         s.gpu.utilization_pct = 7.0;
         s.gpu.engines = vec![("3D".into(), 7.0)];
@@ -237,8 +246,8 @@ mod tests {
     #[test]
     fn the_report_of_a_fixed_sample() {
         let want = "\
-CPU      25.0%  kernel  5.5%  cores 2  clock n/a MHz
-Clock    base 3000 MHz  MaxMhz 4000  MhzLimit n/a  %ProcessorPerformance n/a  ProcessorFrequency n/a  live false
+CPU      25.0%  kernel  5.5%  cores 2  clock 3400 MHz
+Clock    base 3000 MHz  MaxMhz 4000  MhzLimit n/a  %ProcessorPerformance 113.3  ProcessorFrequency n/a  live true
 Power    CPU package 20.0 W  package 0 20.0 W  [RAPL]
 Power    est. per process (no idle level yet): attributed 3.00 W, not attributed 17.00 W; top: busy.exe (1200) 12.0% 2.4 W, System (4) 3.0% 0.6 W
 Memory    25.0%  4294967296 / 17179869184 bytes
@@ -268,14 +277,13 @@ Groups   3 by app, largest: System (4) 1, busy.exe (1200) 1, idle.exe (1300) 1
         s.cpu.kernel_pct = None;
         s.cpu.per_core_pct = vec![None, None];
         s.cpu.power = None;
-        s.cpu.current_mhz = Some(3000);
         s.cpu.diag = vec![("scaling", 1.5)];
         s.handle_count = None;
         s.errors = vec!["no sensors".into()];
         let got = text(&s, Os::Linux, &sources(None, "Open files"));
         let want = "\
-CPU        n/a  kernel   n/a  cores 2  clock 3000 MHz
-Clock    base 3000 MHz  max 4000  boost n/a  live false  scaling 1.5
+CPU        n/a  kernel   n/a  cores 2  clock 3400 MHz
+Clock    base 3000 MHz  max 4000  boost n/a  live true  scaling 1.5
 Power    CPU package not reported
 Memory    25.0%  4294967296 / 17179869184 bytes
 Swap     n/a / 1073741824 bytes  commit n/a / n/a
@@ -286,5 +294,87 @@ Swap     n/a / 1073741824 bytes  commit n/a / n/a
         assert!(!got.contains("Faults"), "no counter, no line: {got}");
         // No reading is never a number and never Rust syntax (#110).
         assert!(!got.contains("Some(") && !got.contains("None") && !got.contains("NaN"), "{got}");
+    }
+
+    /// The lines of `got` that start with one of `heads`, in order.
+    fn lines_of(got: &str, heads: &[&str]) -> String {
+        got.lines().filter(|l| heads.iter().any(|h| l.starts_with(h))).map(|l| format!("{l}\n")).collect()
+    }
+
+    /// No live clock (Windows without the performance counter, an Intel Mac, Linux without
+    /// cpufreq): the base clock stays the base clock, the current one is n/a (#243, rule 38).
+    #[test]
+    fn the_report_without_a_live_clock() {
+        let mut s = full();
+        s.cpu.current_mhz = None;
+        s.cpu.perf_pct = None;
+        let want = "\
+CPU      25.0%  kernel  5.5%  cores 2  clock n/a MHz
+Clock    base 3000 MHz  MaxMhz 4000  MhzLimit n/a  %ProcessorPerformance n/a  ProcessorFrequency n/a  live false
+";
+        assert_eq!(lines_of(&text(&s, Os::Windows, &sources(Some(FAULTS), "Handles")), &["CPU ", "Clock "]), want);
+        s.cpu.boost_mhz = Some(4200);
+        let want = "\
+CPU      25.0%  kernel  5.5%  cores 2  clock n/a MHz
+Clock    base 3000 MHz  max 4000  boost 4200  live false
+";
+        assert_eq!(lines_of(&text(&s, Os::MacOs, &sources(None, "Open files")), &["CPU ", "Clock "]), want);
+    }
+
+    /// Disk counters that could not be read (#243, rule 39): n/a, never 0; the drive's other
+    /// facts stay.
+    #[test]
+    fn the_report_with_the_disk_unreadable() {
+        let mut s = full();
+        s.disk.active_pct = None;
+        s.disk.read_bps = None;
+        s.disk.write_bps = None;
+        for d in &mut s.disk.drives {
+            (d.active_pct, d.read_bps, d.write_bps) = (None, None, None);
+        }
+        let want = "\
+Disk        n/a  read n/a  write n/a
+  Disk 0 (C:)  [SSD]     n/a  read n/a  write n/a  100 / 400 bytes  temp n/a
+Network  rx 500 B/s  tx 250 B/s  link 1000000000 b/s
+";
+        assert_eq!(lines_of(&text(&s, Os::Windows, &sources(Some(FAULTS), "Handles")), &["Disk ", "  Disk ", "Network "]), want);
+    }
+
+    /// Network counters that could not be read, and a link speed not reported (rules 39 and 40).
+    #[test]
+    fn the_report_with_the_network_unreadable() {
+        let mut s = full();
+        s.network = crate::metrics::NetworkSample::default();
+        let want = "\
+Disk       3.2%  read 1024 B/s  write 2048 B/s
+Network  rx n/a  tx n/a  link n/a
+";
+        assert_eq!(lines_of(&text(&s, Os::Linux, &sources(None, "Open files")), &["Disk ", "Network "]), want);
+    }
+
+    /// The first sample: no rate yet anywhere (rule 39) and no CPU share (rule 33); the link
+    /// speed and the clock are no rates and are there.
+    #[test]
+    fn the_report_of_the_first_sample() {
+        let mut s = full();
+        s.cpu.total_pct = None;
+        s.cpu.kernel_pct = None;
+        s.cpu.per_core_pct = vec![None, None];
+        s.disk.active_pct = None;
+        s.disk.read_bps = None;
+        s.disk.write_bps = None;
+        for d in &mut s.disk.drives {
+            (d.active_pct, d.read_bps, d.write_bps) = (None, None, None);
+        }
+        (s.network.rx_bps, s.network.tx_bps, s.network.utilization_pct) = (None, None, None);
+        let want = "\
+CPU        n/a  kernel   n/a  cores 2  clock 3400 MHz
+Disk        n/a  read n/a  write n/a
+  Disk 0 (C:)  [SSD]     n/a  read n/a  write n/a  100 / 400 bytes  temp n/a
+Network  rx n/a  tx n/a  link 1000000000 b/s
+";
+        let got = text(&s, Os::Windows, &sources(Some(FAULTS), "Handles"));
+        assert_eq!(lines_of(&got, &["CPU ", "Disk ", "  Disk ", "Network "]), want);
+        assert!(!got.contains(" 0 B/s") && !got.contains("NaN"), "{got}");
     }
 }

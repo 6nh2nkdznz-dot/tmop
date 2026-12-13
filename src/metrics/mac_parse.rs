@@ -141,8 +141,12 @@ pub struct DiskCounters {
 
 /// (active %, read B/s, write B/s) between two readings keyed by registry entry ID. Only disks
 /// present in both count, so attaching or ejecting one causes no jump. Active is the average
-/// over those disks of service time per wall time, clamped to 100 (queued I/O overlaps).
-pub fn disk_rates(prev: &HashMap<u64, DiskCounters>, cur: &HashMap<u64, DiskCounters>, dt: Duration) -> (f32, f64, f64) {
+/// over those disks of service time per wall time, clamped to 100 (queued I/O overlaps). No reading
+/// (`None`, never 0; #243, rule 39) without a disk in both or without time between them.
+pub fn disk_rates(prev: &HashMap<u64, DiskCounters>, cur: &HashMap<u64, DiskCounters>, dt: Duration) -> Option<(f32, f64, f64)> {
+    if dt.is_zero() {
+        return None;
+    }
     let secs = dt.as_secs_f64().max(1e-3);
     let (mut active, mut n, mut rd, mut wr) = (0.0f64, 0usize, 0u64, 0u64);
     for (id, c) in cur {
@@ -152,13 +156,12 @@ pub fn disk_rates(prev: &HashMap<u64, DiskCounters>, cur: &HashMap<u64, DiskCoun
         active += (c.busy_ns.saturating_sub(p.busy_ns) as f64 / 1e9 / secs).min(1.0);
         n += 1;
     }
-    let pct = if n == 0 { 0.0 } else { (active / n as f64 * 100.0).clamp(0.0, 100.0) as f32 };
-    (pct, rd as f64 / secs, wr as f64 / secs)
+    (n > 0).then(|| (((active / n as f64) * 100.0).clamp(0.0, 100.0) as f32, rd as f64 / secs, wr as f64 / secs))
 }
 
 /// Each disk of `cur` on its own, measured as in [`disk_rates`]. In registry-ID order, which is
-/// the order they were attached in, and named "Disk 0", "Disk 1" by it; a disk not in `prev` is
-/// listed at zero. Models are the caller's to fill in.
+/// the order they were attached in, and named "Disk 0", "Disk 1" by it; a disk not in `prev` (or
+/// with no time between the readings) is listed without a reading. Models are the caller's to fill in.
 pub fn disk_drives(prev: &HashMap<u64, DiskCounters>, cur: &HashMap<u64, DiskCounters>, dt: Duration) -> Vec<DiskDrive> {
     let secs = dt.as_secs_f64().max(1e-3);
     let mut ids: Vec<&u64> = cur.keys().collect();
@@ -168,11 +171,11 @@ pub fn disk_drives(prev: &HashMap<u64, DiskCounters>, cur: &HashMap<u64, DiskCou
         .map(|(i, id)| {
             let name = format!("Disk {i}");
             let mut d = DiskDrive { id: id.to_string(), title: name.clone(), name, ..Default::default() };
-            if let Some(p) = prev.get(id) {
+            if let Some(p) = prev.get(id).filter(|_| !dt.is_zero()) {
                 let c = &cur[id];
-                d.read_bps = c.read_bytes.saturating_sub(p.read_bytes) as f64 / secs;
-                d.write_bps = c.write_bytes.saturating_sub(p.write_bytes) as f64 / secs;
-                d.active_pct = (c.busy_ns.saturating_sub(p.busy_ns) as f64 / 1e9 / secs * 100.0).clamp(0.0, 100.0) as f32;
+                d.read_bps = Some(c.read_bytes.saturating_sub(p.read_bytes) as f64 / secs);
+                d.write_bps = Some(c.write_bytes.saturating_sub(p.write_bytes) as f64 / secs);
+                d.active_pct = Some((c.busy_ns.saturating_sub(p.busy_ns) as f64 / 1e9 / secs * 100.0).clamp(0.0, 100.0) as f32);
             }
             d
         })
@@ -313,19 +316,21 @@ mod tests {
         let d = |r, w, b| DiskCounters { read_bytes: r, write_bytes: w, busy_ns: b };
         let prev = HashMap::from([(1, d(0, 0, 0)), (2, d(100, 100, 0)), (3, d(0, 0, 0))]);
         let cur = HashMap::from([(1, d(2000, 1000, 500_000_000)), (2, d(100, 100, 5_000_000_000)), (4, d(9_999, 9_999, 9_999))]);
-        let (act, r, w) = disk_rates(&prev, &cur, Duration::from_secs(1));
+        let (act, r, w) = disk_rates(&prev, &cur, Duration::from_secs(1)).expect("disks 1 and 2 read both times");
         // Disk 1 50 % busy, disk 2 saturated (clamped to 100 %); disks 3 and 4 not in both.
         assert!((act - 75.0).abs() < 1e-4, "{act}");
         assert_eq!((r, w), (2000.0, 1000.0));
-        assert_eq!(disk_rates(&prev, &HashMap::new(), Duration::from_secs(1)), (0.0, 0.0, 0.0));
+        // No disk read both times, or no time: no reading, not 0 (#243).
+        assert_eq!(disk_rates(&prev, &HashMap::new(), Duration::from_secs(1)), None);
+        assert_eq!(disk_rates(&prev, &cur, Duration::ZERO), None);
         // Two broken counters near the top of u64 saturate the sum instead of overflowing it.
         let huge = HashMap::from([(1, d(u64::MAX, u64::MAX, 0)), (2, d(u64::MAX, u64::MAX, 0))]);
         let zero = HashMap::from([(1, d(0, 0, 0)), (2, d(0, 0, 0))]);
-        assert_eq!(disk_rates(&zero, &huge, Duration::from_secs(1)).1, u64::MAX as f64);
-        // The same readings, each disk on its own: in ID order, the new disk 4 at zero.
+        assert_eq!(disk_rates(&zero, &huge, Duration::from_secs(1)).map(|d| d.1), Some(u64::MAX as f64));
+        // The same readings, each disk on its own: in ID order, the new disk 4 without a reading.
         let drives = disk_drives(&prev, &cur, Duration::from_secs(1));
-        let got: Vec<(&str, &str, f32, f64, f64)> = drives.iter().map(|d| (d.id.as_str(), d.name.as_str(), d.active_pct, d.read_bps, d.write_bps)).collect();
-        assert_eq!(got, [("1", "Disk 0", 50.0, 2000.0, 1000.0), ("2", "Disk 1", 100.0, 0.0, 0.0), ("4", "Disk 2", 0.0, 0.0, 0.0)]);
+        let got: Vec<_> = drives.iter().map(|d| (d.id.as_str(), d.name.as_str(), d.active_pct, d.read_bps, d.write_bps)).collect();
+        assert_eq!(got, [("1", "Disk 0", Some(50.0), Some(2000.0), Some(1000.0)), ("2", "Disk 1", Some(100.0), Some(0.0), Some(0.0)), ("4", "Disk 2", None, None, None)]);
         assert!(drives.iter().all(|d| d.title == d.name && d.model.is_empty()));
         assert!(disk_drives(&prev, &HashMap::new(), Duration::from_secs(1)).is_empty());
     }

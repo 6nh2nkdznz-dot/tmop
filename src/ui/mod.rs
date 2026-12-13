@@ -300,11 +300,13 @@ pub struct Smooth {
     pub cpu: Option<f32>,
     pub kernel: Option<f32>,
     pub memory: f32,
-    pub disk: f32,
+    /// Disk active time, network utilisation and the current clock (MHz); `None` like
+    /// [`Smooth::cpu`] while the sample has no reading (#243, rules 38-40).
+    pub disk: Option<f32>,
     pub gpu: f32,
     pub thermal: f32,
-    pub clock: f32,
-    pub net: f32,
+    pub clock: Option<f32>,
+    pub net: Option<f32>,
     /// Each logical processor's busy share, `None` like [`Smooth::cpu`].
     pub per_core: Vec<Option<f32>>,
     pub per_core_mhz: Vec<f32>,
@@ -319,6 +321,21 @@ impl Smooth {
     /// The eased busy share of logical processor `i`.
     pub fn core_share(&self, i: usize) -> Reading<f32> {
         Reading::measured(self.per_core.get(i).copied().flatten())
+    }
+
+    /// The eased disk active time, measured as [`crate::metrics::DiskSample::active`].
+    pub fn disk_share(&self) -> Reading<f32> {
+        Reading::measured(self.disk)
+    }
+
+    /// The eased network utilisation, measured as [`crate::metrics::NetworkSample::utilization`].
+    pub fn net_share(&self) -> Reading<f32> {
+        Reading::measured(self.net)
+    }
+
+    /// The eased current clock in MHz, measured as [`crate::metrics::CpuSample::clock`].
+    pub fn clock(&self) -> Reading<u32> {
+        Reading::measured(self.clock.filter(|m| *m > 0.0).map(|m| m.round() as u32))
     }
 
     /// Eases every value towards `s` over `dt` and returns whether any of them still moves
@@ -341,10 +358,11 @@ impl Smooth {
         };
         // A share eases from the one before; without a share there is nothing to show, and the
         // first share after none is taken as it is.
-        let mut settle_share = |cur: &mut Option<f32>, target: Option<f32>| match (cur.as_mut(), target) {
-            (Some(c), Some(t)) => settle(c, t, SETTLED),
+        let mut settle_opt = |cur: &mut Option<f32>, target: Option<f32>, near: f32| match (cur.as_mut(), target) {
+            (Some(c), Some(t)) => settle(c, t, near),
             _ => *cur = target,
         };
+        let mut settle_share = |cur: &mut Option<f32>, target: Option<f32>| settle_opt(cur, target, SETTLED);
         settle_share(&mut self.cpu, s.cpu.total().value());
         settle_share(&mut self.kernel, s.cpu.kernel().value());
         if self.per_core.len() != s.cpu.per_core_pct.len() {
@@ -353,12 +371,12 @@ impl Smooth {
         for (i, c) in self.per_core.iter_mut().enumerate() {
             settle_share(c, s.cpu.core(i).value());
         }
+        settle_share(&mut self.disk, s.disk.active().value());
+        settle_share(&mut self.net, s.network.utilization().value());
+        settle_opt(&mut self.clock, s.cpu.clock().value().map(|m| m as f32), SETTLED_MHZ);
         settle(&mut self.memory, s.memory.used_pct, SETTLED);
-        settle(&mut self.disk, s.disk.active_pct, SETTLED);
         settle(&mut self.gpu, s.gpu.utilization_pct, SETTLED);
         settle(&mut self.thermal, s.thermal.max_c().unwrap_or(0.0), SETTLED);
-        settle(&mut self.clock, s.cpu.current_mhz.unwrap_or(0) as f32, SETTLED_MHZ);
-        settle(&mut self.net, s.network.utilization_pct, SETTLED);
         if self.per_core_mhz.len() != s.cpu.per_core_mhz.len() {
             self.per_core_mhz = s.cpu.per_core_mhz.iter().map(|m| *m as f32).collect();
         }
@@ -366,6 +384,16 @@ impl Smooth {
             settle(c, *t as f32, SETTLED_MHZ);
         }
         moving
+    }
+}
+
+/// The CPU's speed in one short text, for a card footer or a popout line: the current clock
+/// `live` ("4.80 GHz") when there is one, else the base clock labelled as such ("Base 3.40
+/// GHz"), never passed off as the current one (#243, rule 38); `None` without either.
+pub fn speed_text(live: Reading<u32>, base_mhz: Option<u32>) -> Option<String> {
+    match live.value() {
+        Some(_) => Some(live.text(crate::metrics::reading::ghz)),
+        None => base_mhz.filter(|b| *b > 0).map(|b| format!("Base {}", crate::metrics::reading::ghz(b))),
     }
 }
 
@@ -1709,7 +1737,7 @@ mod tests {
             assert!(frames < 120, "never settles");
         }
         assert!(frames > 10, "eases over several frames, not {frames}");
-        assert_eq!((sm.cpu, sm.memory, sm.clock), (Some(40.0), 55.5, 4200.0), "the values end on the sample exactly");
+        assert_eq!((sm.cpu, sm.memory, sm.clock), (Some(40.0), 55.5, Some(4200.0)), "the values end on the sample exactly");
         assert!(!sm.step(&s, dt, true), "a settled value stays still");
         // Off: values follow at once and never ask for frames.
         let mut off = Smooth::default();
@@ -1744,6 +1772,46 @@ mod tests {
         assert_eq!(sm.cpu, Some(30.0), "no easing from no reading");
     }
 
+    proptest::proptest! {
+        #![proptest_config(crate::metrics::props::config(256))]
+
+        /// Rule 38 for the speed line: the current clock when there is one, else the base clock
+        /// marked "Base", never the base clock passed off as the current one.
+        #[test]
+        fn the_speed_line_never_passes_the_base_off_as_current(live in proptest::option::of(0..8000u32), base in proptest::option::of(0..8000u32)) {
+            let r = Reading::measured(live.filter(|m| *m > 0));
+            let got = speed_text(r, base);
+            match (live.filter(|m| *m > 0), base.filter(|b| *b > 0)) {
+                (Some(m), _) => proptest::prop_assert_eq!(got, Some(crate::metrics::reading::ghz(m))),
+                (None, Some(b)) => proptest::prop_assert_eq!(got, Some(format!("Base {}", crate::metrics::reading::ghz(b)))),
+                (None, None) => proptest::prop_assert_eq!(got, None),
+            }
+        }
+    }
+
+    /// No current clock, disk or network reading (#243, rules 38-40): the eased value is none at
+    /// once, shows a dash and an empty bar, and the next reading is taken as it is.
+    #[test]
+    fn no_clock_disk_or_network_reading_eases_nothing() {
+        let dt = 1.0 / 60.0;
+        let mut s = Snapshot::default();
+        s.cpu.current_mhz = Some(4800);
+        s.disk.active_pct = Some(50.0);
+        s.network.utilization_pct = Some(20.0);
+        let mut sm = Smooth::default();
+        sm.step(&s, dt, false);
+        assert_eq!(sm.clock().text(crate::metrics::reading::ghz), "4.80 GHz");
+        let none = Snapshot::default();
+        assert!(!sm.step(&none, dt, true), "no reading holds no frames");
+        assert_eq!((sm.clock, sm.disk, sm.net), (None, None, None));
+        for r in [sm.disk_share(), sm.net_share()] {
+            assert_eq!((r.text(crate::metrics::reading::pct0), r.bar()), ("\u{2014}".to_string(), 0.0));
+        }
+        assert_eq!(sm.clock().text(crate::metrics::reading::ghz), "\u{2014}");
+        sm.step(&s, dt, true);
+        assert_eq!((sm.clock, sm.disk, sm.net), (Some(4800.0), Some(50.0), Some(20.0)), "no easing from no reading");
+    }
+
     /// Every eased value holds the frames while it moves, alone: the popout's meters show
     /// network, temperature and the cores without a gliding graph, and with sampling paused
     /// nothing glides at all.
@@ -1756,6 +1824,8 @@ mod tests {
             s.cpu.per_core_pct = vec![Some(0.0); 4];
             s.cpu.per_core_mhz = vec![1000; 4];
             s.cpu.current_mhz = Some(1000);
+            s.disk.active_pct = Some(0.0);
+            s.network.utilization_pct = Some(0.0);
             s
         };
         type Change = (&'static str, fn(&mut Snapshot));
@@ -1763,11 +1833,11 @@ mod tests {
             ("cpu", |s| s.cpu.total_pct = Some(30.0)),
             ("kernel", |s| s.cpu.kernel_pct = Some(30.0)),
             ("memory", |s| s.memory.used_pct = 30.0),
-            ("disk", |s| s.disk.active_pct = 30.0),
+            ("disk", |s| s.disk.active_pct = Some(30.0)),
             ("gpu", |s| s.gpu.utilization_pct = 30.0),
             ("temperature", |s| s.thermal.zones = vec![("zone".into(), 70.0)]),
             ("clock", |s| s.cpu.current_mhz = Some(4000)),
-            ("network", |s| s.network.utilization_pct = 30.0),
+            ("network", |s| s.network.utilization_pct = Some(30.0)),
             ("a core", |s| s.cpu.per_core_pct[2] = Some(30.0)),
             ("a core's clock", |s| s.cpu.per_core_mhz[1] = 4000),
         ];

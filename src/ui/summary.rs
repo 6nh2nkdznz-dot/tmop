@@ -119,7 +119,7 @@ impl App {
             // No CPU share in this sample: nothing to say about the CPU (#243).
             s.cpu.total().value().map_or(Level::Good, |c| health::settled(level_of(c, CPU_LEVELS), fd.lasting.cpu)),
             level_of(s.memory.used_pct, MEMORY_LEVELS),
-            health::settled(level_of(s.disk.active_pct, DISK_LEVELS), fd.lasting.disk),
+            s.disk.active().value().map_or(Level::Good, |d| health::settled(level_of(d, DISK_LEVELS), fd.lasting.disk)),
             if s.gpu.available { level_of(s.gpu.utilization_pct, GPU_LEVELS) } else { Level::Good },
         ];
         let st = &mut self.summary;
@@ -227,7 +227,7 @@ impl App {
         let items = [
             (format!("CPU {}", fd.smooth.cpu_share().text(pct0)), cpu_c, v.levels[0]),
             (format!("Memory {:.0}%", fd.smooth.memory), mem_c, v.levels[1]),
-            (format!("Disk {:.0}%", fd.smooth.disk), disk_c, v.levels[2]),
+            (format!("Disk {}", fd.smooth.disk_share().text(pct0)), disk_c, v.levels[2]),
             (gpu_text, gpu_c, v.levels[3]),
         ];
         let font = theme::ui(12.0);
@@ -251,7 +251,7 @@ impl App {
         let cy = rect.top() + pad_y + main_h / 2.0;
         let k = ring / 120.0;
         let frac = |f: f32| (f / 100.0).clamp(0.0, 1.0);
-        let fracs = [(frac(fd.smooth.cpu_share().bar()), cpu_c), (frac(fd.smooth.memory), mem_c), (frac(fd.smooth.disk), disk_c), (frac(fd.smooth.gpu), gpu_c)];
+        let fracs = [(frac(fd.smooth.cpu_share().bar()), cpu_c), (frac(fd.smooth.memory), mem_c), (frac(fd.smooth.disk_share().bar()), disk_c), (frac(fd.smooth.gpu), gpu_c)];
         widgets::rings(&p, pos2(cx, cy), &[52.0 * k, 44.0 * k, 36.0 * k, 28.0 * k], 5.0 * k, &fracs, with_alpha(pal.text, 0.07));
         let (glyph, glyph_c, glyph_s) = match h.level {
             Level::Good => (Icon::Check, st.ok, 26.0),
@@ -313,7 +313,8 @@ impl App {
         let frac = |f: f32| (f / 100.0).clamp(0.0, 1.0);
         // Under the CPU: the CPU's and the board's readings, not a GPU's.
         let temp = s.thermal.board_max_c().map(|c| self.temp(c));
-        let ghz = s.cpu.current_mhz.filter(|_| self.caps.clocks).map(|m| format!("{:.2} GHz", m as f32 / 1000.0));
+        // The current clock, else the base clock marked as such (#243, rule 38).
+        let ghz = super::speed_text(s.cpu.clock(), s.cpu.base_mhz);
         let cpu_footer = match (ghz, temp) {
             (Some(g), Some(t)) => format!("{g} \u{b7} {t}"),
             (Some(g), None) => g,
@@ -321,8 +322,9 @@ impl App {
             (None, None) => "\u{2014}".to_string(),
         };
         let gpu_footer = if s.gpu.available || s.gpu.dedicated_used > 0 { format!("VRAM {}", vram_text(s.gpu.dedicated_used, s.gpu.dedicated_total)) } else { "No GPU engine counters".to_string() };
-        let (net_value, net_unit) = if s.net_known() { split_unit(&format_rate(s.network.rx_bps + s.network.tx_bps)) } else { ("\u{2014}".to_string(), String::new()) };
-        let disk_value = if s.disk_known() { (format!("{:.0}", fd.smooth.disk), "%".to_string()) } else { ("\u{2014}".to_string(), String::new()) };
+        // No reading: a dash and no unit (#243, rule 39).
+        let (net_value, net_unit) = split_unit(&s.network.total().text(format_rate));
+        let disk_value = fd.smooth.disk_share().text_unit(|v| format!("{v:.0}"), "%");
         let gpu_value = if s.gpu.available { (format!("{:.0}", fd.smooth.gpu), "%".to_string()) } else { ("\u{2014}".to_string(), String::new()) };
         let st = theme::status(&pal);
         let lc = |base: Color32, l: Level| ring_color(&st, base, l);
@@ -367,13 +369,13 @@ impl App {
                 .iter()
                 .filter_map(|d| {
                     let series = fd.hist.disk_drive(&d.id)?;
-                    let color = lc(fd.metric("disk"), level_of(d.active_pct, DISK_LEVELS));
+                    let color = lc(fd.metric("disk"), d.active().value().map_or(Level::Good, |a| level_of(a, DISK_LEVELS)));
                     Some(Res {
                         label: d.name.clone(),
                         device: Device::Disk,
-                        frac: frac(d.active_pct),
+                        frac: frac(d.active().bar()),
                         color,
-                        value: (format!("{:.0}", d.active_pct), "%".to_string()),
+                        value: d.active().text_unit(|v| format!("{v:.0}"), "%"),
                         hardware: Hardware::Disk,
                         lines: vec![(&series.active, color, (0.0, 100.0))],
                         footer: disk_drives::drive_footer(d),
@@ -385,12 +387,12 @@ impl App {
             vec![Res {
                 label: "Disk".into(),
                 device: Device::Disk,
-                frac: frac(fd.smooth.disk),
+                frac: frac(fd.smooth.disk_share().bar()),
                 color: lc(fd.metric("disk"), v.levels[2]),
                 value: disk_value,
                 hardware: Hardware::Disk,
                 lines: vec![(&fd.hist.disk, lc(fd.metric("disk"), v.levels[2]), (0.0, 100.0))],
-                footer: format!("R {} \u{b7} W {}", format_rate(s.disk.read_bps), format_rate(s.disk.write_bps)),
+                footer: format!("R {} \u{b7} W {}", s.disk.read().text(format_rate), s.disk.write().text(format_rate)),
                 one: None,
             }]
         };
@@ -420,12 +422,12 @@ impl App {
             Res {
                 label: "Network".into(),
                 device: Device::Network,
-                frac: frac(fd.smooth.net),
+                frac: frac(fd.smooth.net_share().bar()),
                 color: fd.metric("network"),
                 value: (net_value, net_unit),
                 hardware: Hardware::Network,
                 lines: vec![(&net, fd.metric("network"), (0.0, net_peak))],
-                footer: format!("\u{2193} {} \u{b7} \u{2191} {}", format_rate(s.network.rx_bps), format_rate(s.network.tx_bps)),
+                footer: format!("\u{2193} {} \u{b7} \u{2191} {}", s.network.rx().text(format_rate), s.network.tx().text(format_rate)),
                 one: None,
             },
         ];
@@ -671,7 +673,7 @@ impl App {
         let parts: Vec<(&str, FontId, Color32)> = sentence.iter().map(|(t, f, c)| (t.as_str(), f.clone(), *c)).collect();
         let big = rich(&p, &parts, text_w, 31.0);
         let second = match v.health.bottleneck {
-            Some(Bottleneck::Memory) if v.levels[2] != Level::Good => Some(format!("Disk activity is also high ({:.0}%); with memory this full, {} may be {}.", fd.smooth.disk, crate::platform::os_subject(), crate::platform::paging_word())),
+            Some(Bottleneck::Memory) if v.levels[2] != Level::Good => Some(format!("Disk activity is also high ({}); with memory this full, {} may be {}.", fd.smooth.disk_share().text(pct0), crate::platform::os_subject(), crate::platform::paging_word())),
             None => Some("No resource is under pressure.".to_string()),
             _ => None,
         };
@@ -777,7 +779,7 @@ impl App {
         let tiles = [
             ("CPU", Device::Cpu, fd.smooth.cpu_share().text(|v| format!("{v:.0}")), 0usize, String::new()),
             ("Memory", Device::Memory, format!("{:.0}", fd.smooth.memory), 1, format!("{} free", format_bytes(s.memory.available as f64))),
-            ("Disk", Device::Disk, if s.disk_known() { format!("{:.0}", fd.smooth.disk) } else { "\u{2014}".to_string() }, 2, String::new()),
+            ("Disk", Device::Disk, fd.smooth.disk_share().text(|v| format!("{v:.0}")), 2, String::new()),
             ("GPU", Device::Gpu, gpu_value, 3, String::new()),
         ];
         for (i, (label, dev, value, li, free_text)) in tiles.iter().enumerate() {
@@ -814,6 +816,8 @@ impl App {
             }
             let (line, color, bold) = match level {
                 Level::Good if *li == 3 && !s.gpu.available => ("No GPU counters".to_string(), pal.text_faint, false),
+                // Nothing read this sample is not "Normal" (#243, rule 41).
+                Level::Good if value == "\u{2014}" => ("No reading".to_string(), pal.text_faint, false),
                 Level::Good => ("Normal".to_string(), pal.text_faint, false),
                 Level::Elevated => (format!("Elevated \u{b7} {}", age(self.summary.levels[*li].1)), st.warn, false),
                 Level::Critical if !free_text.is_empty() => (format!("Critical \u{b7} {free_text}"), st.danger_text, true),

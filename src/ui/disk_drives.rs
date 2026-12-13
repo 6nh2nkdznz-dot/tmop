@@ -40,7 +40,7 @@ pub fn space_text((used, total): (u64, u64)) -> String {
 /// other disks. Drive letters go first, as they are short and the line is cut where the card
 /// ends; a model goes last.
 pub fn drive_footer(d: &DiskDrive) -> String {
-    let rates = format!("R {} \u{b7} W {}", format_rate(d.read_bps), format_rate(d.write_bps));
+    let rates = format!("R {} \u{b7} W {}", d.read().text(format_rate), d.write().text(format_rate));
     if let Some(space) = d.space {
         let space = space_text(space);
         return if !d.volumes.is_empty() {
@@ -65,18 +65,23 @@ const TILE_CHARS: usize = 10;
 
 /// Every disk's active time in one short text, for the popout tile the disks share: "12% / 3%"
 /// as separated GPUs are written, "4/23/0%" when that is too long for a tile (three disks and
-/// more), and the busiest disk alone ("max 23%") when even that is.
+/// more), and the busiest disk alone ("max 23%") when even that is. A disk without a reading is
+/// "\u{2014}" with no unit after it (#243); the short form, whose one unit would follow it, is then
+/// left out, and the busiest is of the disks with a reading ("\u{2014}" when none has one).
 pub fn active_times(drives: &[DiskDrive]) -> String {
-    let join = |unit: &str, sep: &str| drives.iter().map(|d| format!("{:.0}{unit}", d.active_pct)).collect::<Vec<_>>().join(sep);
-    let spaced = join("%", " / ");
-    if spaced.len() <= TILE_CHARS {
+    let spaced = drives.iter().map(|d| d.active().text(crate::metrics::reading::pct0)).collect::<Vec<_>>().join(" / ");
+    if spaced.chars().count() <= TILE_CHARS {
         return spaced;
     }
-    let tight = join("", "/") + "%";
-    if tight.len() <= TILE_CHARS {
-        return tight;
+    let all: Option<Vec<f32>> = drives.iter().map(|d| d.active().value()).collect();
+    if let Some(all) = all {
+        let tight = all.iter().map(|a| format!("{a:.0}")).collect::<Vec<_>>().join("/") + "%";
+        if tight.len() <= TILE_CHARS {
+            return tight;
+        }
     }
-    format!("max {:.0}%", drives.iter().map(|d| d.active_pct).fold(0.0, f32::max))
+    let busiest = drives.iter().filter_map(|d| d.active().value()).reduce(f32::max);
+    crate::metrics::reading::Reading::measured(busiest).text(|v| format!("max {v:.0}%"))
 }
 
 impl App {
@@ -92,7 +97,7 @@ mod tests {
 
     #[test]
     fn disks_share_one_text_and_name_their_model() {
-        let d = |active: f32, model: &str| DiskDrive { active_pct: active, model: model.into(), ..Default::default() };
+        let d = |active: f32, model: &str| DiskDrive { active_pct: Some(active), read_bps: Some(0.0), write_bps: Some(0.0), model: model.into(), ..Default::default() };
         let drives = [d(84.6, "Samsung SSD 990 PRO 2TB"), d(0.4, ""), d(12.0, "")];
         // Two disks as two GPUs; more, or two at full load, without the spaces; many, the busiest.
         assert_eq!(active_times(&drives[..2]), "85% / 0%");
@@ -113,5 +118,18 @@ mod tests {
         assert_eq!(drive_footer(&full), "1.0 GB / 4.0 GB \u{b7} C:");
         assert_eq!(drive_footer(&DiskDrive { volumes: String::new(), ..full.clone() }), "1.0 GB / 4.0 GB \u{b7} Samsung SSD 990 PRO 2TB");
         assert_eq!(drive_footer(&DiskDrive { volumes: String::new(), model: String::new(), ..full.clone() }), "1.0 GB / 4.0 GB");
+    }
+
+    /// A disk without a reading (the first sample, counters that could not be read) is "\u{2014}",
+    /// never 0 and never "\u{2014}%" (#243, rule 39).
+    #[test]
+    fn a_disk_without_a_reading_is_a_dash() {
+        let some = |a: f32| DiskDrive { active_pct: Some(a), ..Default::default() };
+        let none = DiskDrive::default();
+        assert_eq!(active_times(&[some(12.0), none.clone()]), "12% / \u{2014}");
+        assert_eq!(active_times(&[none.clone(), none.clone()]), "\u{2014} / \u{2014}");
+        assert_eq!(active_times(&[some(4.0), none.clone(), some(23.0)]), "max 23%");
+        assert_eq!(active_times(&[none.clone(), none.clone(), none.clone(), none.clone()]), "\u{2014}");
+        assert_eq!(drive_footer(&none), "R \u{2014} \u{b7} W \u{2014}");
     }
 }

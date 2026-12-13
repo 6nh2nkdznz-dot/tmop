@@ -831,15 +831,16 @@ fn history_strip(p: &egui::Painter, rect: Rect, fd: &FrameData<'_>, pal: &Palett
     let tiles = kit::tile_strip(p, rect, pal, 4);
     let h = fd.hist;
     let used = fd.snap.memory.total.saturating_sub(fd.snap.memory.available) as f64;
-    let net = fd.snap.network.rx_bps + fd.snap.network.tx_bps;
     let cpu = tail(&h.cpu, SPARK_LEN);
     let mem = tail(&h.memory_bytes, SPARK_LEN);
     let disk = sum_tail(&h.disk_read, &h.disk_write, SPARK_LEN);
     let rx = tail(&h.net_rx, SPARK_LEN);
     let tx = tail(&h.net_tx, SPARK_LEN);
     let net_hi = rx.max().max(tx.max()).max(100.0 * 1024.0);
-    let disk_rate = format_rate(fd.snap.disk.read_bps + fd.snap.disk.write_bps);
-    let net_rate = format_rate(net);
+    // A sample without a rate shows a dash and no unit (#243, rule 39).
+    let disk_rate = fd.snap.disk.io().text(format_rate);
+    let net_rate = fd.snap.network.total().text(format_rate);
+    let spaced = |u: &str| if u.is_empty() { String::new() } else { format!(" {u}") };
     let (first, first_unit) = cpu_strip_value(fd.snap);
     let second = format!("{:.1}", used / (1u64 << 30) as f64);
     let (disk_v, disk_u) = split_unit(&disk_rate);
@@ -855,8 +856,8 @@ fn history_strip(p: &egui::Painter, rect: Rect, fd: &FrameData<'_>, pal: &Palett
     let cells = [
         StripTile { label: "CPU", value: &first, unit: first_unit, lines: vec![(&cpu, fd.metric("cpu"), (0.0, 100.0))], net: false },
         StripTile { label: "Memory", value: &second, unit: " GB".into(), lines: vec![(&mem, fd.metric("memory"), auto_range(&mem, fd.snap.memory.total as f32 * 0.02))], net: false },
-        StripTile { label: "Disk", value: disk_v, unit: format!(" {disk_u}"), lines: vec![(&disk, fd.metric("disk"), (0.0, disk.max().max(1024.0 * 1024.0)))], net: false },
-        StripTile { label: "Network", value: net_v, unit: format!(" {net_u}"), lines: vec![(&rx, fd.metric("network"), (0.0, net_hi)), (&tx, fd.metric("network"), (0.0, net_hi))], net: true },
+        StripTile { label: "Disk", value: disk_v, unit: spaced(disk_u), lines: vec![(&disk, fd.metric("disk"), (0.0, disk.max().max(1024.0 * 1024.0)))], net: false },
+        StripTile { label: "Network", value: net_v, unit: spaced(net_u), lines: vec![(&rx, fd.metric("network"), (0.0, net_hi)), (&tx, fd.metric("network"), (0.0, net_hi))], net: true },
     ];
     for (t, StripTile { label, value, unit, lines, net }) in tiles.iter().zip(cells) {
         widgets::tracked_text(p, pos2(t.left() + 14.0, t.top() + 12.0), Align2::LEFT_TOP, &label.to_uppercase(), theme::ui(11.0), pal.text_faint, 0.14);
