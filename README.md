@@ -72,6 +72,7 @@ curl -fsSL https://tekikaito.github.io/tmop/install.sh | sh
 - **Find what is using a file:** if a file cannot be moved or deleted because it is open, choose *Find what's using a file…* in the *More* menu (the dots) or on *Processes*, then type, browse to or drop the file. TMOP lists the programs that have it open, each with *Show in Processes* and *End task*. Only files are checked; on Linux and macOS without administrator rights only your own processes are.
 - **Find out what fills your disk:** go to *Disk Space* and start a scan.
 - **Watch how much power the CPU draws:** *Power & Freq* shows a *CPU package power* graph in watts under the clock history, on the same time axis, so you can see when the clock drops along with the power. It is the processor's own estimate (RAPL), as the system reports it; where the system reports none, the card is not there (see the table below).
+- **See which programs drain the CPU's power:** on *Processes*, open *Columns* and tick *Power (est.)*. It is an estimate in watts, shown where the CPU package power is (see the table below): the CPU's power above its idle level, split between the programs by CPU time. With *Group by app* an app's row adds up its processes. Hover the column header for the CPU package figure of the moment and the part no program was given (*system idle / not attributed*). See *Good to know* for how it is worked out and what it leaves out.
 - **Check your laptop battery's health:** *Power & Freq* shows a *Battery health* tile with the full charge against the design capacity (in percent and Wh) and the cycle count, where the system reports them.
 - **See which programs start with your computer, which apps are installed** and a lot more in the
   menu on the left.
@@ -270,6 +271,7 @@ showing zeros.
 | Processes: *Tree view* (parent and child processes) | ✔ | ✔ | ✔ |
 | Processes: *Run new task* | ✔ opens programs, documents and addresses like the Run dialog | ✔ programs, started without a shell | ✔ programs, started without a shell |
 | Processes: Network column (bytes per second per process) | ✔ as administrator | — | — |
+| Processes: *Power (est.)* column (estimated watts per process) | Where the CPU package power is read (row above) | Where the CPU package power is read (row above) | — |
 | Processes: GPU column | ✔ | Intel (i915, xe) and AMD (amdgpu, Linux 5.19 or newer), for the programs TMOP may read (without root your own); not NVIDIA | — |
 | Processes: *Set affinity…* (which processors a program may use) | ✔ (hidden with more than one processor group) | ✔ (all threads; others' processes need root) | — (no supported API) |
 | Processes: *Search online*, *Go to services* | ✔ | ✔ | ✔ |
@@ -488,6 +490,26 @@ command also expects the fork's GitHub Pages site with `install.sh`).
   Windows has none, it uses HWiNFO's *CPU Package Power* when HWiNFO runs with *Shared Memory
   Support* on. On Linux it reads `/sys/class/powercap/intel-rapl:*/energy_uj` when TMOP may (by default
   only root may). The figure is the processor's estimate, not a measurement at the wall.
+- **Power per process (*Power (est.)*):** no operating system measures power per program, so
+  this column is an estimate, made from figures TMOP reads anyway. TMOP takes the CPU package
+  power above the machine's idle level (the 5th percentile of the last 3600 readings, once it has ten)
+  and splits it by the CPU time used in that update: each program gets its part of all the CPU's
+  busy time. The idle and base power, and the share of the work no listed program did (such as
+  interrupts, or programs that started and ended within the update), go to no program and show as
+  *system idle / not attributed* in the header's tooltip. The part given out is never less than the
+  programs' share of the CPU's whole capacity, so right after TMOP starts, before it knows the idle
+  level, that share is what you see, and it is lower. TMOP learns the idle level while it runs (3600
+  readings are an hour at one update a second, longer at a slower speed), so the same work can show
+  different watts in different sessions: fewer right after start, in a session that was busy all
+  along and after an hour of steady load. The header's tooltip shows the idle level in use.
+  Why not simpler: splitting all of the package power would give
+  an idle PC's 25 to 30 W to whatever tiny program happened to run; splitting only by the share of
+  the CPU's capacity gave a busy single-thread loop 2.7 W on a 16-thread desktop whose package power
+  it raised from 30 to 44 W. The figures are as good as the CPU's own power estimate, react to
+  everything else that runs at the same time, and leave out the screen, the graphics card, disks,
+  memory and the power supply's losses: they add up to less than what a UPS or a wall meter shows.
+  Use them to rank programs, not as a bill. `TMOP --dump` prints the split of one update too; it has
+  only two samples, so no idle level, and shows the capacity share.
 - Otherwise, run TMOP as your normal user. On Linux and macOS some details (other users' processes, socket
   owners, protected folders, on Linux the Intel graphics usage of other users' programs) need root or, on macOS, *Full Disk Access*; TMOP says so where it
   matters. After updating TMOP on macOS, remove it from *Full Disk Access* and add it again:

@@ -17,6 +17,7 @@ pub mod affinity;
 pub mod group;
 pub mod highlight;
 pub mod netio;
+pub mod power;
 mod procfs;
 pub mod tree;
 #[cfg(windows)]
@@ -243,6 +244,9 @@ pub struct ProcessRow {
     pub command_line: Option<String>,
     /// "x64", "x86", "ARM64" or empty when unknown.
     pub arch: &'static str,
+    /// Estimated share of the CPU package power (W) in this sample ([`power::attribute`]); `None`
+    /// without a package reading.
+    pub power_w: Option<f32>,
     /// FileDescription of the image.
     pub description: Option<String>,
 }
@@ -293,11 +297,13 @@ pub enum Column {
     Path,
     Description,
     Network,
+    /// Estimated power (#226), offered only where the CPU package power is read.
+    Power,
 }
 
 impl Column {
     /// Display order; the visible-by-default columns come first.
-    pub const ALL: [Column; 24] = [
+    pub const ALL: [Column; 25] = [
         Column::Name,
         Column::Pid,
         Column::Status,
@@ -322,6 +328,7 @@ impl Column {
         Column::Path,
         Column::Description,
         Column::Network,
+        Column::Power,
     ];
 
     /// Stable id used in `processTableHiddenColumns`, `processTableColumnWidths` and `processTableColumnOrder`.
@@ -351,6 +358,7 @@ impl Column {
             Column::Commit => "commitSize",
             Column::Path => "imagePath",
             Column::Network => "network",
+            Column::Power => "powerEstimate",
         }
     }
 
@@ -380,6 +388,7 @@ impl Column {
             Column::Commit => "Commit size",
             Column::Path => "Image path",
             Column::Network => "Network",
+            Column::Power => "Power (est.)",
         }
     }
 
@@ -393,13 +402,15 @@ impl Column {
             Column::Status | Column::Architecture => 70.0,
             Column::Cpu | Column::Gpu | Column::Threads | Column::Handles | Column::Priority | Column::Session => 56.0,
             Column::Memory | Column::DiskRead | Column::DiskWrite | Column::Disk | Column::Network => 76.0,
+            // Room for its title and the sort arrow ("POWER (EST.) ↓", about 100 px at 11 pt).
+            Column::Power => 120.0,
             _ => 84.0,
         }
     }
 
     /// Hidden unless the user enables them.
     pub fn hidden_by_default(self) -> bool {
-        matches!(self, Column::Disk | Column::Session | Column::ParentPid | Column::Commit | Column::Path | Column::Description | Column::Network)
+        matches!(self, Column::Disk | Column::Session | Column::ParentPid | Column::Commit | Column::Path | Column::Description | Column::Network | Column::Power)
     }
 
     pub fn numeric(self) -> bool {
@@ -426,6 +437,8 @@ pub fn compare(a: &ProcessRow, b: &ProcessRow, col: Column) -> Ordering {
         Column::Disk => f(a.io_bps, b.io_bps),
         Column::Network => f(a.net_send_bps + a.net_recv_bps, b.net_send_bps + b.net_recv_bps),
         Column::Gpu => f(a.gpu_pct as f64, b.gpu_pct as f64),
+        // No figure sorts below every figure (a total order: no NaN reaches the comparison).
+        Column::Power => f(a.power_w.map_or(-1.0, f64::from), b.power_w.map_or(-1.0, f64::from)),
         Column::Threads => a.threads.cmp(&b.threads),
         Column::Handles => a.handles.cmp(&b.handles),
         Column::Session => a.session_id.cmp(&b.session_id),

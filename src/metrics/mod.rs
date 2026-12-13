@@ -97,6 +97,9 @@ pub struct CpuSample {
     pub name: String,
     /// Package power (#216), where the system reports it; see [`cpu_power`].
     pub power: Option<cpu_power::CpuPower>,
+    /// The idle level the "Power (est.)" column measured this sample against (#226), set by the
+    /// sampler; `None` while it is not known yet.
+    pub power_idle_w: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -987,6 +990,8 @@ impl Sampler {
                 .name("tmop-sampler".into())
                 .spawn(move || {
                     let mut collector = Collector::new();
+                    // The package readings the "Power (est.)" column learns the idle level from.
+                    let mut power_split = crate::process::power::PowerSplit::default();
                     // None before the first sample. Not "now minus an hour": an Instant cannot go back
                     // before the boot on some platforms, and that would panic in the first hour.
                     let mut last: Option<Instant> = None;
@@ -1005,9 +1010,11 @@ impl Sampler {
                         {
                             let at = Instant::now();
                             last = Some(at);
-                            let (mut snap, procs) = cost::time(cost::Part::Collect, || collector.collect());
+                            let (mut snap, mut procs) = cost::time(cost::Part::Collect, || collector.collect());
                             // Invariant: CPU% normalisers divide by it.
                             snap.cpu.logical_count = snap.cpu.logical_count.max(1);
+                            // The "Power (est.)" column (#226): arithmetic on this sample's figures.
+                            snap.cpu.power_idle_w = power_split.attribute(&mut procs, snap.cpu.power.as_ref().map(|p| p.watts), snap.cpu.total_pct);
                             let (snap, procs) = (Arc::new(snap), Arc::new(procs));
                             if let Ok(mut g) = shared.lock() {
                                 // Copy-on-write: clones only if a frame still holds the old one.

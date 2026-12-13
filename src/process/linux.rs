@@ -277,6 +277,8 @@ impl Enumerator {
                 command_line: id.command_line,
                 arch: id.arch,
                 description: app.map(|a| a.name.clone()),
+                // Set by the sampler from the CPU package power (#226).
+                power_w: None,
             });
         }
         let windowed = self.window_owners(&apps);

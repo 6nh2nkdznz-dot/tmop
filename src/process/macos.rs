@@ -400,6 +400,8 @@ impl Enumerator {
                 create_time,
                 efficiency: efficiency.contains(&key),
                 has_window: windowed.contains(&upid),
+                // Set by the sampler from the CPU package power (#226).
+                power_w: None,
             });
         }
         self.identities.retain(|k, _| next_prev.get(&k.0).is_some_and(|p| p.create_time == k.1));

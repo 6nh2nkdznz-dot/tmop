@@ -97,8 +97,11 @@ fn dump(out: &mut dyn Write) -> io::Result<()> {
     let mut c = Collector::new();
     let _ = c.collect();
     std::thread::sleep(std::time::Duration::from_secs(1));
-    let (s, procs) = c.collect();
-    writeln!(out, "CPU      {:5.1}%  kernel {:4.1}%  cores {}  clock {} MHz", s.cpu.total_pct, s.cpu.kernel_pct, s.cpu.per_core_pct.len(), opt(s.cpu.current_mhz))?;
+    let (s, mut procs) = c.collect();
+    let package_w = s.cpu.power.as_ref().map(|p| p.watts);
+    // Two samples hold no idle level: the estimate here is the capacity share only.
+    tmop::process::power::split(&mut procs, package_w, None, s.cpu.total_pct);
+    writeln!(out, "CPU     {:5.1}%  kernel {:4.1}%  cores {}  clock {} MHz", s.cpu.total_pct, s.cpu.kernel_pct, s.cpu.per_core_pct.len(), opt(s.cpu.current_mhz))?;
     if cfg!(windows) {
         writeln!(
             out,
@@ -120,6 +123,15 @@ fn dump(out: &mut dyn Write) -> io::Result<()> {
             writeln!(out, "Power    CPU package {:.1} W{packages}  [{}]", p.watts, p.source)?;
         }
         None => writeln!(out, "Power    CPU package not reported")?,
+    }
+    if package_w.is_some() {
+        // The "Power (est.)" column (#226): the biggest estimates and what no process was given.
+        let mut by_power: Vec<_> = procs.iter().filter(|p| p.power_w.is_some_and(|w| w > 0.0)).collect();
+        by_power.sort_by(|a, b| b.power_w.unwrap_or(0.0).total_cmp(&a.power_w.unwrap_or(0.0)));
+        let given: f32 = procs.iter().filter_map(|p| p.power_w).sum();
+        let unattributed = tmop::process::power::unattributed(&procs, package_w);
+        let top: Vec<String> = by_power.iter().take(5).map(|p| format!("{} ({}) {:.1}% {}", p.name, p.pid, p.cpu_pct, tmop::process::power::format_watts(p.power_w))).collect();
+        writeln!(out, "Power    est. per process (no idle level yet): attributed {given:.2} W, not attributed {:.2} W; top: {}", unattributed.unwrap_or(0.0), top.join(", "))?;
     }
     writeln!(out, "Memory   {:5.1}%  {} / {} bytes", s.memory.used_pct, s.memory.total.saturating_sub(s.memory.available), s.memory.total)?;
     if !cfg!(windows) {
