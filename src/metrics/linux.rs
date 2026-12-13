@@ -295,8 +295,11 @@ impl Collector {
         c.per_core_pct = pct;
         c.per_core_kernel_pct = kpct;
         // Clocks: cpufreq is live. Without a cpufreq driver (VMs, WSL) /proc/cpuinfo's "cpu MHz"
-        // is often the host's fixed figure, neither the current clock nor known to be the base:
-        // no current clock then (#243, rule 38), and `--dump` prints it as a diagnostic.
+        // is no current clock (#243, rule 38): on x86 the kernel's `arch_freq_get_on_cpu` gives
+        // APERF/MPERF only for a CPU whose tick ran in the last 20 ms and otherwise falls back to
+        // cpufreq, then to `cpu_khz` (the fixed TSC clock), which is all a VM or WSL without
+        // APERF/MPERF ever shows (WSL 2: 4699.908 on every core, every time). An average would
+        // mix live and fixed figures. `--dump` prints it as a diagnostic.
         let ids: Vec<u32> = cores.iter().map(|c| c.0).collect();
         self.prev_cores = cores;
         let khz: Vec<Option<u64>> = ids.iter().map(|n| read_u64(format!("{CPU_DIR}/cpu{n}/cpufreq/scaling_cur_freq"))).collect();

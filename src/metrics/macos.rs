@@ -43,9 +43,12 @@ pub const SOURCES: Sources = Sources {
     }),
 };
 
-/// Clocks only on Intel Macs (`hw.cpufrequency`); no public temperature sensors.
+/// No live clock on any Mac (#243, rule 38): Apple Silicon reports none, an Intel Mac only its
+/// nominal one (`hw.cpufrequency`), which is the base clock and shown as such in CPU details. So
+/// the clock meters, tiles and graphs are hidden rather than a page of dashes. No public
+/// temperature sensors.
 pub fn probe() -> Probe {
-    Probe { clocks: sysctl_mhz(c"hw.cpufrequency").is_some(), thermal: false }
+    Probe { clocks: false, thermal: false }
 }
 
 #[allow(non_camel_case_types, non_upper_case_globals, dead_code)]
@@ -698,7 +701,9 @@ mod tests {
         assert!(s.uptime > Duration::from_secs(1));
         assert!(s.process_count > 1 && s.thread_count >= s.process_count);
         assert!(s.handle_count.is_some_and(|n| n > 0));
-        assert_eq!(probe().clocks, s.cpu.base_mhz.is_some());
+        // No live clock, so no clock meters; an Intel Mac's base clock stays a fact of its own.
+        assert!(!probe().clocks);
+        assert_eq!(s.cpu.base_mhz.is_some(), sysctl_mhz(c"hw.cpufrequency").is_some());
         // Repeated sampling must not leak ports or CF objects into a failure.
         for _ in 0..50 {
             let _ = c.collect();

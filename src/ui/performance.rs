@@ -1104,14 +1104,16 @@ impl App {
         let yes_no = |b: Option<bool>| b.map(|v| if v { "Yes" } else { "No" }.to_string()).unwrap_or_else(|| "Unknown".into());
         let plan = self.pro.power.ok().map(|i| i.scheme_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "\u{2014}".into());
         let speed = |m: Option<u32>| Reading::measured(m).text(ghz);
+        // The base and boost clocks are facts of their own: shown where known even without a live
+        // clock (an Intel Mac), the fastest core only with one (#243, rule 38).
         let clocks = [
-            ("Base speed", speed(s.cpu.base_mhz)),
-            ("Boost speed", speed(s.cpu.boost_mhz)),
-            ("Fastest core", s.cpu.fastest_core().text(ghz)),
+            (self.caps.clocks || s.cpu.base_mhz.is_some()).then(|| ("Base speed", speed(s.cpu.base_mhz))),
+            (self.caps.clocks || s.cpu.boost_mhz.is_some()).then(|| ("Boost speed", speed(s.cpu.boost_mhz))),
+            self.caps.clocks.then(|| ("Fastest core", s.cpu.fastest_core().text(ghz))),
         ];
         let items: Vec<(String, String, bool, Option<Color32>)> = clocks
             .into_iter()
-            .filter(|_| self.caps.clocks)
+            .flatten()
             .chain([
             ("Kernel time", s.cpu.kernel().text(|v| format!("{v:.1}%"))),
             (crate::pro::power::scheme_words().0, plan),

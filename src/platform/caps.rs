@@ -68,7 +68,8 @@ pub struct Caps {
     pub thermal: bool,
     /// The opt-in CPU temperature through the PawnIO driver (its Settings switch).
     pub pawnio: bool,
-    /// Clock speeds (none on Apple Silicon).
+    /// A live current clock, and with it the clock meters, tiles and graphs (none on macOS, nor on
+    /// Linux without cpufreq). A base clock shows in CPU details without it.
     pub clocks: bool,
     /// GPU engines (3D, copy, video ...) beside the total.
     pub gpu_engines: bool,
@@ -147,8 +148,9 @@ impl Caps {
         screensaver: false,
         thermal: false,
         pawnio: false,
-        // Apple Silicon reports no clock speeds.
-        clocks: cfg!(target_arch = "x86_64"),
+        // No Mac reports a live clock: Apple Silicon none, an Intel Mac only its nominal (base)
+        // clock, which CPU details show as "Base speed" (#243, rule 38).
+        clocks: false,
         gpu_engines: false,
         commit_mem: false,
         proc: ProcCaps { efficiency: true, realtime: false, suspend: true, not_responding: false, handles: true, session: false, arch: true, gpu: false, window_owner: true, network: false, affinity: false, properties: false, dump: false, signals: true },
