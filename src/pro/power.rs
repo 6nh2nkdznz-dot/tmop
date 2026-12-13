@@ -224,7 +224,7 @@ pub fn read() -> Result<PowerInfo, String> {
             .is_ok();
             let mut b = Battery {
                 percent: st.BatteryLifePercent.min(100),
-                charging: ok && bs.Charging,
+                charging: ok && bs.Charging != 0,
                 rate_mw: if ok { bs.Rate as i32 } else { 0 },
                 remaining_mwh: if ok { bs.RemainingCapacity } else { 0 },
                 full_mwh: if ok { bs.MaxCapacity } else { 0 },
