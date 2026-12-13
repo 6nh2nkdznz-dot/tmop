@@ -115,6 +115,9 @@ pub struct MemorySample {
     /// what exactly is counted). None on the first sample, where the system has no such counter
     /// and when it could not be read.
     pub hard_faults: Option<f32>,
+    /// Pages read from disk per second for those hard faults, where the backend counts them
+    /// apart from the reads ([`faults::FaultSource::pages_read`]: Windows); None like above.
+    pub pages_read: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default)]

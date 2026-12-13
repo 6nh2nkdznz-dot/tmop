@@ -59,6 +59,7 @@ pub fn parse_meminfo(text: &str) -> Option<MemorySample> {
         swap_used: swap_total.map(|t| t.saturating_sub(get("SwapFree").unwrap_or(t))),
         // A rate, from /proc/vmstat (see `faults`).
         hard_faults: None,
+        pages_read: None,
     })
 }
 

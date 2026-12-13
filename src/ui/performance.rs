@@ -561,6 +561,15 @@ impl App {
                     facts.push((format!("{swap} in use"), format_bytes(used as f64)));
                 }
                 facts.extend(hard_faults::fact(fd));
+                // Right after the hard faults, so a wrapped row keeps the two together.
+                let pages = hard_faults::pages_read_fact(fd).map(|(f, about)| {
+                    facts.push(f);
+                    (facts.len() - 1, about)
+                });
+                if let Some((i, about)) = pages {
+                    let cell = dl_cell(ix, cy, iw, dl_layout(&p, iw, &facts), i);
+                    ui.interact(cell, ui.scope_id().with("pages-read-about"), Sense::hover()).on_hover_text(about);
+                }
                 cy += dl(&p, &pal, ix, cy, iw, &facts);
             }
             Device::Gpu => {
@@ -1326,19 +1335,27 @@ fn dl_columns(w: f32, label_ws: &[f32]) -> usize {
     (((w + 12.0) / (min_col + 12.0)).floor() as usize).clamp(1, label_ws.len().max(1))
 }
 
+/// The number of columns [`dl`] lays `items` out in, `w` wide.
+fn dl_layout(p: &egui::Painter, w: f32, items: &[(String, String)]) -> usize {
+    let label_ws: Vec<f32> = items.iter().map(|(k, _)| widgets::tracked_width(p, &k.to_uppercase(), theme::ui(11.0), 0.12)).collect();
+    dl_columns(w, &label_ws)
+}
+
+/// Where [`dl`] at (`x`, `y`), `w` wide in `cols` columns, puts fact `i`: its heading and value.
+fn dl_cell(x: f32, y: f32, w: f32, cols: usize, i: usize) -> Rect {
+    let cw = (w - 12.0 * (cols - 1) as f32) / cols as f32;
+    let (c, r) = (i % cols, i / cols);
+    Rect::from_min_size(pos2(x + c as f32 * (cw + 12.0), y + 14.0 + r as f32 * 48.0), vec2(cw, 36.0))
+}
+
 /// Label / value facts in auto-fitting columns under a hairline. Returns the height used.
 fn dl(p: &egui::Painter, pal: &Palette, x: f32, y: f32, w: f32, items: &[(String, String)]) -> f32 {
     p.line_segment([pos2(x, y + 0.5), pos2(x + w, y + 0.5)], Stroke::new(1.0_f32, pal.row_rule()));
-    let labels: Vec<String> = items.iter().map(|(k, _)| k.to_uppercase()).collect();
-    let label_ws: Vec<f32> = labels.iter().map(|l| widgets::tracked_width(p, l, theme::ui(11.0), 0.12)).collect();
-    let cols = dl_columns(w, &label_ws);
-    let cw = (w - 12.0 * (cols - 1) as f32) / cols as f32;
-    for (i, (label, (_, v))) in labels.iter().zip(items).enumerate() {
-        let (c, r) = (i % cols, i / cols);
-        let ix = x + c as f32 * (cw + 12.0);
-        let iy = y + 14.0 + r as f32 * 48.0;
-        widgets::tracked_text(p, pos2(ix, iy), Align2::LEFT_TOP, label, theme::ui(11.0), pal.text_faint, 0.12);
-        widgets::text_fit(p, pos2(ix, iy + 15.0), Align2::LEFT_TOP, v, theme::light(17.0), pal.text, cw);
+    let cols = dl_layout(p, w, items);
+    for (i, (k, v)) in items.iter().enumerate() {
+        let cell = dl_cell(x, y, w, cols, i);
+        widgets::tracked_text(p, cell.min, Align2::LEFT_TOP, &k.to_uppercase(), theme::ui(11.0), pal.text_faint, 0.12);
+        widgets::text_fit(p, cell.min + vec2(0.0, 15.0), Align2::LEFT_TOP, v, theme::light(17.0), pal.text, cell.width());
     }
     let rows = items.len().div_ceil(cols).max(1);
     14.0 + rows as f32 * 48.0 - 12.0
@@ -1731,6 +1748,36 @@ mod tests {
         assert_eq!(dl_columns(480.0, &[80.0, 90.0, 60.0, 70.0]), 4);
         assert_eq!(dl_columns(100.0, &[135.0, 90.0]), 1);
         assert_eq!(dl_columns(500.0, &[]), 1);
+    }
+
+    /// The Memory card's facts on Windows with "Pages read" (#218), measured with the real fonts.
+    /// At the default window (1320 px wide: the card's facts get 896 px) they took two rows
+    /// already before it (7 columns for 8 facts); "Pages read" joins "Hard faults" on the second
+    /// row instead of starting a third. At the screenshot width (1584 px: 1160 px) all nine fit
+    /// on one row, and the tooltip's cell is where the fact is drawn.
+    #[test]
+    fn memory_facts_wrap_with_the_hard_faults() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, None);
+        let labels = ["In use", "Available", "Committed", "Cached", "Speed", "Page file", "Page file in use", "Hard faults", "Pages read"];
+        let facts: Vec<(String, String)> = labels.iter().map(|l| (l.to_string(), "12.3 GB".to_string())).collect();
+        // Content width at window width `win`: the rail, the page margins, the device list and
+        // its gap, and the card's padding.
+        let card = |win: f32| win - crate::ui::RAIL_W - 40.0 - LIST_W - GAP - 48.0;
+        let (mut default, mut wide, mut cell) = (0, 0, Rect::NOTHING);
+        ctx.run_ui(egui::RawInput::default(), |root| {
+            let p = root.ctx().layer_painter(egui::LayerId::background());
+            default = dl_layout(&p, card(1320.0), &facts);
+            wide = dl_layout(&p, card(1584.0), &facts);
+            cell = dl_cell(0.0, 0.0, card(1320.0), default, 8);
+            assert_eq!(dl_layout(&p, card(1320.0), &facts[..8]), default, "the same columns as without it");
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(card(1320.0), 896.0);
+        assert_eq!(default, 7, "two rows: 7 + 2, the hard faults and pages read together");
+        assert_eq!(8 / default, 1, "the hard faults start the second row");
+        assert_eq!(wide, 9, "one row");
+        assert_eq!((cell.left(), cell.top()), (dl_cell(0.0, 0.0, card(1320.0), default, 7).right() + 12.0, 62.0));
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub const SOURCES: Sources = Sources {
     hard_faults: Some(super::faults::FaultSource {
         label: "Page-ins",
         about: "Pages macOS read back from disk into memory because a program needed them (memory that was paged out, or the program's own files). Many at once mean memory is short. Pages per second, from pageins in vm_statistics64 (vm_stat's Pageins).",
+        pages_read: None,
     }),
 };
 
