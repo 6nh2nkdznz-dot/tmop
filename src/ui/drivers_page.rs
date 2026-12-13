@@ -96,16 +96,60 @@ fn tiles(pal: &theme::Palette, list: &[Service], drivers: bool) -> Vec<kit::Stat
     tiles
 }
 
-/// Column headings: what the columns hold differs per OS (start mode vs use, company vs author).
-fn headings(drivers: bool) -> [&'static str; 8] {
-    match (OS, drivers) {
+/// What a column holds, for its cells and its sort.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Field {
+    Name,
+    Display,
+    State,
+    Start,
+    Kind,
+    /// The company (drivers) or the PID (services).
+    CompanyOrPid,
+    Version,
+    Path,
+    /// System or user manager (Linux services only).
+    Scope,
+}
+
+/// The table's columns, left to right: what each holds and its heading, which differ per OS
+/// (start mode vs use, company vs author). Services have no version; Linux services say which
+/// manager a unit belongs to, right after its name.
+fn columns(drivers: bool) -> Vec<(Field, Col)> {
+    use Field::*;
+    let h: [&'static str; 8] = match (OS, drivers) {
         (Os::Linux, true) => ["Name", "Description", "Status", "Use", "Type", "Author", "Version", "File"],
         (Os::MacOs, true) => ["Bundle id", "Name", "Status", "Use", "Type", "Vendor", "Version", "Bundle"],
-        (Os::Linux, false) => ["Unit", "Description", "Status", "Start", "Type", "PID", "Program", ""],
-        (Os::MacOs, false) => ["Label", "Program", "Status", "Start", "Type", "PID", "Program path", ""],
+        (Os::Linux, false) => ["Unit", "Description", "Status", "Start", "Type", "PID", "", "Program"],
+        (Os::MacOs, false) => ["Label", "Program", "Status", "Start", "Type", "PID", "", "Program path"],
         (_, true) => ["Name", "Description", "Status", "Start", "Type", "Company", "Version", "Image path"],
-        (_, false) => ["Name", "Display name", "Status", "Start", "Type", "PID", "Image path", ""],
+        (_, false) => ["Name", "Display name", "Status", "Start", "Type", "PID", "", "Image path"],
+    };
+    if drivers {
+        return vec![
+            (Name, Col::text(h[0], 170.0)),
+            (Display, Col::text(h[1], 280.0)),
+            (State, Col::text(h[2], 100.0).rigid()),
+            (Start, Col::text(h[3], 90.0).rigid()),
+            (Kind, Col::text(h[4], 100.0)),
+            (CompanyOrPid, Col::text(h[5], 200.0)),
+            (Version, Col::text(h[6], 150.0)),
+            (Path, Col::text(h[7], 320.0)),
+        ];
     }
+    let mut cols = vec![(Name, Col::text(h[0], 190.0))];
+    if OS == Os::Linux {
+        cols.push((Scope, Col::text("Scope", 80.0).rigid()));
+    }
+    cols.extend([
+        (Display, Col::text(h[1], 330.0)),
+        (State, Col::text(h[2], 100.0).rigid()),
+        (Start, Col::text(h[3], 100.0).rigid()),
+        (Kind, Col::text(h[4], 120.0)),
+        (CompanyOrPid, Col::num(h[5], 70.0)),
+        (Path, Col::text(h[7], 360.0)),
+    ]);
+    cols
 }
 
 /// Shared body of the Drivers and Services pages: stat tiles, the table and, for drivers, the bar
@@ -149,38 +193,36 @@ pub fn driver_like_page(
         (Rect::from_min_max(rest.min, pos2(rest.right(), rest.bottom() - h - gap)), Rect::from_min_max(pos2(rest.left(), rest.bottom() - h), rest.max))
     };
 
-    let mut order: Vec<usize> = (0..list.len()).filter(|i| only_pid.is_none_or(|p| list[*i].pid == p) && table::matches(&state.filter, &[&list[*i].name, &list[*i].display, &list[*i].company, &list[*i].path])).collect();
-    // Services have no version column: their column 6 is the image path.
-    let map = |col: usize| if !drivers && col >= 6 { col + 1 } else { col };
+    // The filter also finds the word "user" or "system" of a Linux unit's scope.
+    let mut order: Vec<usize> = (0..list.len()).filter(|i| only_pid.is_none_or(|p| list[*i].pid == p) && table::matches(&state.filter, &[&list[*i].name, &list[*i].display, &list[*i].company, &list[*i].path, list[*i].scope()])).collect();
+    let columns = columns(drivers);
+    let map = |col: usize| columns.get(col).map_or(Field::Path, |c| c.0);
     state.sort(list, &mut order, |a, b, col| match map(col) {
-        0 => cmp_str(&a.name, &b.name),
-        1 => cmp_str(&a.display, &b.display),
-        2 => a.state.cmp(b.state),
-        3 => a.start.cmp(&b.start),
-        4 => a.kind.cmp(&b.kind),
-        5 => {
+        Field::Name => cmp_str(&a.name, &b.name),
+        Field::Display => cmp_str(&a.display, &b.display),
+        Field::State => a.state.cmp(b.state),
+        Field::Start => a.start.cmp(&b.start),
+        Field::Kind => a.kind.cmp(&b.kind),
+        Field::CompanyOrPid => {
             if drivers {
                 cmp_str(&a.company, &b.company)
             } else {
                 a.pid.cmp(&b.pid)
             }
         }
-        6 => a.version.cmp(&b.version),
-        _ => cmp_str(&a.path, &b.path),
+        Field::Version => a.version.cmp(&b.version),
+        Field::Path => cmp_str(&a.path, &b.path),
+        Field::Scope => a.scope().cmp(b.scope()).then_with(|| cmp_str(&a.name, &b.name)),
     });
-    let h = headings(drivers);
-    let cols: Vec<Col> = if drivers {
-        vec![Col::text(h[0], 170.0), Col::text(h[1], 280.0), Col::text(h[2], 100.0).rigid(), Col::text(h[3], 90.0).rigid(), Col::text(h[4], 100.0), Col::text(h[5], 200.0), Col::text(h[6], 150.0), Col::text(h[7], 320.0)]
-    } else {
-        vec![Col::text(h[0], 190.0), Col::text(h[1], 330.0), Col::text(h[2], 100.0).rigid(), Col::text(h[3], 100.0).rigid(), Col::text(h[4], 120.0), Col::num(h[5], 70.0), Col::text(h[6], 360.0)]
-    };
+    let cols: Vec<Col> = columns.iter().map(|c| c.1).collect();
     let purple = theme::darken_for(pal, theme::PURPLE);
     let cell = |i: usize, col: usize| -> Cell {
         let s = &list[i];
         match map(col) {
-            0 => Cell::new(&s.name).mono().color(pal.text),
-            1 => Cell::new(if drivers && !s.description.is_empty() { &s.description } else { &s.display }).color(pal.text_table()),
-            2 => {
+            Field::Name => Cell::new(&s.name).mono().color(pal.text),
+            Field::Scope => Cell::new(s.scope()).color(if s.is_user_unit() { pal.text_table() } else { pal.text_dim }),
+            Field::Display => Cell::new(if drivers && !s.description.is_empty() { &s.description } else { &s.display }).color(pal.text_table()),
+            Field::State => {
                 let c = match s.state {
                     "Paused" => st.yellow,
                     "Failed" => st.danger,
@@ -189,20 +231,21 @@ pub fn driver_like_page(
                 };
                 Cell::new(s.state).dot(c).color(c)
             }
-            3 => Cell::new(&s.start).color(if drivers::is_disabled(&s.start) { st.danger } else { pal.text_dim }),
-            4 => Cell::new(&s.kind).dim(pal),
-            5 => {
+            Field::Start => Cell::new(&s.start).color(if drivers::is_disabled(&s.start) { st.danger } else { pal.text_dim }),
+            Field::Kind => Cell::new(&s.kind).dim(pal),
+            Field::CompanyOrPid => {
                 if drivers {
                     Cell::new(&s.company).color(if s.third_party { purple } else { pal.text_dim })
                 } else {
                     Cell::new(if s.pid != 0 { s.pid.to_string() } else { String::new() }).dim(pal)
                 }
             }
-            6 => Cell::new(&s.version).mono().dim(pal),
-            _ => Cell::new(&s.path).mono().color(pal.text_faint),
+            Field::Version => Cell::new(&s.version).mono().dim(pal),
+            Field::Path => Cell::new(&s.path).mono().color(pal.text_faint),
         }
     };
-    let key = |i: usize| list[i].name.clone();
+    // A system and a user unit may share a name: rows are told apart by their key.
+    let key = |i: usize| list[i].key();
     if let Some(i) = table::show_with_menu(ui, table_rect, if drivers { "drivers-table" } else { "services-table" }, pal, &cols, &order, state, &key, &cell, icons, menu) {
         let path = PathBuf::from(&list[i].path);
         if path.exists() {
@@ -210,7 +253,7 @@ pub fn driver_like_page(
         }
     }
 
-    let selected = state.selected.as_ref().and_then(|k| list.iter().find(|s| &s.name == k));
+    let selected = state.selected.as_ref().and_then(|k| list.iter().find(|s| &s.key() == k));
     if drivers {
         driver_bar(ui, side_rect, pal, selected);
         None
@@ -458,6 +501,75 @@ mod tests {
             assert_eq!(values(&unix, false), ["3", "1", "1", "1"]);
             assert_eq!(values(&unix, true), ["3", "1", "3", "1"]);
         }
-        assert_eq!(headings(true).len(), 8);
+        assert_eq!(columns(true).len(), 8);
+    }
+
+    /// Only Linux services get the Scope column (right after the name); no table has a column
+    /// twice, and the services have no version.
+    #[test]
+    fn columns_per_os() {
+        let fields = |drivers| columns(drivers).iter().map(|c| c.0).collect::<Vec<_>>();
+        let scoped = fields(false).contains(&Field::Scope);
+        assert_eq!(scoped, OS == Os::Linux);
+        if scoped {
+            assert_eq!(fields(false)[..2], [Field::Name, Field::Scope]);
+            assert_eq!(columns(false)[1].1.title, "Scope");
+        }
+        assert!(!fields(true).contains(&Field::Scope) && !fields(false).contains(&Field::Version));
+        for drivers in [true, false] {
+            let titles: Vec<&str> = columns(drivers).iter().map(|c| c.1.title).collect();
+            assert!(titles.iter().all(|t| !t.is_empty()), "{titles:?}");
+            assert_eq!(titles.iter().collect::<std::collections::HashSet<_>>().len(), titles.len(), "{titles:?}");
+        }
+    }
+
+    /// The columns as they were before the Scope column came: on Windows and macOS every table,
+    /// and the Linux drivers table, are unchanged (titles, widths, alignment, rigidity, order);
+    /// Linux services have Scope after the unit name and are otherwise unchanged.
+    #[test]
+    fn columns_are_unchanged_apart_from_scope() {
+        let shape = |drivers| columns(drivers).iter().map(|(_, c)| (c.title, c.width, c.numeric, c.rigid)).collect::<Vec<_>>();
+        let (name, display, path) = match OS {
+            Os::Linux => ("Unit", "Description", "Program"),
+            Os::MacOs => ("Label", "Program", "Program path"),
+            _ => ("Name", "Display name", "Image path"),
+        };
+        let mut services = vec![(name, 190.0, false, false), (display, 330.0, false, false), ("Status", 100.0, false, true), ("Start", 100.0, false, true), ("Type", 120.0, false, false), ("PID", 70.0, true, true), (path, 360.0, false, false)];
+        if OS == Os::Linux {
+            services.insert(1, ("Scope", 80.0, false, true));
+        }
+        assert_eq!(shape(false), services);
+        let d = match OS {
+            Os::Linux => ["Name", "Description", "Status", "Use", "Type", "Author", "Version", "File"],
+            Os::MacOs => ["Bundle id", "Name", "Status", "Use", "Type", "Vendor", "Version", "Bundle"],
+            _ => ["Name", "Description", "Status", "Start", "Type", "Company", "Version", "Image path"],
+        };
+        let widths = [170.0, 280.0, 100.0, 90.0, 100.0, 200.0, 150.0, 320.0];
+        let drivers: Vec<_> = d.iter().zip(widths).enumerate().map(|(i, (t, w))| (*t, w, false, i == 2 || i == 3)).collect();
+        assert_eq!(shape(true), drivers);
+    }
+
+    /// A system and a user unit of the same name: the page draws both and the panel follows the
+    /// selected one by its key.
+    #[test]
+    fn same_name_in_both_scopes() {
+        use drivers::control::Control;
+        let ctx = egui::Context::default();
+        let pal = theme::DARK;
+        let mut icons = super::super::icons::IconCache::new(&ctx);
+        let unit = |user: bool, pid| Service { name: "dbus".into(), display: "D-Bus".into(), state: "Running", running: true, pid, control: Control::Systemd { unit: "dbus.service".into(), user, can_start: true, can_stop: true }, ..Default::default() };
+        let list = vec![unit(false, 10), unit(true, 20)];
+        let (snap, hist, smooth) = (Snapshot::default(), History::new(8), super::super::Smooth::default());
+        let fd = FrameData { snap: &snap, hist: &hist, rows: &[], smooth: &smooth, pal, metric_colors: Default::default(), bloom: 0.0, phase: 0.0, glide: false, time: 0.0, show_self: false, lasting: Default::default(), gpus_separated: false, disks_separated: false };
+        let mut info = InfoCache::default();
+        let mut state = TableState { selected: Some(list[1].key()), filter: "user".into(), ..Default::default() };
+        ctx.run_ui(egui::RawInput::default(), |root| {
+            egui::CentralPanel::default().show(root, |ui| {
+                driver_like_page(ui, Rect::from_min_size(pos2(10.0, 10.0), vec2(1500.0, 700.0)), &fd, &list, &mut state, None, false, &mut icons, &mut info, None, None);
+            });
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(state.selected.as_deref(), Some("user/dbus"));
+        assert_eq!(list.iter().filter(|s| Some(s.key()) == state.selected).count(), 1);
     }
 }
