@@ -39,6 +39,7 @@ pub const SOURCES: Sources = Sources {
     hard_faults: Some(super::faults::FaultSource {
         label: "Hard faults",
         about: "A hard fault is a page a program needed that was not in memory, so Linux had to read it back from disk (swap or the program's own files). Many at once mean memory is short. Major faults per second, from pgmajfault in /proc/vmstat.",
+        pages_read: None,
     }),
 };
 

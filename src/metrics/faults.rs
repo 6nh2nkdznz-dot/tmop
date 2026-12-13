@@ -5,8 +5,12 @@
 //!
 //! * Windows: `PageReadIoCount` of `NtQuerySystemInformation(SystemPerformanceInformation)`, the
 //!   number of disk reads made to resolve hard faults (one read may bring in several pages). It
-//!   is the raw counter behind Performance Monitor's `\Memory\Page Reads/sec`.
-//! * Linux: `pgmajfault` in `/proc/vmstat`, major (hard) faults.
+//!   is the raw counter behind Performance Monitor's `\Memory\Page Reads/sec`. The same call
+//!   also gives `PageReadCount`, the pages those reads brought in (`\Memory\Pages Input/sec`),
+//!   shown as the "Pages read" fact.
+//! * Linux: `pgmajfault` in `/proc/vmstat`, major (hard) faults. No "Pages read": `pgpgin` is
+//!   all block input in KiB and `pswpin` only pages read from swap (not those of programs' own
+//!   files), so neither is the pages read for hard faults.
 //! * macOS: `pageins` of `host_statistics64(HOST_VM_INFO64)`, pages read in (what `vm_stat`
 //!   prints as "Pageins"); a count of pages, not of faults, so the UI calls it page-ins.
 
@@ -19,6 +23,9 @@ pub struct FaultSource {
     pub label: &'static str,
     /// The tooltip: what the figure counts and where it comes from.
     pub about: &'static str,
+    /// The tooltip of the "Pages read" fact beside the hard faults
+    /// ([`super::MemorySample::pages_read`]); `None` where the backend has no such count.
+    pub pages_read: Option<&'static str>,
 }
 
 /// Readings closer together than this give no rate: a handful of faults in a few milliseconds
@@ -72,6 +79,9 @@ pub fn vmstat_pgmajfault(text: &str) -> Option<u64> {
 /// `LARGE_INTEGER`s, then `ULONG`s from `IoReadOperationCount` on (`CommittedPages` at 48,
 /// `PageReadCount` at 80). The same on 32- and 64-bit Windows.
 pub const PERF_PAGE_READ_IO_COUNT: usize = 84;
+
+/// Byte offset of `PageReadCount`: the pages the reads at [`PERF_PAGE_READ_IO_COUNT`] brought in.
+pub const PERF_PAGE_READ_COUNT: usize = 80;
 
 /// Byte offset of `CommittedPages`, for checking the layout against `GlobalMemoryStatusEx`.
 pub const PERF_COMMITTED_PAGES: usize = 48;
@@ -158,5 +168,10 @@ mod tests {
         assert_eq!(perf_info_u32(&buf, 128, PERF_PAGE_READ_IO_COUNT), Some(123_456));
         assert_eq!(perf_info_u32(&buf, 86, PERF_PAGE_READ_IO_COUNT), None, "the system filled less");
         assert_eq!(perf_info_u32(&buf[..60], 128, PERF_PAGE_READ_IO_COUNT), None, "a short buffer");
+        buf[PERF_PAGE_READ_COUNT..PERF_PAGE_READ_COUNT + 4].copy_from_slice(&654_321u32.to_ne_bytes());
+        assert_eq!(perf_info_u32(&buf, 128, PERF_PAGE_READ_COUNT), Some(654_321), "pages read, just before the reads");
+        assert_eq!(perf_info_u32(&buf, 128, PERF_PAGE_READ_IO_COUNT), Some(123_456), "the reads unchanged");
+        assert_eq!(perf_info_u32(&buf, 84, PERF_PAGE_READ_COUNT), Some(654_321), "filled just far enough");
+        assert_eq!(perf_info_u32(&buf, 83, PERF_PAGE_READ_COUNT), None);
     }
 }

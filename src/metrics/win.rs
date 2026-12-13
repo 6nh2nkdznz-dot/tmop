@@ -44,6 +44,7 @@ pub const SOURCES: Sources = Sources {
     hard_faults: Some(super::faults::FaultSource {
         label: "Hard faults",
         about: "A hard fault is a page a program needed that was no longer in memory, so Windows read it back from disk (the page file or the program's own files). Many at once mean memory is short. Counted as disk reads per second (one read can bring in several pages), the figure Performance Monitor shows as Memory\\Page Reads/sec.",
+        pages_read: Some("Pages Windows read back from disk per second to resolve hard faults (one disk read usually brings in several), the figure Performance Monitor shows as Memory\\Pages Input/sec."),
     }),
 };
 
@@ -102,11 +103,13 @@ fn query_performance_information() -> Option<(Vec<u8>, usize)> {
     Some((bytes, (filled as usize).min(len)))
 }
 
-/// The system's count of disk reads made to resolve hard faults since boot (`PageReadIoCount`):
-/// one syscall that copies a few hundred bytes, no PDH query, no elevation.
-fn page_read_ios() -> Option<u64> {
-    let (buf, len) = query_performance_information()?;
-    super::faults::perf_info_u32(&buf, len, super::faults::PERF_PAGE_READ_IO_COUNT).map(u64::from)
+/// The system's counts since boot of disk reads made to resolve hard faults (`PageReadIoCount`)
+/// and of the pages they brought in (`PageReadCount`): one syscall that copies a few hundred
+/// bytes, no PDH query, no elevation.
+fn page_reads() -> (Option<u64>, Option<u64>) {
+    let Some((buf, len)) = query_performance_information() else { return (None, None) };
+    let at = |offset| super::faults::perf_info_u32(&buf, len, offset).map(u64::from);
+    (at(super::faults::PERF_PAGE_READ_IO_COUNT), at(super::faults::PERF_PAGE_READ_COUNT))
 }
 
 /// A PDH query with named counters.
@@ -271,6 +274,8 @@ pub struct Collector {
     rapl_misses: u32,
     /// Disk reads for hard faults, for their rate.
     page_reads: super::faults::CounterRate,
+    /// The pages those reads brought in, for their rate.
+    pages_read: super::faults::CounterRate,
 }
 
 /// Samples without a package channel after which the energy meter is given up: more than one, so
@@ -623,6 +628,7 @@ impl Collector {
             rapl_seen: false,
             rapl_misses: 0,
             page_reads: Default::default(),
+            pages_read: Default::default(),
         }
     }
 
@@ -956,7 +962,9 @@ impl Collector {
         } else {
             snap.errors.push("GlobalMemoryStatusEx failed".into());
         }
-        snap.memory.hard_faults = self.page_reads.update(Instant::now(), page_read_ios()).map(|r| r as f32);
+        let ((ios, pages), now) = (page_reads(), Instant::now());
+        snap.memory.hard_faults = self.page_reads.update(now, ios).map(|r| r as f32);
+        snap.memory.pages_read = self.pages_read.update(now, pages).map(|r| r as f32);
     }
 
     fn network(&mut self, snap: &mut Snapshot) {
@@ -1145,9 +1153,9 @@ mod tests {
         let status = m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile) as f64;
         assert!((committed - status).abs() < status * 0.05, "committed {committed} vs {status}");
         let reads = faults::perf_info_u32(&buf, len, faults::PERF_PAGE_READ_IO_COUNT).unwrap();
-        let pages = faults::perf_info_u32(&buf, len, faults::PERF_PAGE_READ_IO_COUNT - 4).unwrap();
+        let pages = faults::perf_info_u32(&buf, len, faults::PERF_PAGE_READ_COUNT).unwrap();
         assert!(pages >= reads, "pages {pages} vs reads {reads}");
-        assert!(page_read_ios().is_some());
+        assert!(matches!(page_reads(), (Some(_), Some(_))));
     }
 
     #[test]

@@ -257,7 +257,7 @@ showing zeros.
 | Summary and Performance (CPU, memory, disk, network) | ✔ | ✔ (*Swap* instead of *Page file*) | ✔ (*Swap*; no committed memory) |
 | Disks separately or grouped (right-click the Disk card) | ✔ | ✔ | ✔ |
 | Disk used / total storage, disk firmware revision (*Performance*) | ✔ | ✔ | — |
-| Hard faults per second (*Performance → Memory*): pages read back from disk | ✔ (disk reads for hard faults, Performance Monitor's *Page Reads/sec*) | ✔ (major faults, `pgmajfault`) | ✔ as *Page-ins* (pages read in, `vm_stat`'s *Pageins*) |
+| Hard faults per second (*Performance → Memory*): pages read back from disk | ✔ (disk reads for hard faults, Performance Monitor's *Page Reads/sec*; beside it *Pages read*, the pages those reads brought in, *Pages Input/sec*) | ✔ (major faults, `pgmajfault`) | ✔ as *Page-ins* (pages read in, `vm_stat`'s *Pageins*) |
 | Memory speed (*Performance → Memory*, *System Info*) | ✔ | Only where normal users may read the DMI table (most systems: root only) | — |
 | Graphics card | ✔ with engines (3D, copy, video …) | AMD and NVIDIA (with NVIDIA's own driver), with engines where the driver reports them; Intel (i915 from Linux 5.19, xe from 6.11) with engines, counted from the programs TMOP may read (without root your own, where the desktop, browsers and games run; as root all of them) | Usage and memory, no engines |
 | Clock speeds | ✔ | ✔ | Intel Macs; none on Apple Silicon |
