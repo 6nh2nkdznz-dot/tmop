@@ -144,12 +144,17 @@ pub fn disk_deltas(prev: &[(u32, DiskCounters)], now: &[(u32, DiskCounters)]) ->
     let mut out = Vec::with_capacity(now.len());
     for (id, n) in now {
         let Some((_, p)) = prev.iter().find(|(pid, _)| pid == id) else { continue };
-        let span = n.query - p.query;
-        if span <= 0 {
+        // The counters come straight from the disk's driver: saturating, so a nonsense value can
+        // neither overflow (a panic in a debug build) nor wrap into a plausible one.
+        let span = n.query.saturating_sub(p.query);
+        // No time, or an idle counter that went back (the counters were reset, or the number now
+        // names another disk): nothing can be measured, so the disk is left out as on a first
+        // reading. Taken as no idle time, it read as 100 % active for one sample.
+        if span <= 0 || n.idle < p.idle {
             continue;
         }
         let secs = span as f64 / 1e7;
-        let idle = ((n.idle - p.idle) as f64 / span as f64).clamp(0.0, 1.0);
+        let idle = (n.idle.saturating_sub(p.idle) as f64 / span as f64).clamp(0.0, 1.0);
         out.push((*id, String::new(), ((1.0 - idle) * 100.0) as f32, n.read.saturating_sub(p.read) as f64 / secs, n.written.saturating_sub(p.written) as f64 / secs));
     }
     out
@@ -551,6 +556,20 @@ mod tests {
         // First reading, or a disk whose clock did not move: nothing to report.
         assert_eq!(group_disks(&disk_deltas(&[], &now)), None);
         assert_eq!(group_disks(&disk_deltas(&now, &now)), None);
+    }
+
+    /// Regression (review of #249): a disk whose idle counter went back (counters reset, or disk
+    /// number 1 now names a freshly attached disk) read as 100 % active for one sample. It is left
+    /// out now, as on a first reading; counters at the ends of their range do not overflow.
+    #[test]
+    fn a_disk_whose_idle_time_went_back_is_no_spike() {
+        let c = |read, written, idle, query| DiskCounters { read, written, idle, query };
+        let prev = [(0, c(0, 0, 0, 0)), (1, c(5_000, 5_000, 9_000_000_000, 100))];
+        let now = [(0, c(0, 0, 10_000_000, 10_000_000)), (1, c(10, 10, 4_000_000, 10_000_100))];
+        assert_eq!(disk_deltas(&prev, &now), [(0, String::new(), 0.0, 0.0, 0.0)]);
+        let edge = [(0, c(0, 0, i64::MIN, i64::MIN))];
+        assert_eq!(disk_deltas(&edge, &[(0, c(0, 0, i64::MAX, i64::MAX))]).len(), 1);
+        assert!(disk_deltas(&[(0, c(0, 0, i64::MAX, i64::MAX))], &edge).is_empty());
     }
 
     #[test]

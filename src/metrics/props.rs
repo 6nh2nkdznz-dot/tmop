@@ -20,17 +20,19 @@
 //!    counted before (new, or up again) and one whose counter went back add nothing, so its
 //!    traffic since boot can never show as one sample's burst.
 //! 6. Disks: a disk is only measured against its own earlier reading; one that is new adds
-//!    nothing. Throughput of the grouped view is the sum of the disks'.
+//!    nothing, and one whose idle time went back (Windows) is left out rather than read as
+//!    100 % active. Throughput of the grouped view is the sum of the disks'.
 //!
 //! **CPU percentages from tick counters**
 //! 7. Busy and kernel shares lie within 0-100 %, and the kernel share never exceeds the busy one.
-//! 8. No time passed, or any of the counters went back: no share at all (not 0 %, not 100 %).
+//! 8. No time passed, or any of the counters went back: no share at all (`None`, never a made-up
+//!    100 %). The collectors show such a sample as 0 %, as they always did for no time passed.
 //! 9. Where the counters are consistent, busy = (time - idle) / time and kernel = (kernel time -
 //!    idle) / time.
 //! 10. The share of all processors together lies between the least and the most busy processor:
 //!     a part is never busier than the whole allows, nor the whole busier than its busiest part.
 //! 11. Disk active time lies within 0-100 %; the grouped view's lies between its disks' least and
-//!     most active.
+//!     most active, and is their average where no disk is cut off at 100 %.
 //!
 //! **CPU package power from energy counters**
 //! 12. Watts are never negative, NaN or infinite, and never above 1000 W per package.
@@ -63,8 +65,7 @@
 //!
 //! **Inputs left out, and why** (each is noted at its generator): a monotonic clock does not run
 //! backwards and does not give NaN, so sample times and the hard-fault clock only move forward;
-//! sampling intervals are at least 1 ms; disk time counters stay far below `i64::MAX` (100 ns units
-//! since 1601 are about 2^57); one reading never lists the same CPU package twice (both readers
+//! sampling intervals are at least 1 ms; one reading never lists the same CPU package twice (both readers
 //! drop duplicates).
 //!
 //! Runs are deterministic: a fixed seed and a bounded number of cases ([`config`]). To search
@@ -253,19 +254,17 @@ proptest! {
     /// Rules 1, 3 and 6 for the disks of each backend.
     #[test]
     fn disk_rates_and_active_time_stay_in_range(
-        // Constrained: the 100 ns idle and query counters of `IOCTL_DISK_PERFORMANCE` count from
-        // 1601 (about 2^57 now); far below `i64::MAX`, where `n.idle - p.idle` would overflow.
-        // Byte counters stay below 2^56 (64 PiB moved since boot): macOS's `disk_rates` adds the
-        // disks' byte deltas in a u64, which several counters near 2^64 would overflow.
-        prev in prop::collection::btree_map(0..5u32, (0..1u64 << 56, 0..1u64 << 56, 0..1i64 << 60, 0..1i64 << 60), 0..5),
+        // Not constrained: the counters come from drivers, so any value at all, the ends of the
+        // range included (the subtraction and sums saturate).
+        prev in prop::collection::btree_map(0..5u32, (counter64(), counter64(), any::<i64>(), any::<i64>()), 0..5),
         moves in prop::collection::btree_map(0..6u32, (next_reading(), next_reading(), -50_000_000..50_000_000i64, -50_000_000..50_000_000i64), 0..6),
         adv in gap_ms(),
         same_disks in any::<bool>(),
     ) {
         let step = |c: u64, n: &Next| match n {
             Next::Missing => c,
-            Next::Add(d) | Next::Wrap32(d) => c + d,
-            Next::Any(v) => v >> 8,
+            Next::Add(d) | Next::Wrap32(d) => c.saturating_add(*d),
+            Next::Any(v) => *v,
         };
         // Windows: `disk_deltas` and `group_disks`.
         let c = |(read, written, idle, query): (u64, u64, i64, i64)| DiskCounters { read, written, idle, query };
@@ -274,12 +273,14 @@ proptest! {
             .iter()
             .map(|(id, (r, w, di, dq))| {
                 let b = prev.get(id).copied().unwrap_or((0, 0, 1 << 40, 1 << 40));
-                (*id, c((step(b.0, r), step(b.1, w), b.2 + di, b.3 + dq)))
+                (*id, c((step(b.0, r), step(b.1, w), b.2.saturating_add(*di), b.3.saturating_add(*dq))))
             })
             .collect();
         let each = disk_deltas(&p, &now);
         for d in &each {
             prop_assert!(prev.contains_key(&d.0) && moves.contains_key(&d.0), "rule 6: only disks read both times");
+            let (b, n) = (c(prev[&d.0]), now.iter().find(|n| n.0 == d.0).expect("read now").1);
+            prop_assert!(n.idle >= b.idle, "rule 3: an idle counter that went back measures nothing, not 100 %");
             prop_assert!((0.0..=100.0).contains(&d.2), "rule 11: {}", d.2);
             prop_assert!(d.3.is_finite() && d.3 >= 0.0 && d.4.is_finite() && d.4 >= 0.0, "rule 1");
         }
@@ -295,7 +296,11 @@ proptest! {
         let stat = |id: &u32, (r, w, io): (u64, u64, u64)| DiskStat { name: format!("sd{id}"), sectors_read: r >> 10, sectors_written: w >> 10, io_ms: io >> 30 };
         let lp: Vec<DiskStat> = prev.iter().map(|(id, v)| stat(id, (v.0, v.1, v.2 as u64))).collect();
         let lc: Vec<DiskStat> = if same_disks {
-            lp.iter().zip(moves.values().cycle()).map(|(d, (r, w, _, _))| DiskStat { sectors_read: step(d.sectors_read, r) >> 10, sectors_written: step(d.sectors_written, w) >> 10, ..d.clone() }).collect()
+            // The same disks, each moved on (or reset); busy time grows by up to about 3 s.
+            lp.iter()
+                .zip(moves.values().cycle())
+                .map(|(d, (r, w, di, _))| DiskStat { sectors_read: step(d.sectors_read, r) >> 10, sectors_written: step(d.sectors_written, w) >> 10, io_ms: d.io_ms + (di.unsigned_abs() >> 14), ..d.clone() })
+                .collect()
         } else {
             now.iter().map(|(id, n)| stat(id, (n.read, n.written, n.idle as u64))).collect()
         };
@@ -314,15 +319,49 @@ proptest! {
                 prop_assert_eq!((d.read_bps, d.write_bps, d.active_pct), (0.0, 0.0, 0.0), "rule 6: a new disk");
             }
         }
+        // Rule 11 between the two Linux views: over the same disks the total's active time lies
+        // between its disks' and is their average where none of them is cut off at 100 %.
+        if same_disks && adv > 0 && !drives.is_empty() {
+            let (lo, hi) = drives.iter().fold((f32::MAX, f32::MIN), |(lo, hi), d| (lo.min(d.active_pct), hi.max(d.active_pct)));
+            prop_assert!(total.active_pct >= lo - 1e-3 && total.active_pct <= hi + 1e-3, "rule 11: {} outside {lo}..{hi}", total.active_pct);
+            if hi < 100.0 {
+                let mean = drives.iter().map(|d| d.active_pct as f64).sum::<f64>() / drives.len() as f64;
+                prop_assert!(close(total.active_pct as f64, mean, 1e-4), "rule 11: {} vs the disks' average {mean}", total.active_pct);
+            }
+        }
         // macOS: `disk_rates` and `disk_drives` keyed by registry id.
         use super::mac_parse::{disk_drives as mac_drives, disk_rates, DiskCounters as MacCounters};
         let mc = |(r, w, busy): (u64, u64, u64)| MacCounters { read_bytes: r, write_bytes: w, busy_ns: busy };
         let mp: std::collections::HashMap<u64, MacCounters> = prev.iter().map(|(id, v)| (*id as u64, mc((v.0, v.1, v.2 as u64)))).collect();
-        let mn: std::collections::HashMap<u64, MacCounters> = now.iter().map(|(id, n)| (*id as u64, mc((n.read, n.written, n.idle.max(0) as u64)))).collect();
+        // Busy time moves on by up to about 3 s (more than a short interval holds, which each
+        // disk must cut off at 100 % on its own), or goes back.
+        let mn: std::collections::HashMap<u64, MacCounters> = now
+            .iter()
+            .zip(moves.values())
+            .map(|((id, n), (_, _, di, _))| {
+                let busy = mp.get(&(*id as u64)).map_or(0, |p| p.busy_ns);
+                (*id as u64, mc((n.read, n.written, if *di >= 0 { busy.saturating_add(*di as u64 * 64) } else { busy / 2 })))
+            })
+            .collect();
         let (active, read, write) = disk_rates(&mp, &mn, dt);
         prop_assert!((0.0..=100.0).contains(&active) && read.is_finite() && read >= 0.0 && write.is_finite() && write >= 0.0);
+        let mut measured = Vec::new();
         for d in mac_drives(&mp, &mn, dt) {
             prop_assert!((0.0..=100.0).contains(&d.active_pct) && d.read_bps.is_finite() && d.read_bps >= 0.0 && d.write_bps.is_finite() && d.write_bps >= 0.0);
+            if mp.contains_key(&d.id.parse::<u64>().expect("a registry id")) {
+                measured.push(d);
+            }
+        }
+        // Rules 6 and 11 between the two macOS views: the grouped active time is the average of
+        // the disks measured, each cut off at 100 % on its own, and the rates are their sum.
+        let mean = if measured.is_empty() { 0.0 } else { measured.iter().map(|d| d.active_pct as f64).sum::<f64>() / measured.len() as f64 };
+        prop_assert!(close(active as f64, mean, 1e-4), "rule 11: {active} vs the disks' average {mean}");
+        // (Unless the bytes of one interval pass u64::MAX, where the sum saturates.)
+        let secs = dt.as_secs_f64().max(1e-3);
+        for (got, each) in [(read, measured.iter().map(|d| d.read_bps).sum::<f64>()), (write, measured.iter().map(|d| d.write_bps).sum())] {
+            if each * secs < u64::MAX as f64 {
+                prop_assert!(close(got, each, 1e-9), "rule 6: {got} vs the disks' sum {each}");
+            }
         }
     }
 }
