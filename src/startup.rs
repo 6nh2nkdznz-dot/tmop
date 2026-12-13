@@ -57,30 +57,80 @@ pub fn is_software_renderer(renderer: &str) -> bool {
     ["llvmpipe", "softpipe", "swrast", "swiftshader", "basic render driver"].iter().any(|k| r.contains(k))
 }
 
-/// The OpenGL hint, when `error` looks like the window's OpenGL context failed. On Windows x64
-/// it points to the server package, unless this is it.
+/// Where TMOP runs, as far as the OpenGL hint is concerned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)] // each build makes only its own variant; the tests use all of them
+enum Platform {
+    /// `server_package`: offer the server package (Windows x64, and this is not it already).
+    Windows { server_package: bool },
+    /// `wayland`: a Wayland session, where winit opens a Wayland window.
+    Linux { wayland: bool },
+    /// macOS and the rest: no hint.
+    Other,
+}
+
+impl Platform {
+    #[cfg(windows)]
+    fn current() -> Self {
+        Platform::Windows { server_package: cfg!(target_arch = "x86_64") && !mesa_beside_exe() }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current() -> Self {
+        Platform::Linux { wayland: crate::platform::is_wayland() }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn current() -> Self {
+        Platform::Other
+    }
+}
+
+/// The OpenGL hint, when `error` looks like the window's OpenGL context or surface failed.
 fn opengl_hint(error: &str) -> Option<String> {
+    hint_for(error, Platform::current())
+}
+
+fn hint_for(error: &str, platform: Platform) -> Option<String> {
     let e = error.to_ascii_lowercase();
     if !["opengl", "glutin", "wgl", "glsl", "shader", "gl context", "pixel format", "egui_glow"].iter().any(|k| e.contains(k)) {
         return None;
     }
-    let mut hint = String::from("TMOP draws its window with OpenGL 2.0 or newer. Without a graphics driver (for example a server without a graphics card, or a virtual machine with the Microsoft Basic Display Adapter), Windows offers only OpenGL 1.1.");
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    if !mesa_beside_exe() {
-        hint.push_str(&format!(
-            "\n\nUse the server package of TMOP instead. It brings its own OpenGL that draws on the CPU, so it also works without a graphics driver:\nhttps://github.com/{}/releases/latest/download/{SERVER_ASSET}\n\nOr install the graphics driver, or turn on GPU acceleration for the virtual machine.",
-            crate::engine::RELEASE_REPO
-        ));
-        return Some(hint);
+    match platform {
+        // Without a graphics driver Windows offers only OpenGL 1.1, the usual cause there (#46).
+        Platform::Windows { server_package } => {
+            let mut hint = String::from("TMOP draws its window with OpenGL 2.0 or newer. Without a graphics driver (for example a server without a graphics card, or a virtual machine with the Microsoft Basic Display Adapter), Windows offers only OpenGL 1.1.");
+            if server_package {
+                hint.push_str(&format!(
+                    "\n\nUse the server package of TMOP instead. It brings its own OpenGL that draws on the CPU, so it also works without a graphics driver:\nhttps://github.com/{}/releases/latest/download/{SERVER_ASSET}\n\nOr install the graphics driver, or turn on GPU acceleration for the virtual machine.",
+                    crate::engine::RELEASE_REPO
+                ));
+            } else {
+                hint.push_str(" Install the graphics driver, or turn on GPU acceleration for the virtual machine, and start TMOP again.");
+            }
+            Some(hint)
+        }
+        // Mesa draws on the CPU where there is no driver, so here it is a missing library or a
+        // driver without EGL for Wayland more likely than an OpenGL version.
+        Platform::Linux { wayland } => {
+            let mut hint = String::from("TMOP could not set up OpenGL for its window (it uses EGL, or GLX on X11). Check that the OpenGL libraries of your graphics driver are installed: libEGL.so.1 and libGL.so.1, and on Wayland libwayland-egl.so.1.");
+            if wayland {
+                hint.push_str("\n\nTo use X11 through XWayland instead of Wayland, start TMOP with WAYLAND_DISPLAY empty, for example: WAYLAND_DISPLAY= tmop");
+            }
+            Some(hint)
+        }
+        Platform::Other => None,
     }
-    hint.push_str(" Install the graphics driver, or turn on GPU acceleration for the virtual machine, and start TMOP again.");
-    Some(hint)
 }
 
 /// The message for a failure: what went wrong, the OpenGL hint if it applies, and the log file.
 pub fn message(error: &str) -> String {
+    message_for(error, opengl_hint(error))
+}
+
+fn message_for(error: &str, hint: Option<String>) -> String {
     let mut m = format!("TMOP could not start.\n\n{error}");
-    if let Some(h) = opengl_hint(error) {
+    if let Some(h) = hint {
         m.push_str("\n\n");
         m.push_str(&h);
     }
@@ -169,11 +219,45 @@ mod tests {
 
     #[test]
     fn opengl_failures_get_the_driver_hint() {
-        assert!(message("Glutin error: Could not create OpenGL context").contains("OpenGL 2.0 or newer"));
+        assert!(message("Glutin error: Could not create OpenGL context").starts_with("TMOP could not start.\n\nGlutin error"));
+        #[cfg(any(windows, target_os = "linux"))]
         assert!(message("egui_glow requires a GLSL version of at least 1.20").contains("graphics driver"));
         #[cfg(all(windows, target_arch = "x86_64"))]
         assert!(message("Could not create OpenGL context").contains(SERVER_ASSET));
         let other = message("Settings folder is not writable");
         assert!(other.starts_with("TMOP could not start.") && !other.contains("OpenGL") && other.contains("startup-error.log"));
+    }
+
+    const WAYLAND_224: &str = "glutin error: provided native window is not supported";
+    const X11_224: &str = "glutin error: [3005] argument does not name a valid config";
+
+    #[test]
+    fn windows_gets_the_opengl_1_1_hint() {
+        let with_server = hint_for("Glutin error: Could not create OpenGL context", Platform::Windows { server_package: true }).unwrap();
+        assert!(with_server.contains("OpenGL 1.1") && with_server.contains(SERVER_ASSET));
+        let plain = hint_for("Glutin error: Could not create OpenGL context", Platform::Windows { server_package: false }).unwrap();
+        assert!(plain.contains("OpenGL 1.1") && !plain.contains(SERVER_ASSET) && plain.contains("graphics driver"));
+        assert_eq!(hint_for("Settings folder is not writable", Platform::Windows { server_package: true }), None);
+    }
+
+    /// #224: on Linux the Windows text (OpenGL 1.1, Basic Display Adapter) was shown.
+    #[test]
+    fn linux_never_gets_the_windows_hint() {
+        for error in [WAYLAND_224, X11_224, "egui_glow requires a GLSL version of at least 1.20"] {
+            for wayland in [false, true] {
+                let hint = hint_for(error, Platform::Linux { wayland }).unwrap();
+                assert!(!hint.contains("OpenGL 1.1") && !hint.contains("Windows") && !hint.contains("Basic Display") && !hint.contains(SERVER_ASSET), "{hint}");
+                assert!(hint.contains("libEGL.so.1"), "{hint}");
+                assert_eq!(hint.contains("WAYLAND_DISPLAY= "), wayland, "{hint}");
+            }
+        }
+        assert_eq!(hint_for("Settings folder is not writable", Platform::Linux { wayland: true }), None);
+    }
+
+    #[test]
+    fn other_systems_get_no_hint() {
+        assert_eq!(hint_for(WAYLAND_224, Platform::Other), None);
+        let m = message_for(WAYLAND_224, None);
+        assert!(m.starts_with("TMOP could not start.\n\nglutin error") && !m.contains("OpenGL 1.1") && m.contains("startup-error.log"));
     }
 }
