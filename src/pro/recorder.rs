@@ -25,14 +25,18 @@ pub struct Record {
     /// CPU busy and kernel share (%); `None`, an empty cell, for a sample without a share (#243).
     pub cpu: Option<f32>,
     pub kernel: Option<f32>,
-    pub clock_mhz: u32,
+    /// The current clock (MHz); `None`, an empty cell, without a live one (#243, rule 38). Never
+    /// the base clock. In files written before, 0 (which no running CPU reads) loads as none.
+    pub clock_mhz: Option<u32>,
     pub mem_pct: f32,
     pub mem_used: u64,
-    pub disk_pct: f32,
-    pub disk_read: f64,
-    pub disk_write: f64,
-    pub net_rx: f64,
-    pub net_tx: f64,
+    /// Disk active time (%) and rates, network rates (B/s); `None`, an empty cell, for a sample
+    /// without a reading (#243, rule 39).
+    pub disk_pct: Option<f32>,
+    pub disk_read: Option<f64>,
+    pub disk_write: Option<f64>,
+    pub net_rx: Option<f64>,
+    pub net_tx: Option<f64>,
     pub gpu: f32,
     pub temp_c: Option<f32>,
     pub processes: usize,
@@ -63,6 +67,16 @@ impl Record {
         Reading::measured(self.kernel)
     }
 
+    /// The current clock: measured, as [`crate::metrics::CpuSample::clock`].
+    pub fn clock_reading(&self) -> Reading<u32> {
+        Reading::measured(self.clock_mhz.filter(|m| *m > 0))
+    }
+
+    /// Disk active time: measured, as [`crate::metrics::DiskSample::active`].
+    pub fn disk_reading(&self) -> Reading<f32> {
+        Reading::measured(self.disk_pct)
+    }
+
     pub fn from_snapshot(s: &Snapshot, rows: &[ProcessRow]) -> Self {
         let mut top: Vec<&ProcessRow> = rows.iter().filter(|r| r.pid != 0).collect();
         top.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
@@ -71,14 +85,14 @@ impl Record {
             time: super::display_stamp(),
             cpu: s.cpu.total().value(),
             kernel: s.cpu.kernel().value(),
-            clock_mhz: s.cpu.current_mhz.unwrap_or(0),
+            clock_mhz: s.cpu.clock().value(),
             mem_pct: s.memory.used_pct,
             mem_used: s.memory.total.saturating_sub(s.memory.available),
-            disk_pct: s.disk.active_pct,
-            disk_read: s.disk.read_bps,
-            disk_write: s.disk.write_bps,
-            net_rx: s.network.rx_bps,
-            net_tx: s.network.tx_bps,
+            disk_pct: s.disk.active().value(),
+            disk_read: s.disk.read().value(),
+            disk_write: s.disk.write().value(),
+            net_rx: s.network.rx().value(),
+            net_tx: s.network.tx().value(),
             gpu: s.gpu.utilization_pct,
             temp_c: s.thermal.max_c(),
             hard_faults: s.memory.hard_faults,
@@ -91,18 +105,18 @@ impl Record {
 
     pub fn to_csv(&self) -> String {
         format!(
-            "{},{},{},{},{:.2},{},{:.2},{:.0},{:.0},{:.0},{:.0},{:.2},{},{},{},{},{:.2},{},{},{}",
+            "{},{},{},{},{:.2},{},{},{},{},{},{},{:.2},{},{},{},{},{:.2},{},{},{}",
             self.time,
             self.cpu_reading().cell(|v| format!("{v:.2}")),
             self.kernel_reading().cell(|v| format!("{v:.2}")),
-            self.clock_mhz,
+            self.clock_reading().cell(|m| m.to_string()),
             self.mem_pct,
             self.mem_used,
-            self.disk_pct,
-            self.disk_read,
-            self.disk_write,
-            self.net_rx,
-            self.net_tx,
+            self.disk_reading().cell(|v| format!("{v:.2}")),
+            rate_cell(self.disk_read),
+            rate_cell(self.disk_write),
+            rate_cell(self.net_rx),
+            rate_cell(self.net_tx),
             self.gpu,
             self.temp_c.map(|t| format!("{t:.1}")).unwrap_or_default(),
             self.processes,
@@ -128,14 +142,17 @@ impl Record {
             // An empty cell is no reading (#243); older files always have a number here.
             cpu: parse_cell(f[1])?,
             kernel: parse_cell(f[2])?,
-            clock_mhz: f[3].parse().unwrap_or(0),
+            // Empty is no reading (#243). These cells never dropped a row and do not now: one
+            // that is not a number is no reading as well. A clock of 0 (files written before #243
+            // for a system without clocks) is none, as no running CPU reads 0 MHz.
+            clock_mhz: parse_cell::<u32>(f[3]).flatten().filter(|m| *m > 0),
             mem_pct: f[4].parse().ok()?,
             mem_used: f[5].parse().unwrap_or(0),
-            disk_pct: f[6].parse().unwrap_or(0.0),
-            disk_read: f[7].parse().unwrap_or(0.0),
-            disk_write: f[8].parse().unwrap_or(0.0),
-            net_rx: f[9].parse().unwrap_or(0.0),
-            net_tx: f[10].parse().unwrap_or(0.0),
+            disk_pct: parse_cell(f[6]).flatten(),
+            disk_read: parse_cell(f[7]).flatten(),
+            disk_write: parse_cell(f[8]).flatten(),
+            net_rx: parse_cell(f[9]).flatten(),
+            net_tx: parse_cell(f[10]).flatten(),
             gpu: f[11].parse().unwrap_or(0.0),
             temp_c: f[12].parse().ok(),
             processes: f[13].parse().unwrap_or(0),
@@ -147,6 +164,11 @@ impl Record {
             cpu_power_w: f.get(19).and_then(|s| s.trim().parse().ok()),
         })
     }
+}
+
+/// A rate's cell: whole bytes per second, empty for no reading.
+fn rate_cell(v: Option<f64>) -> String {
+    Reading::measured(v).cell(|v| format!("{v:.0}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -477,18 +499,70 @@ mod tests {
         assert_eq!(Record::from_csv(&garbage), None);
     }
 
+    /// A sample with only a base clock and without disk and network readings (rules 38 and 39)
+    /// is recorded as empty cells and loads as no reading, never as 0.
+    #[test]
+    fn no_clock_disk_or_network_reading_is_an_empty_cell() {
+        let mut s = snap(1, 10.0);
+        s.cpu.base_mhz = Some(3400);
+        let r = Record::from_snapshot(&s, &[]);
+        assert_eq!((r.clock_mhz, r.disk_pct, r.disk_read, r.disk_write, r.net_rx, r.net_tx), (None, None, None, None, None, None));
+        let line = r.to_csv();
+        let cells: Vec<&str> = line.split(',').collect();
+        assert_eq!(&cells[3..4], [""], "the base clock is not the current clock: {line}");
+        assert_eq!(&cells[6..11], ["", "", "", "", ""], "{line}");
+        let back = Record::from_csv(&line).expect("loads");
+        assert_eq!((back.clock_mhz, back.disk_pct, back.net_rx), (None, None, None));
+        assert_eq!(back.mem_pct, 60.0);
+        // With readings: the cells as before (#243 changed nothing there).
+        s.cpu.current_mhz = Some(4812);
+        s.disk = crate::metrics::DiskSample { active_pct: Some(3.25), read_bps: Some(1024.0), write_bps: Some(0.0), ..Default::default() };
+        s.network.rx_bps = Some(0.0);
+        s.network.tx_bps = Some(512.4);
+        let line = Record::from_snapshot(&s, &[]).to_csv();
+        assert_eq!(line.split(',').skip(3).take(8).collect::<Vec<_>>(), ["4812", "60.00", "600", "3.25", "1024", "0", "0", "512"], "{line}");
+    }
+
+    /// Files written before #243 always hold a number in these columns. A clock of 0 was written
+    /// for a sample without one and no running CPU reads 0 MHz: it loads as no reading. A rate
+    /// or active time of 0 can be real and loads as 0.
+    #[test]
+    fn an_old_row_with_a_zero_clock_has_no_clock() {
+        let old = "2026-10-15 10:00:00,12.50,3.00,0,55.00,1000,0.00,0,0,0,0,0.00,,120,a 1.0%";
+        let r = Record::from_csv(old).expect("an old row loads");
+        assert_eq!(r.clock_mhz, None);
+        assert_eq!((r.disk_pct, r.disk_read, r.net_rx, r.net_tx), (Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
+        // A cell that is not a number in these columns never dropped a row and does not now.
+        let odd = old.replacen(",0,55.00,1000,0.00,", ",x,55.00,1000,y,", 1);
+        assert_eq!(Record::from_csv(&odd).map(|r| (r.clock_mhz, r.disk_pct)), Some((None, None)));
+    }
+
     proptest::proptest! {
         #![proptest_config(crate::metrics::props::config(256))]
 
-        /// Rule 36 for a Flight Recorder row: whether each CPU share was there survives the file.
+        /// Rule 36 for a Flight Recorder row: whether each CPU share, the clock and each disk and
+        /// network figure was there survives the file.
         #[test]
-        fn a_row_keeps_whether_the_cpu_shares_were_there(cpu in proptest::option::of(0.0..100.0f32), kernel in proptest::option::of(0.0..100.0f32)) {
-            let r = Record { time: "2026-12-13 10:00:00".into(), cpu, kernel, ..Default::default() };
+        fn a_row_keeps_whether_each_reading_was_there(
+            cpu in proptest::option::of(0.0..100.0f32),
+            kernel in proptest::option::of(0.0..100.0f32),
+            disk in proptest::option::of(0.0..100.0f32),
+            clock in proptest::option::of(1..10_000u32),
+            rates in proptest::collection::vec(proptest::option::of(0.0..1e10f64), 4),
+        ) {
+            let r = Record { time: "2026-12-13 10:00:00".into(), cpu, kernel, clock_mhz: clock, disk_pct: disk, disk_read: rates[0], disk_write: rates[1], net_rx: rates[2], net_tx: rates[3], ..Default::default() };
             let back = Record::from_csv(&r.to_csv()).expect("a row TMOP wrote loads");
-            for (was, is) in [(cpu, back.cpu), (kernel, back.kernel)] {
+            for (was, is) in [(cpu, back.cpu), (kernel, back.kernel), (disk, back.disk_pct)] {
                 proptest::prop_assert_eq!(was.is_some(), is.is_some());
                 if let (Some(a), Some(b)) = (was, is) {
                     proptest::prop_assert!((a - b).abs() <= 0.005 + a * f32::EPSILON * 4.0, "{a} came back as {b}");
+                }
+            }
+            proptest::prop_assert_eq!(back.clock_mhz, clock, "rule 38: no current clock stays none");
+            for (was, is) in rates.iter().zip([back.disk_read, back.disk_write, back.net_rx, back.net_tx]) {
+                proptest::prop_assert_eq!(was.is_some(), is.is_some(), "rule 39: no rate stays none");
+                if let (Some(a), Some(b)) = (was, is) {
+                    proptest::prop_assert!((a - b).abs() <= 0.5 + a * f64::EPSILON * 4.0, "{a} came back as {b}");
                 }
             }
         }

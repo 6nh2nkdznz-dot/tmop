@@ -397,12 +397,12 @@ proptest! {
     fn a_rate_prints_as_its_graph_draws_it(bps in prop_oneof![2 => 0.0..2048.0f64, 2 => 0.0..1e10f64, 3 => half_step()]) {
         let mut h = History::new(8);
         let mut snap = Snapshot::default();
-        snap.network.rx_bps = bps;
+        snap.network.rx_bps = Some(bps);
         // As the sampler publishes it.
         snap.round_rates_as_stored();
         h.push(&snap);
         let drawn = current(&h.net_rx.values).expect("a reading");
-        prop_assert_eq!(crate::process::format_rate(snap.network.rx_bps), crate::process::format_rate(drawn as f64));
+        prop_assert_eq!(snap.network.rx().text(crate::process::format_rate), crate::process::format_rate(drawn as f64));
     }
 }
 
@@ -518,8 +518,10 @@ fn the_whole_chain_gives_the_expected_points_and_text() {
     assert!(cpu[0].is_nan(), "{cpu:?}");
     assert_eq!(cpu[1..], [25.0, 50.0, 10.0, 100.0, 0.0, 75.0, 40.0]);
     let net: Vec<f32> = hist.net_rx.values.iter().copied().collect();
-    // Bytes over 0.125 s, and over the 1 s of the pause.
-    assert_eq!(net, [0.0, 1_024_000.0, 204_800.0, 512.0, 1_000_000.0, 0.0, 102_400.0, 1024.0]);
+    // Bytes over 0.125 s, and over the 1 s of the pause. The first sample has no rate: a gap,
+    // not 0 (#243, rule 39).
+    assert!(net[0].is_nan(), "{net:?}");
+    assert_eq!(net[1..], [1_024_000.0, 204_800.0, 512.0, 1_000_000.0, 0.0, 102_400.0, 1024.0]);
 
     // The points: 400 x 100 px, 10 px per update, uncompressed, still.
     let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(400.0, 100.0));
@@ -543,15 +545,15 @@ fn the_whole_chain_gives_the_expected_points_and_text() {
         points(&mut t, &hist.net_rx.values, top),
         vec![
             (vec![(370.0, 100.0 - 100.0 * 1_000_000.0 / 1_024_000.0), (380.0, 100.0), (390.0, 90.0), (400.0, 99.9)], true),
-            (vec![(260.0, 100.0), (270.0, 0.0), (280.0, 80.0), (290.0, 99.95)], false),
+            (vec![(270.0, 0.0), (280.0, 80.0), (290.0, 99.95)], false),
         ],
-        "network: by time, broken at the pause"
+        "network: by time, broken at the pause, no point for the first sample"
     );
 
     // The text: what the cards print from the snapshot is the newest drawn sample's text.
     assert_eq!(snap.cpu.total().text(crate::metrics::reading::pct0), "40%");
     assert_eq!(format!("{:.0}%", current(&hist.cpu.values).expect("a reading")), "40%");
-    assert_eq!(format_rate(snap.network.rx_bps), "1.0 KB/s");
+    assert_eq!(snap.network.rx().text(format_rate), "1.0 KB/s");
     assert_eq!(format_rate(current(&hist.net_rx.values).expect("a reading") as f64), "1.0 KB/s");
     // The pointer at x = 372 reads the first sample after the pause, 1.375 s in.
     let hv = hover(&at, 8, 372.0).expect("a sample");

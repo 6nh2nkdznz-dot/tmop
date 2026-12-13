@@ -100,15 +100,19 @@ snapshot holds a value that can be missing as an `Option`, never as 0; whether a
 measured or estimated is fixed per field, in its accessor (`CpuSample::total`, ...), which wraps
 it in a `Reading` (`src/metrics/reading.rs`). That type is the one way from such a field to text
 ("—" for no reading, " (est.)" after an estimate), to `--dump` ("n/a"), to a CSV cell (empty) and
-to a graph value (NaN, which the graphs never draw). The CPU shares are the first values that go
-this way; the others follow in later steps.
+to a graph value (NaN, which the graphs never draw). The CPU shares, the current CPU clock and
+the disk and network figures go this way; the others follow in later steps.
 
 Rules 33-37, written out at the top of `reading.rs`, continue the numbered list: no reading is
 never shown as a number, a value shows as itself, an estimate always carries its mark, a CSV
 cell (and a Flight Recorder row) reads back as written, and an alert takes no input from no
 reading and fires only on a stretch its values stand for (no more than three samples in a row
-without one). They are checked with generated inputs in `reading.rs`, `src/pro/recorder.rs` and
-`src/alerts.rs`.
+without one). Rules 38-41 add: the base clock is never shown as the current clock (it has its
+own label, "Base speed"); a rate needs two readings, so the first sample, unreadable counters or
+a disk that is gone give no reading, never 0; network utilisation exists only with a known link
+speed; and the health verdict speaks only of the readings it has. They are checked with generated
+inputs in `reading.rs`, `src/metrics/props.rs`, `src/ui/mod.rs`, `src/ui/health.rs`,
+`src/pro/recorder.rs` and `src/alerts.rs`.
 
 `TMOP --dump` is written by a pure function of one sample (`src/dump.rs`). Its golden tests print
 a fixed sample with measured values, an estimate and values without a reading, and compare the

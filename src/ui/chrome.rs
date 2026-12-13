@@ -78,8 +78,10 @@ impl App {
             let pin_rect = self.caps.window_levels.then(|| button(right - 128.0));
             right -= if pin_rect.is_some() { 128.0 } else { 84.0 } + 14.0;
             let mut readouts: Vec<(&str, String)> = vec![("CPU", self.smooth.cpu_share().text(pct0)), ("RAM", format!("{:.0}%", self.smooth.memory))];
-            if snap.disk_known() {
-                readouts.push(("DISK", format!("{:.0}%", self.smooth.disk)));
+            // A disk without a reading this sample (the first one, a failed read) keeps its place
+            // with a dash (#243), so the header does not jump.
+            if snap.disk_known() || !snap.disk.drives.is_empty() {
+                readouts.push(("DISK", self.smooth.disk_share().text(pct0)));
             }
             if snap.gpu.available {
                 readouts.push(("GPU", format!("{:.0}%", self.smooth.gpu)));

@@ -28,12 +28,31 @@
 //!     the value.
 //! 35. An estimate always carries [`ESTIMATE_MARK`] in text; a measurement never does.
 //! 36. A CSV cell reads back as written: no reading stays none, a value comes back within the
-//!     rounding of its format; a Flight Recorder row keeps whether each CPU share was there, and
-//!     rows written before #243 (always a number) still load.
+//!     rounding of its format; a Flight Recorder row keeps whether each CPU share, the current
+//!     clock and each disk and network figure was there, and rows written before #243 (always a
+//!     number) still load, a clock of 0 in them as no reading (no running CPU reads 0 MHz).
 //! 37. An alert takes no input from no reading: such samples alone never fire or re-arm it, and
 //!     leaving up to [`crate::alerts::MAX_MISSING`] of them in a row out of any sequence changes
 //!     none of its events. More in a row break a stretch above the limit, so an alert fires only
 //!     on a stretch its values stand for, never on a few values far apart.
+//! 38. The base clock is never shown, drawn, recorded or printed as the current clock. The current
+//!     clock is a live reading or no reading (Windows without its performance counters, macOS,
+//!     Linux without cpufreq); a base or nominal clock is its own fact under its own label
+//!     ("Base speed", "Base 3.40 GHz"), never the value of the current one. Checked in
+//!     [`crate::metrics`], [`crate::ui`] (`speed_text`), [`crate::pro::recorder`] and
+//!     [`crate::dump`].
+//! 39. A rate needs two readings of the same counters. The first sample, two readings without
+//!     time between them, a sample in which no disk or interface was read both times and a sample
+//!     whose counters could not be read give no reading (never 0) for disk and network, as for the
+//!     CPU and hard faults; a disk that is gone is no reading in its history. A disk or interface
+//!     read both times that moved nothing is 0. Checked in [`super::props`] and [`crate::metrics`].
+//! 40. Network utilisation exists only with a known link speed and both rates: an unknown link
+//!     speed is no reading (never "0 b/s") and gives no utilisation (never 0 %). Checked in
+//!     [`super::props`].
+//! 41. The health verdict speaks only of the inputs it has: a resource without a reading has no
+//!     level, and when one is missing the verdict that nothing is under pressure names what it
+//!     covers ("Memory and CPU look good.") instead of "Everything looks good.", and says which
+//!     reading is missing. Checked in [`crate::ui::health`].
 
 use std::fmt;
 
@@ -148,6 +167,11 @@ impl<T: Value> Reading<T> {
 /// A percentage as the UI writes it: whole percent ("42%").
 pub fn pct0(v: f32) -> String {
     format!("{v:.0}%")
+}
+
+/// A clock as the UI writes it, from MHz: "4.81 GHz".
+pub fn ghz(mhz: u32) -> String {
+    format!("{:.2} GHz", mhz as f32 / 1000.0)
 }
 
 impl<T: Value + fmt::Display> fmt::Display for Reading<T> {

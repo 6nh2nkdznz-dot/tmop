@@ -78,12 +78,12 @@ impl App {
         }
         // Throughput draws its own value, mono sub line and a trend of download plus upload.
         let r = rects[4];
-        let rate = format_rate(net.rx_bps + net.tx_bps);
+        let rate = net.total().text(format_rate);
         let rate_w = widgets::text_width(&p, &rate, theme::light(24.0));
         // The trend takes what the value leaves (none when that is too little to read).
         let spark_w = (r.width() - 40.0 - rate_w).clamp(0.0, 110.0);
         widgets::text_fit(&p, pos2(r.left() + 16.0, r.top() + 31.0), Align2::LEFT_TOP, &rate, theme::light(24.0), pal.text, r.width() - 32.0 - if spark_w >= 30.0 { spark_w + 8.0 } else { 0.0 });
-        widgets::text_fit(&p, pos2(r.left() + 16.0, r.top() + 62.0), Align2::LEFT_TOP, &format!("\u{2193}{} \u{2191}{}", format_rate(net.rx_bps), format_rate(net.tx_bps)), theme::mono(11.0), pal.text_faint, r.width() - 32.0);
+        widgets::text_fit(&p, pos2(r.left() + 16.0, r.top() + 62.0), Align2::LEFT_TOP, &format!("\u{2193}{} \u{2191}{}", net.rx().text(format_rate), net.tx().text(format_rate)), theme::mono(11.0), pal.text_faint, r.width() - 32.0);
         let mut trend = Series::new(fd.hist.net_rx.capacity.max(2));
         for (rx, tx) in fd.hist.net_rx.values.iter().zip(&fd.hist.net_tx.values) {
             trend.push(rx + tx);

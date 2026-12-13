@@ -338,7 +338,7 @@ impl App {
                 }
                 s
             };
-            let (cpu, mem, disk, gpu) = (series(&|r| r.cpu_reading().graph()), series(&|r| r.mem_pct), series(&|r| r.disk_pct), series(&|r| r.gpu));
+            let (cpu, mem, disk, gpu) = (series(&|r| r.cpu_reading().graph()), series(&|r| r.mem_pct), series(&|r| r.disk_reading().graph()), series(&|r| r.gpu));
             let smooth = self.settings.graphs.smooth_curves;
             // TODO(#242): the records are placed one step apart. The ring and the recorded files
             // keep a wall-clock time to the second only, so samples taken faster than once a second
@@ -382,7 +382,7 @@ impl App {
             }
             let r = records[hovered.map(|h| h.1).unwrap_or(n - 1)];
             let top = r.top.split('|').next().unwrap_or("");
-            let mut text = format!("{} \u{b7} CPU {} \u{b7} RAM {:.0}% \u{b7} Disk {:.0}% \u{b7} GPU {:.0}%", clock_of(&r.time), r.cpu_reading().text(pct0), r.mem_pct, r.disk_pct, r.gpu);
+            let mut text = format!("{} \u{b7} CPU {} \u{b7} RAM {:.0}% \u{b7} Disk {} \u{b7} GPU {:.0}%", clock_of(&r.time), r.cpu_reading().text(pct0), r.mem_pct, r.disk_reading().text(pct0), r.gpu);
             if !top.is_empty() {
                 text.push_str(&format!(" \u{b7} {top}"));
             }

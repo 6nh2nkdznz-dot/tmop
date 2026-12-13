@@ -747,9 +747,8 @@ impl Collector {
         self.network(&mut snap);
         let mut gpu_by_pid = HashMap::new();
         let mut gpu_counters = None;
-        // Windows always shows the disk readouts (0% when PDH or its PhysicalDisk counter is
-        // missing), as before 0.6; the PDH error below says why they stay at zero.
-        snap.disk.available = true;
+        // The disk figures are there only when PDH or the disks' own counters gave them this
+        // sample: otherwise no reading, never 0 (#243, rule 39). The PDH error below says why.
         let mut pdh_disk = None;
         let mut pdh_disks_each = Vec::new();
         if let Some(pdh) = &self.pdh {
@@ -783,19 +782,19 @@ impl Collector {
             snap.cpu.perf_pct = pdh.value("cpu_perf_total");
             snap.cpu.pdh_freq_mhz = pdh.value("cpu_freq").filter(|f| *f > 0.0).map(|f| f.round() as u32);
             let base = clock_base(self.reg_mhz, snap.cpu.pdh_freq_mhz, snap.cpu.mhz_limit, snap.cpu.max_mhz);
+            // The only live clock: without it there is no current clock at all (#243, rule 38).
             if let Some(mhz) = clock_mhz(base, snap.cpu.perf_pct) {
                 snap.cpu.current_mhz = Some(mhz);
-                snap.cpu.clock_live = true;
-                if let Some(cores) = base.and_then(|b| per_core_perf_mhz(&pdh.array("cpu_perf"), b, snap.cpu.per_core_mhz.len())) {
+                if let Some(cores) = base.and_then(|b| per_core_perf_mhz(&pdh.array("cpu_perf"), b, snap.cpu.logical_count)) {
                     snap.cpu.per_core_mhz = cores;
                 }
             }
         }
         let (disk, each) = self.disk(pdh_disk, pdh_disks_each);
         if let Some((active, read, write)) = disk {
-            snap.disk.active_pct = active;
-            snap.disk.read_bps = read;
-            snap.disk.write_bps = write;
+            snap.disk.active_pct = Some(active);
+            snap.disk.read_bps = Some(read);
+            snap.disk.write_bps = Some(write);
         }
         self.disk_models.refresh(&each);
         self.disk_spaces.refresh(&each);
@@ -808,10 +807,6 @@ impl Collector {
         }
         snap.cpu.base_mhz = clock_base(self.reg_mhz, snap.cpu.pdh_freq_mhz, snap.cpu.mhz_limit, snap.cpu.max_mhz);
         snap.cpu.boost_mhz = snap.cpu.max_mhz.filter(|m| snap.cpu.base_mhz.is_some_and(|b| *m > b));
-        if !snap.cpu.clock_live {
-            // No live counter: report the static base clock instead of pretending.
-            snap.cpu.current_mhz = snap.cpu.base_mhz.or(snap.cpu.current_mhz);
-        }
         self.thermal(&mut snap);
         self.cpu_power(&mut snap);
         if let Some((engines, gpu_mem, gpu_shared)) = gpu_counters {
@@ -860,7 +855,8 @@ impl Collector {
             snap.cpu.per_core_kernel_pct = shares.iter().map(|s| s.map(|s| s.1)).collect();
             self.prev_cores = cores;
         }
-        // Clock speed.
+        // The clock limits. Its `CurrentMhz` stays at the base clock, so it is no current clock
+        // (#243, rule 38); that comes from the performance counter in `collect`.
         let mut ppi = vec![ProcessorPowerInformation::default(); self.logical];
         let st = unsafe {
             CallNtPowerInformation(
@@ -872,11 +868,8 @@ impl Collector {
             )
         };
         if st.0 >= 0 && !ppi.is_empty() {
-            let avg = ppi.iter().map(|p| p.current_mhz as u64).sum::<u64>() / ppi.len() as u64;
-            snap.cpu.current_mhz = Some(avg as u32);
             snap.cpu.max_mhz = ppi.iter().map(|p| p.max_mhz).max();
             snap.cpu.mhz_limit = ppi.iter().map(|p| p.mhz_limit).max();
-            snap.cpu.per_core_mhz = ppi.iter().map(|p| p.current_mhz).collect();
         }
         snap.cpu.name = cpu_brand();
     }
@@ -975,8 +968,7 @@ impl Collector {
     }
 
     fn network(&mut self, snap: &mut Snapshot) {
-        // Like the disk: Windows always shows the network readouts (0 B/s if GetIfTable2 fails).
-        snap.network.available = true;
+        // When GetIfTable2 fails the sample has no network reading (#243, rule 39), not 0 B/s.
         let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
         if unsafe { GetIfTable2(&mut table) }.is_err() || table.is_null() {
             snap.errors.push("GetIfTable2 failed".into());
@@ -1282,7 +1274,8 @@ mod tests {
         eprintln!("{:?}\ndirect {direct:?}", s.disk.drives);
         for d in &s.disk.drives {
             assert_eq!(d.name, format!("Disk {}", d.id));
-            assert!(d.title.starts_with(&d.name) && (0.0..=100.0).contains(&d.active_pct), "{d:?}");
+            // A Windows disk is listed only with a reading (read both times).
+            assert!(d.title.starts_with(&d.name) && d.active_pct.is_some_and(|a| (0.0..=100.0).contains(&a)), "{d:?}");
             assert_eq!((d.model.clone(), d.firmware.clone()), storage_model(d.id.parse().unwrap()));
             // A disk with drive letters says how full they are; used space moves between two
             // readings, the total does not.

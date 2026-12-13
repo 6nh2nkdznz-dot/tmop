@@ -518,9 +518,9 @@ impl Collector {
         c.base_mhz = self.base_mhz;
         c.max_mhz = self.max_mhz.or(self.base_mhz);
         c.boost_mhz = self.max_mhz.filter(|m| self.base_mhz.is_some_and(|b| *m > b));
-        // Static: macOS reports no live clock.
-        c.current_mhz = self.base_mhz;
-        c.clock_live = false;
+        // macOS reports no live clock: an Intel Mac only its nominal one, which is the base clock and
+        // never the current one (#243, rule 38).
+        c.current_mhz = None;
         let loads = match self.cpu_loads() {
             Ok(l) if !l.is_empty() => l,
             Ok(_) => return,
@@ -603,13 +603,14 @@ impl Collector {
         }
         models.retain(|id, _| cur.contains_key(id));
         let now = Instant::now();
-        snap.disk.available = !cur.is_empty();
+        // No disk read both times (the first sample, a failed query): no reading (#243, rule 39).
         if let Some((t, prev)) = &self.prev_disk {
             let dt = now.duration_since(*t);
-            let (active, read, write) = disk_rates(prev, &cur, dt);
-            snap.disk.active_pct = active;
-            snap.disk.read_bps = read;
-            snap.disk.write_bps = write;
+            if let Some((active, read, write)) = disk_rates(prev, &cur, dt) {
+                snap.disk.active_pct = Some(active);
+                snap.disk.read_bps = Some(read);
+                snap.disk.write_bps = Some(write);
+            }
             snap.disk.drives = disk_drives(prev, &cur, dt);
         } else {
             snap.disk.drives = disk_drives(&HashMap::new(), &cur, std::time::Duration::from_secs(1));
@@ -691,8 +692,9 @@ mod tests {
         assert!(s.cpu.total_pct.is_some_and(|c| c > 0.0 && c <= 100.0), "{:?}", s.cpu.total_pct);
         assert!(s.memory.total > 0 && s.memory.available > 0 && s.memory.available < s.memory.total);
         assert!(s.memory.swap_total.is_some() && s.memory.commit_used.is_none());
-        assert!(s.disk.available, "no IOBlockStorageDriver statistics");
-        assert!(s.network.available);
+        assert!(s.disk_known(), "no IOBlockStorageDriver statistics");
+        assert!(s.net_known());
+        assert_eq!(s.cpu.current_mhz, None, "no live clock on macOS");
         assert!(s.uptime > Duration::from_secs(1));
         assert!(s.process_count > 1 && s.thread_count >= s.process_count);
         assert!(s.handle_count.is_some_and(|n| n > 0));

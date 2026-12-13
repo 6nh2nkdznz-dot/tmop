@@ -203,29 +203,30 @@ impl DiskTotals {
 }
 
 /// Rates over `dt` and the active time averaged over the disks (like `PhysicalDisk(_Total)` on
-/// Windows). Zero on the first reading or when the set of disks changed.
+/// Windows). No reading (`None`, never 0; #243, rule 39) on the first reading, without time
+/// between the two, without disks, or when the set of disks changed.
 pub fn disk_delta(prev: Option<&DiskTotals>, cur: &DiskTotals, dt: Duration) -> DiskSample {
-    let mut d = DiskSample { available: true, ..Default::default() };
+    let mut d = DiskSample::default();
     let secs = dt.as_secs_f64();
     let Some(p) = prev.filter(|p| p.disks == cur.disks && secs > 0.0 && !cur.disks.is_empty()) else { return d };
-    d.read_bps = cur.sectors_read.saturating_sub(p.sectors_read) as f64 * 512.0 / secs;
-    d.write_bps = cur.sectors_written.saturating_sub(p.sectors_written) as f64 * 512.0 / secs;
+    d.read_bps = Some(cur.sectors_read.saturating_sub(p.sectors_read) as f64 * 512.0 / secs);
+    d.write_bps = Some(cur.sectors_written.saturating_sub(p.sectors_written) as f64 * 512.0 / secs);
     let busy_ms = cur.io_ms.saturating_sub(p.io_ms) as f64;
-    d.active_pct = (busy_ms / (secs * 1000.0 * cur.disks.len() as f64) * 100.0).clamp(0.0, 100.0) as f32;
+    d.active_pct = Some((busy_ms / (secs * 1000.0 * cur.disks.len() as f64) * 100.0).clamp(0.0, 100.0) as f32);
     d
 }
 
 /// Each disk of `cur` on its own over `dt`, named after its device and without a model. A disk
-/// that was not in `prev` (the first reading, one just plugged in) is listed at zero.
+/// that was not in `prev` (the first reading, one just plugged in) is listed without a reading.
 pub fn disk_drives(prev: &[DiskStat], cur: &[DiskStat], dt: Duration) -> Vec<DiskDrive> {
     let secs = dt.as_secs_f64();
     cur.iter()
         .map(|c| {
             let mut d = DiskDrive { id: c.name.clone(), name: c.name.clone(), title: c.name.clone(), ..Default::default() };
             if let Some(p) = prev.iter().find(|p| p.name == c.name).filter(|_| secs > 0.0) {
-                d.read_bps = c.sectors_read.saturating_sub(p.sectors_read) as f64 * 512.0 / secs;
-                d.write_bps = c.sectors_written.saturating_sub(p.sectors_written) as f64 * 512.0 / secs;
-                d.active_pct = (c.io_ms.saturating_sub(p.io_ms) as f64 / (secs * 1000.0) * 100.0).clamp(0.0, 100.0) as f32;
+                d.read_bps = Some(c.sectors_read.saturating_sub(p.sectors_read) as f64 * 512.0 / secs);
+                d.write_bps = Some(c.sectors_written.saturating_sub(p.sectors_written) as f64 * 512.0 / secs);
+                d.active_pct = Some((c.io_ms.saturating_sub(p.io_ms) as f64 / (secs * 1000.0) * 100.0).clamp(0.0, 100.0) as f32);
             }
             d
         })
@@ -660,16 +661,17 @@ HugePages_Total:       0
         let a = DiskTotals { disks: vec!["sda".into(), "sdb".into()], sectors_read: 1000, sectors_written: 0, io_ms: 0 };
         let b = DiskTotals { sectors_read: 3000, sectors_written: 4000, io_ms: 1000, ..a.clone() };
         let d = disk_delta(Some(&a), &b, Duration::from_secs(2));
-        assert!(d.available);
-        assert_eq!((d.read_bps, d.write_bps), (512_000.0, 1_024_000.0));
+        assert_eq!((d.read_bps, d.write_bps), (Some(512_000.0), Some(1_024_000.0)));
         // 1000 ms busy over 2 s on 2 disks: 25 %.
-        assert_eq!(d.active_pct, 25.0);
+        assert_eq!(d.active_pct, Some(25.0));
         let first = disk_delta(None, &b, Duration::from_secs(1));
-        assert!(first.available && first.read_bps == 0.0);
+        // No rate without two readings of the same disks: no reading, not 0 (#243, rule 39).
+        assert_eq!((first.active_pct, first.read_bps, first.write_bps), (None, None, None));
         let other = DiskTotals { disks: vec!["sda".into()], ..b.clone() };
-        assert_eq!(disk_delta(Some(&a), &other, Duration::from_secs(1)).read_bps, 0.0);
+        assert_eq!(disk_delta(Some(&a), &other, Duration::from_secs(1)).read_bps, None);
+        assert_eq!(disk_delta(Some(&a), &b, Duration::ZERO).active_pct, None);
         let busy = DiskTotals { io_ms: 100_000, ..b };
-        assert_eq!(disk_delta(Some(&a), &busy, Duration::from_secs(1)).active_pct, 100.0);
+        assert_eq!(disk_delta(Some(&a), &busy, Duration::from_secs(1)).active_pct, Some(100.0));
     }
 
     #[test]
@@ -680,16 +682,16 @@ HugePages_Total:       0
         // sdb was plugged in since.
         let cur = [d("sda", 3000, 0, 1000), d("nvme0n1", 0, 4500, 2100), d("sdb", 77, 77, 77)];
         let drives = disk_drives(&prev, &cur, Duration::from_secs(2));
-        let got: Vec<(&str, f32, f64, f64)> = drives.iter().map(|d| (d.id.as_str(), d.active_pct, d.read_bps, d.write_bps)).collect();
-        assert_eq!(got, [("sda", 50.0, 512_000.0, 0.0), ("nvme0n1", 100.0, 0.0, 1_024_000.0), ("sdb", 0.0, 0.0, 0.0)]);
+        let got: Vec<_> = drives.iter().map(|d| (d.id.as_str(), d.active_pct, d.read_bps, d.write_bps)).collect();
+        assert_eq!(got, [("sda", Some(50.0), Some(512_000.0), Some(0.0)), ("nvme0n1", Some(100.0), Some(0.0), Some(1_024_000.0)), ("sdb", None, None, None)]);
         assert!(drives.iter().all(|d| d.name == d.id && d.title == d.id && d.model.is_empty()));
         // The disks add up to the grouped view: summed rates, averaged active time.
         let both = disk_delta(Some(&DiskTotals::of(&prev)), &DiskTotals::of(&cur[..2]), Duration::from_secs(2));
-        assert_eq!((both.read_bps, both.write_bps, both.active_pct), (512_000.0, 1_024_000.0, 75.0));
-        // The first reading, and one with no time passed: listed, at zero.
+        assert_eq!((both.read_bps, both.write_bps, both.active_pct), (Some(512_000.0), Some(1_024_000.0), Some(75.0)));
+        // The first reading, and one with no time passed: listed, without a reading.
         for first in [disk_drives(&[], &cur, Duration::from_secs(2)), disk_drives(&prev, &cur, Duration::ZERO)] {
             assert_eq!(first.len(), 3);
-            assert!(first.iter().all(|d| d.active_pct == 0.0 && d.read_bps == 0.0 && d.write_bps == 0.0));
+            assert!(first.iter().all(|d| d.active_pct.is_none() && d.read_bps.is_none() && d.write_bps.is_none()));
         }
         assert!(disk_drives(&prev, &[], Duration::from_secs(1)).is_empty());
     }

@@ -93,7 +93,7 @@ impl Tracker {
                 Duration::ZERO
             }
         }
-        Lasting { cpu: track(&mut self.cpu, snap.cpu.total().value(), CPU_LEVELS, now), disk: track(&mut self.disk, Some(snap.disk.active_pct), DISK_LEVELS, now) }
+        Lasting { cpu: track(&mut self.cpu, snap.cpu.total().value(), CPU_LEVELS, now), disk: track(&mut self.disk, snap.disk.active().value(), DISK_LEVELS, now) }
     }
 }
 
@@ -287,6 +287,19 @@ pub fn busiest_app(rows: &[ProcessRow]) -> Option<(String, f32)> {
     app_groups(rows, true).into_iter().filter(|g| g.cpu > 0.0).max_by(|a, b| a.cpu.total_cmp(&b.cpu).then_with(|| b.name.cmp(&a.name))).map(|g| (g.name, g.cpu))
 }
 
+/// The headline and closing sentence of a good verdict, which speaks only of the readings it has
+/// (#243, rule 41): with CPU and disk "Everything looks good."; without one of them the resources
+/// it did judge, and which has no reading. Memory is always read. (The GPU only marks its card and
+/// is never part of the verdict.)
+pub fn good_verdict(cpu: bool, disk: bool) -> (String, &'static str) {
+    match (cpu, disk) {
+        (true, true) => ("Everything looks good.".into(), "No resource is under pressure."),
+        (true, false) => ("Memory and CPU look good.".into(), "The disk has no reading."),
+        (false, true) => ("Memory and disk look good.".into(), "The CPU has no reading."),
+        (false, false) => ("Memory looks good.".into(), "The CPU and the disk have no reading."),
+    }
+}
+
 fn lasted(since: Option<Instant>) -> String {
     match since.map(|t| t.elapsed()) {
         Some(d) if d >= Duration::from_secs(60) => format!(" This has lasted {} min.", d.as_secs() / 60),
@@ -304,16 +317,22 @@ pub fn health(snap: &Snapshot, rows: &[ProcessRow], since: Option<Instant>, last
 
 /// [`health`] with the busiest app (name, CPU %) given by the caller, e.g. smoothed over several samples.
 pub fn health_with(snap: &Snapshot, busiest: Option<(String, f32)>, since: Option<Instant>, lasting: Lasting) -> Health {
-    let (mem, disk) = (snap.memory.used_pct, snap.disk.active_pct);
-    // A sample without a CPU share says nothing about the CPU (#243): it is not under pressure.
+    let mem = snap.memory.used_pct;
+    // A sample without a CPU share or disk reading says nothing about the CPU or the disk (#243):
+    // neither is under pressure, and a good verdict says what it covers (rule 41).
     let cpu_level = snap.cpu.total().value().map_or(Level::Good, |c| settled(level_of(c, CPU_LEVELS), lasting.cpu));
+    let disk_level = snap.disk.active().value().map_or(Level::Good, |d| settled(level_of(d, DISK_LEVELS), lasting.disk));
     let cpu = snap.cpu.total().text(pct0);
-    let levels = [(level_of(mem, MEMORY_LEVELS), 0), (cpu_level, 1), (settled(level_of(disk, DISK_LEVELS), lasting.disk), 2)];
+    let disk = snap.disk.active().text(pct0);
+    let levels = [(level_of(mem, MEMORY_LEVELS), 0), (cpu_level, 1), (disk_level, 2)];
     // The worst resource decides; on a tie memory beats CPU beats disk.
     let (level, which) = levels.iter().rev().fold((Level::Good, 0), |best, &(l, i)| if l >= best.0 && l != Level::Good { (l, i) } else { best });
     let busy = busiest.as_ref().map(|(n, c)| format!("{n} is the busiest app right now ({c:.0}% CPU)."));
     let (headline, emphasis, detail) = match (level, which) {
-        (Level::Good, _) => ("Everything looks good.".to_string(), "good", format!("{} No resource is under pressure.", busy.unwrap_or_default()).trim().to_string()),
+        (Level::Good, _) => {
+            let (headline, note) = good_verdict(snap.cpu.total().value().is_some(), snap.disk.active().value().is_some());
+            (headline, "good", format!("{} {note}", busy.unwrap_or_default()).trim().to_string())
+        }
         (Level::Elevated, 0) => ("Memory is getting full.".into(), "getting full", format!("{mem:.0}% of memory is in use. {}", busy.unwrap_or_default()).trim().to_string()),
         (Level::Critical, 0) => (
             "Memory is almost full.".into(),
@@ -322,8 +341,8 @@ pub fn health_with(snap: &Snapshot, busiest: Option<(String, f32)>, since: Optio
         ),
         (Level::Elevated, 1) => ("CPU is busy.".into(), "busy", format!("The processor is at {cpu}. {}", busy.unwrap_or_default()).trim().to_string()),
         (Level::Critical, 1) => ("CPU is under heavy load.".into(), "under heavy load", format!("The processor is at {cpu}. {}{}", busy.unwrap_or_default(), lasted(since)).trim().to_string()),
-        (Level::Elevated, _) => ("Disk is busy.".into(), "busy", format!("The disk is active {disk:.0}% of the time. {}", busy.unwrap_or_default()).trim().to_string()),
-        (Level::Critical, _) => ("Disk is saturated.".into(), "saturated", format!("The disk is active {disk:.0}% of the time, so anything waiting for it feels slow.{}", lasted(since))),
+        (Level::Elevated, _) => ("Disk is busy.".into(), "busy", format!("The disk is active {disk} of the time. {}", busy.unwrap_or_default()).trim().to_string()),
+        (Level::Critical, _) => ("Disk is saturated.".into(), "saturated", format!("The disk is active {disk} of the time, so anything waiting for it feels slow.{}", lasted(since))),
     };
     let bottleneck = match (level, which) {
         (Level::Good, _) => None,
@@ -353,7 +372,7 @@ mod tests {
         let mut s = Snapshot::default();
         s.memory.used_pct = mem;
         s.cpu.total_pct = Some(cpu);
-        s.disk.active_pct = disk;
+        s.disk.active_pct = Some(disk);
         s
     }
 
@@ -490,6 +509,37 @@ mod tests {
         assert_eq!(t.update(&snap(10.0, 99.0, 10.0), t0 + secs(31)).cpu, secs(31));
         assert_eq!(t.update(&snap(10.0, 50.0, 10.0), t0 + secs(32)), Lasting::default());
         assert_eq!(t.update(&snap(10.0, 99.0, 10.0), t0 + secs(33)).cpu, Duration::ZERO, "a break restarts the count");
+    }
+
+    /// Rule 41: without a CPU or disk reading the verdict does not say everything looks good; it
+    /// names what it covers and what has no reading. A missing reading is never pressure, and the
+    /// stretch above a limit neither starts nor ends on one.
+    #[test]
+    fn a_verdict_speaks_only_of_the_readings_it_has() {
+        let rows = [row(1, "chrome.exe", 18.0, Some("Chrome"))];
+        let mut s = snap(40.0, 20.0, 5.0);
+        s.disk.active_pct = None;
+        let h = health(&s, &rows, None, LONG);
+        assert_eq!((h.level, h.headline.as_str(), h.emphasis, h.bottleneck), (Level::Good, "Memory and CPU look good.", "good", None));
+        assert_eq!(h.detail, "Chrome is the busiest app right now (18% CPU). The disk has no reading.");
+        s.cpu.total_pct = None;
+        let h = health(&s, &[], None, LONG);
+        assert_eq!((h.headline.as_str(), h.detail.as_str()), ("Memory looks good.", "The CPU and the disk have no reading."));
+        let mut s = snap(40.0, 20.0, 5.0);
+        s.cpu.total_pct = None;
+        assert_eq!(health(&s, &[], None, LONG).headline, "Memory and disk look good.");
+        // Memory still decides when it is under pressure.
+        s.memory.used_pct = 95.0;
+        s.disk.active_pct = None;
+        assert_eq!(health(&s, &[], None, LONG).headline, "Memory is almost full.");
+        // A missing disk reading inside a critical stretch neither ends nor restarts it.
+        let t0 = Instant::now();
+        let mut t = Tracker::default();
+        t.update(&snap(10.0, 10.0, 99.0), t0);
+        let mut gap = snap(10.0, 10.0, 0.0);
+        gap.disk.active_pct = None;
+        assert_eq!(t.update(&gap, t0 + Duration::from_secs(20)).disk, Duration::from_secs(20));
+        assert_eq!(t.update(&snap(10.0, 10.0, 99.0), t0 + Duration::from_secs(40)).disk, Duration::from_secs(40));
     }
 
     #[test]

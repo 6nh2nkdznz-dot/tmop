@@ -12,7 +12,7 @@
 //!
 //! Windows sources:
 //! * CPU total/kernel: `GetSystemTimes`; per logical CPU: `NtQuerySystemInformation`
-//!   (`SystemProcessorPerformanceInformation`); clock: `CallNtPowerInformation(ProcessorInformation)`.
+//!   (`SystemProcessorPerformanceInformation`); clock: PDH `\Processor Information(*)\% Processor Performance` times the base clock of `CallNtPowerInformation(ProcessorInformation)`, whose own `CurrentMhz` stays at the base and is never the current clock (#243).
 //! * Memory: `GlobalMemoryStatusEx`; hard faults: `NtQuerySystemInformation`
 //!   (`SystemPerformanceInformation`, `PageReadIoCount`; see [`faults`]).
 //! * Disk: PDH `\PhysicalDisk(_Total)\...` (aggregated over all disks) and `\PhysicalDisk(*)\...`
@@ -81,8 +81,11 @@ pub struct CpuSample {
     pub per_core_pct: Vec<Option<f32>>,
     /// Kernel share of each logical processor (%), `None` like [`CpuSample::per_core_pct`].
     pub per_core_kernel_pct: Vec<Option<f32>>,
-    /// Average clock (live when `clock_live`, else the static base). None where the OS reports
-    /// no clocks (Apple Silicon).
+    /// The current average clock, read live (Windows: `% Processor Performance` times the base;
+    /// Linux: cpufreq). `None` where nothing live is read: Windows without those counters, macOS
+    /// (Intel Macs report only a nominal clock, Apple Silicon none), Linux without a cpufreq
+    /// driver. Never the base clock standing in for it (#243, rule 38): that is
+    /// [`CpuSample::base_mhz`], shown under its own label. Shown through [`CpuSample::clock`].
     pub current_mhz: Option<u32>,
     /// Highest clock a core may reach, as the OS reports it.
     pub max_mhz: Option<u32>,
@@ -98,11 +101,10 @@ pub struct CpuSample {
     pub pdh_freq_mhz: Option<u32>,
     /// Other backends' clock diagnostics for `--dump`, as (label, value).
     pub diag: Vec<(&'static str, f64)>,
-    /// True when `current_mhz` came from a live reading; false = static base clock.
-    pub clock_live: bool,
     /// Logical processors; at least 1 in every published snapshot.
     pub logical_count: usize,
-    /// Current clock of each logical processor (MHz), when available.
+    /// Current clock of each logical processor (MHz), read live as [`CpuSample::current_mhz`];
+    /// empty where it is not.
     pub per_core_mhz: Vec<u32>,
     /// Brand string ("AMD Ryzen 7 ..."), empty when unknown.
     pub name: String,
@@ -135,6 +137,16 @@ impl CpuSample {
     pub fn core_kernel(&self, i: usize) -> reading::Reading<f32> {
         reading::Reading::measured(self.per_core_kernel_pct.get(i).copied().flatten())
     }
+
+    /// The current clock (MHz): measured live, or no reading (rule 38). A clock of 0 is none.
+    pub fn clock(&self) -> reading::Reading<u32> {
+        reading::Reading::measured(self.current_mhz.filter(|m| *m > 0))
+    }
+
+    /// The fastest core's current clock (MHz); no reading without per-core clocks.
+    pub fn fastest_core(&self) -> reading::Reading<u32> {
+        reading::Reading::measured(self.per_core_mhz.iter().copied().max().filter(|m| *m > 0))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -163,16 +175,44 @@ pub struct MemorySample {
 
 #[derive(Clone, Debug, Default)]
 pub struct DiskSample {
-    /// The disk counters were read; false = unsupported or failed (not idle).
-    pub available: bool,
-    pub active_pct: f32,
-    pub read_bps: f64,
-    pub write_bps: f64,
+    /// Active time of the disks (%), their average since the sample before. `None`, as the rates
+    /// below, without a reading: the first sample, counters that could not be read this sample, no
+    /// disk read both times (#243, rule 39); never 0 for "no reading". Shown through
+    /// [`DiskSample::active`].
+    pub active_pct: Option<f32>,
+    /// Bytes read and written per second, all disks together; `None` like `active_pct`.
+    pub read_bps: Option<f64>,
+    pub write_bps: Option<f64>,
     /// Used and total bytes of all the mounted file systems / volumes, each counted once (one that
     /// spans disks is not counted per disk). `None` when none can be asked.
     pub space: Option<(u64, u64)>,
     /// Each physical disk on its own; the fields above stay the grouped view.
     pub drives: Vec<DiskDrive>,
+}
+
+/// The disk figures are measured: shares and rates of the disks' own counters (#243).
+impl DiskSample {
+    pub fn active(&self) -> reading::Reading<f32> {
+        reading::Reading::measured(self.active_pct)
+    }
+
+    pub fn read(&self) -> reading::Reading<f64> {
+        reading::Reading::measured(self.read_bps)
+    }
+
+    pub fn write(&self) -> reading::Reading<f64> {
+        reading::Reading::measured(self.write_bps)
+    }
+
+    /// Read and write together; no reading unless both are there.
+    pub fn io(&self) -> reading::Reading<f64> {
+        reading::Reading::measured(self.read_bps.zip(self.write_bps).map(|(r, w)| r + w))
+    }
+
+    /// Whether this sample has any disk figure at all.
+    pub fn known(&self) -> bool {
+        self.active_pct.is_some() || self.read_bps.is_some() || self.write_bps.is_some()
+    }
 }
 
 /// One physical disk.
@@ -196,23 +236,73 @@ pub struct DiskDrive {
     /// LVM, spanned or mirrored) is left out, as its size is not this disk's. `None` when it has
     /// none or they cannot be asked.
     pub space: Option<(u64, u64)>,
-    pub active_pct: f32,
-    pub read_bps: f64,
-    pub write_bps: f64,
+    /// Active time and rates of this disk since the sample before; `None` for a disk not read
+    /// both times (the first sample, one just plugged in), as [`DiskSample::active_pct`].
+    pub active_pct: Option<f32>,
+    pub read_bps: Option<f64>,
+    pub write_bps: Option<f64>,
     /// The temperature the drive itself reports ([`drive_temp`]); `None` when it reports none,
     /// while no page shows it, or on a system without a source (macOS).
     pub temperature: Option<drive_temp::DriveTemp>,
 }
 
+/// As [`DiskSample`]'s: measured.
+impl DiskDrive {
+    pub fn active(&self) -> reading::Reading<f32> {
+        reading::Reading::measured(self.active_pct)
+    }
+
+    pub fn read(&self) -> reading::Reading<f64> {
+        reading::Reading::measured(self.read_bps)
+    }
+
+    pub fn write(&self) -> reading::Reading<f64> {
+        reading::Reading::measured(self.write_bps)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct NetworkSample {
-    /// The interface counters were read; false = unsupported or failed (not idle).
-    pub available: bool,
-    pub rx_bps: f64,
-    pub tx_bps: f64,
-    /// Sum of link speeds of up hardware interfaces (bits/s); 0 when unknown.
-    pub link_bps: f64,
-    pub utilization_pct: f32,
+    /// Bytes received and sent per second over the counted interfaces since the sample before.
+    /// `None` without a reading: the first sample, counters that could not be read this sample, no
+    /// interface read both times (#243, rule 39); never 0 for "no reading". Shown through
+    /// [`NetworkSample::rx`] and [`NetworkSample::tx`].
+    pub rx_bps: Option<f64>,
+    pub tx_bps: Option<f64>,
+    /// Sum of the link speeds of the counted interfaces (bits/s); `None` when none reports one.
+    pub link_bps: Option<f64>,
+    /// Receive plus send over the link speed (%); `None` without a link speed or a rate (rule 40).
+    pub utilization_pct: Option<f32>,
+}
+
+/// The network figures are measured: rates of the interfaces' own counters and the link speed
+/// they report (#243).
+impl NetworkSample {
+    pub fn rx(&self) -> reading::Reading<f64> {
+        reading::Reading::measured(self.rx_bps)
+    }
+
+    pub fn tx(&self) -> reading::Reading<f64> {
+        reading::Reading::measured(self.tx_bps)
+    }
+
+    /// Receive and send together; no reading unless both are there.
+    pub fn total(&self) -> reading::Reading<f64> {
+        reading::Reading::measured(self.rx_bps.zip(self.tx_bps).map(|(r, t)| r + t))
+    }
+
+    pub fn link(&self) -> reading::Reading<f64> {
+        reading::Reading::measured(self.link_bps.filter(|b| *b > 0.0))
+    }
+
+    pub fn utilization(&self) -> reading::Reading<f32> {
+        reading::Reading::measured(self.utilization_pct)
+    }
+
+    /// Whether this sample has a network rate at all.
+    pub fn known(&self) -> bool {
+        self.rx_bps.is_some() || self.tx_bps.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -508,15 +598,15 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Whether disk figures should show. The placeholder before the first sample counts as
-    /// known, so readouts do not jump when it arrives.
+    /// Whether this sample has any disk figure ([`DiskSample::known`]). The placeholder before
+    /// the first sample has none, as it has no CPU share.
     pub fn disk_known(&self) -> bool {
-        self.seq == 0 || self.disk.available
+        self.disk.known()
     }
 
-    /// Whether network figures should show; see [`Snapshot::disk_known`].
+    /// Whether this sample has a network rate ([`NetworkSample::known`]).
     pub fn net_known(&self) -> bool {
-        self.seq == 0 || self.network.available
+        self.network.known()
     }
 
     /// Rounds the rates the history keeps as `f32` (network and disk throughput) to that
@@ -525,7 +615,8 @@ impl Snapshot {
     /// two printed figures could otherwise read "197 B/s" in a card and "198 B/s" under the
     /// pointer at the same sample. Seven significant digits stay.
     pub fn round_rates_as_stored(&mut self) {
-        let round = |v: &mut f64| *v = *v as f32 as f64;
+        // No reading stays none (#243).
+        let round = |v: &mut Option<f64>| *v = v.map(|v| v as f32 as f64);
         for v in [&mut self.network.rx_bps, &mut self.network.tx_bps, &mut self.disk.read_bps, &mut self.disk.write_bps] {
             round(v);
         }
@@ -597,9 +688,10 @@ pub struct History {
     /// Utilisation of each GPU, keyed by [`GpuAdapter::id`].
     pub gpu_adapters: Vec<(String, Series)>,
     pub thermal: Series,
-    /// Average core clock in MHz.
+    /// Average core clock in MHz, read live; NaN for a sample without one (rule 38), never the
+    /// base clock and never 0.
     pub clock: Series,
-    /// Fastest core clock in MHz (0 where the OS reports no per-core clocks).
+    /// Fastest core clock in MHz; NaN where the sample has no per-core clocks.
     pub clock_max: Series,
     /// Used physical memory in bytes.
     pub memory_bytes: Series,
@@ -876,10 +968,12 @@ impl History {
             s.push(snap.cpu.core_kernel(i).graph());
         }
         self.memory.push(snap.memory.used_pct);
-        self.disk.push(snap.disk.active_pct);
-        self.disk_read.push(snap.disk.read_bps as f32);
-        self.disk_write.push(snap.disk.write_bps as f32);
-        // Like a GPU below: a disk that is unplugged keeps its history, reading 0.
+        // Disk and network without a reading are gaps (NaN), not 0 (#243, rule 39).
+        self.disk.push(snap.disk.active().graph());
+        self.disk_read.push(snap.disk.read().graph());
+        self.disk_write.push(snap.disk.write().graph());
+        // A disk that is unplugged keeps its history for when it returns; while it is gone it has
+        // no reading, a gap.
         for d in &snap.disk.drives {
             if !self.disk_drives.iter().any(|(id, _)| *id == d.id) {
                 self.disk_drives.push((d.id.clone(), DiskSeries { active: Series::new(cap), read: Series::new(cap), write: Series::new(cap) }));
@@ -887,12 +981,12 @@ impl History {
         }
         for (id, s) in &mut self.disk_drives {
             let d = snap.disk.drives.iter().find(|d| d.id == *id);
-            s.active.push(d.map_or(0.0, |d| d.active_pct));
-            s.read.push(d.map_or(0.0, |d| d.read_bps as f32));
-            s.write.push(d.map_or(0.0, |d| d.write_bps as f32));
+            s.active.push(d.map_or(f32::NAN, |d| d.active().graph()));
+            s.read.push(d.map_or(f32::NAN, |d| d.read().graph()));
+            s.write.push(d.map_or(f32::NAN, |d| d.write().graph()));
         }
-        self.net_rx.push(snap.network.rx_bps as f32);
-        self.net_tx.push(snap.network.tx_bps as f32);
+        self.net_rx.push(snap.network.rx().graph());
+        self.net_tx.push(snap.network.tx().graph());
         self.gpu.push(snap.gpu.utilization_pct);
         // A GPU that vanishes (eGPU, driver reset) keeps its history, reading 0, for when it returns.
         for a in &snap.gpu.adapters {
@@ -905,8 +999,9 @@ impl History {
         }
         // No reading is a gap (NaN), not 0 °C: graphs leave it out and the readout says so.
         self.thermal.push(snap.thermal.max_c().unwrap_or(f32::NAN));
-        self.clock.push(snap.cpu.current_mhz.unwrap_or(0) as f32);
-        self.clock_max.push(snap.cpu.per_core_mhz.iter().copied().max().unwrap_or(0) as f32);
+        // No live clock is a gap, never the base clock and never 0 (rule 38).
+        self.clock.push(snap.cpu.clock().graph());
+        self.clock_max.push(snap.cpu.fastest_core().graph());
         self.memory_bytes.push(snap.memory.total.saturating_sub(snap.memory.available) as f32);
         self.cpu_power.push(snap.cpu.power.as_ref().map_or(f32::NAN, |p| p.watts));
         // No rate (the first sample, a reset) is a gap, not 0 and not a jump.
@@ -1223,15 +1318,19 @@ mod tests {
     fn a_rate_on_the_edge_prints_as_its_graph_draws_it() {
         use crate::process::format_rate;
         let mut snap = Snapshot::default();
-        snap.network.rx_bps = 197.49999586009085;
-        snap.disk.drives.push(DiskDrive { read_bps: 197.49999586009085, ..Default::default() });
-        assert_eq!((format_rate(snap.network.rx_bps), format_rate(snap.network.rx_bps as f32 as f64)), ("197 B/s".into(), "198 B/s".into()), "the case");
+        let edge = 197.49999586009085;
+        snap.network.rx_bps = Some(edge);
+        snap.disk.drives.push(DiskDrive { read_bps: Some(edge), ..Default::default() });
+        assert_eq!((format_rate(edge), format_rate(edge as f32 as f64)), ("197 B/s".into(), "198 B/s".into()), "the case");
         snap.round_rates_as_stored();
         let mut h = History::new(4);
         h.push(&snap);
-        assert_eq!(format_rate(snap.network.rx_bps), format_rate(h.net_rx.last() as f64));
-        assert_eq!(snap.network.rx_bps, h.net_rx.last() as f64);
-        assert_eq!(snap.disk.drives[0].read_bps, h.disk_drives[0].1.read.last() as f64);
+        assert_eq!(snap.network.rx().text(format_rate), format_rate(h.net_rx.last() as f64));
+        assert_eq!(snap.network.rx_bps, Some(h.net_rx.last() as f64));
+        assert_eq!(snap.disk.drives[0].read_bps, Some(h.disk_drives[0].1.read.last() as f64));
+        // No reading stays none, and is a gap in the history (rule 39).
+        assert_eq!((snap.network.tx_bps, snap.disk.read_bps), (None, None));
+        assert!(h.net_tx.last().is_nan() && h.disk_read.last().is_nan() && h.disk.last().is_nan());
     }
 
     #[test]
@@ -1389,9 +1488,32 @@ mod tests {
             h.push(&snap);
         }
         assert_eq!(h.clock.values.iter().copied().collect::<Vec<_>>(), vec![3500.0; 3]);
-        assert_eq!(h.clock_max.values.iter().copied().collect::<Vec<_>>(), vec![4200.0, 3900.0, 0.0]);
+        // No per-core clocks: a gap, not 0 (#243).
+        let fastest: Vec<f32> = h.clock_max.values.iter().copied().collect();
+        assert_eq!((fastest[0], fastest[1]), (4200.0, 3900.0));
+        assert!(fastest[2].is_nan(), "{fastest:?}");
         h.resize(2);
         assert_eq!((h.clock.capacity, h.clock_max.capacity), (2, 2));
+    }
+
+    /// Rule 38: a sample with only a base clock (Windows without the performance counters, an
+    /// Intel Mac) has no current clock: no reading, a gap in the clock history; the base clock
+    /// stays its own fact.
+    #[test]
+    fn a_base_clock_is_not_the_current_clock() {
+        let mut snap = Snapshot::default();
+        snap.cpu.base_mhz = Some(3400);
+        assert_eq!(snap.cpu.clock().value(), None);
+        assert_eq!(snap.cpu.clock().text(reading::ghz), reading::NONE_TEXT);
+        snap.cpu.current_mhz = Some(0);
+        assert_eq!(snap.cpu.clock().value(), None, "0 MHz is no clock");
+        let mut h = History::new(4);
+        h.push(&snap);
+        assert!(h.clock.last().is_nan() && h.clock_max.last().is_nan());
+        snap.cpu.current_mhz = Some(4812);
+        assert_eq!(snap.cpu.clock().text(reading::ghz), "4.81 GHz");
+        h.push(&snap);
+        assert_eq!(h.clock.last(), 4812.0);
     }
 
     #[test]
@@ -1413,14 +1535,16 @@ mod tests {
     #[test]
     fn history_tracks_each_disk_by_id() {
         let snap = |ids: &[(&str, f32, f64)]| {
-            let drives = ids.iter().map(|(id, a, r)| DiskDrive { id: id.to_string(), active_pct: *a, read_bps: *r, write_bps: r * 2.0, ..Default::default() }).collect();
+            let drives = ids.iter().map(|(id, a, r)| DiskDrive { id: id.to_string(), active_pct: Some(*a), read_bps: Some(*r), write_bps: Some(r * 2.0), ..Default::default() }).collect();
             Snapshot { disk: DiskSample { drives, ..Default::default() }, ..Default::default() }
         };
         let mut h = History::new(8);
         h.push(&snap(&[("0", 10.0, 100.0), ("1", 20.0, 200.0)]));
         h.push(&snap(&[("1", 30.0, 300.0)]));
         let (gone, kept) = (h.disk_drive("0").unwrap(), h.disk_drive("1").unwrap());
-        assert_eq!((gone.active.last(), gone.read.last(), gone.active.values.len()), (0.0, 0.0, 2));
+        // A disk that is gone has no reading: a gap, never 0 (#243).
+        assert!(gone.active.last().is_nan() && gone.read.last().is_nan() && gone.write.last().is_nan());
+        assert_eq!((gone.active.values[0], gone.active.values.len()), (10.0, 2));
         assert_eq!((kept.active.last(), kept.read.last(), kept.write.last()), (30.0, 300.0, 600.0));
         assert!(h.disk_drive("2").is_none());
         h.resize(1);
@@ -1495,14 +1619,16 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_counts_as_known_until_a_sample_says_otherwise() {
+    fn disk_and_network_are_known_when_the_sample_has_a_figure() {
+        // The placeholder before the first sample has none, as it has no CPU share (#243).
         let mut s = Snapshot::default();
-        assert!(s.disk_known() && s.net_known());
-        s.seq = 1;
         assert!(!s.disk_known() && !s.net_known());
-        s.disk.available = true;
-        s.network.available = true;
-        assert!(s.disk_known() && s.net_known());
+        s.disk.write_bps = Some(0.0);
+        s.network.tx_bps = Some(0.0);
+        assert!(s.disk_known() && s.net_known(), "a measured 0 is a figure");
+        assert_eq!((s.disk.io().value(), s.network.total().value()), (None, None), "a sum needs both");
+        s.network.link_bps = Some(0.0);
+        assert_eq!(s.network.link().value(), None, "a link speed of 0 is none");
     }
 
     /// Every backend, stubs included: collects without panicking, keeps the logical-count
@@ -1527,6 +1653,8 @@ mod tests {
         // The first sample has nothing to take a share from: no reading, not 0 % (#243).
         assert_eq!(first.cpu.total_pct, None);
         assert!(first.cpu.per_core_pct.iter().all(Option::is_none), "{:?}", first.cpu.per_core_pct);
+        // Nor a network rate (rule 39).
+        assert_eq!((first.network.rx_bps, first.network.tx_bps, first.network.utilization_pct), (None, None, None));
         // Keep one core busy so the CPU reading cannot be a legitimate 0.
         let t = Instant::now();
         while t.elapsed() < Duration::from_millis(300) {
@@ -1540,9 +1668,20 @@ mod tests {
         if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert_eq!(snap.cpu.per_core_pct.len(), snap.cpu.logical_count);
         }
+        // The second sample has two readings of the interfaces and the disks to take rates from.
+        assert!(snap.net_known(), "{:?}", snap.errors);
+        if cfg!(any(windows, target_os = "linux")) {
+            assert!(snap.disk_known(), "{:?}", snap.errors);
+        }
+        // A current clock only from a live source (rule 38): on Windows the performance counter.
+        if cfg!(windows) {
+            assert!(snap.cpu.current_mhz.is_none() || snap.cpu.perf_pct.is_some(), "{:?}", snap.cpu.current_mhz);
+        }
+        if cfg!(target_os = "macos") {
+            assert_eq!(snap.cpu.current_mhz, None, "macOS reports no live clock");
+        }
         if cfg!(target_os = "linux") {
             assert!(snap.process_count > 0 && snap.thread_count >= snap.process_count);
-            assert!(snap.disk.available && snap.network.available, "{:?}", snap.errors);
             assert!(snap.errors.is_empty(), "{:?}", snap.errors);
         }
         assert!(procs.iter().any(|p| p.pid == std::process::id()), "own process not enumerated");

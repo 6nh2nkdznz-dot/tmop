@@ -2,7 +2,7 @@
 //! functions in [`super::procfs`].
 //!
 //! * CPU: `/proc/stat` (`cpu`, `cpuN`); clocks from cpufreq (`scaling_cur_freq`, `cpuinfo_max_freq`,
-//!   `base_frequency` / `amd_pstate_nominal_freq`), else `/proc/cpuinfo` "cpu MHz" (static).
+//!   `base_frequency` / `amd_pstate_nominal_freq`); none from `/proc/cpuinfo` "cpu MHz" (often fixed).
 //! * Memory: `/proc/meminfo`; hard faults: `pgmajfault` in `/proc/vmstat`. Disk: `/proc/diskstats`, whole physical disks (`/sys/block`).
 //! * Network: `/sys/class/net/<if>/statistics`, up interfaces backed by a device.
 //! * GPU: amdgpu sysfs (`gpu_busy_percent`, `mem_info_vram_used`), Intel i915 / xe DRM client
@@ -113,10 +113,11 @@ fn entries(dir: &str, prefix: &str) -> Vec<PathBuf> {
     v
 }
 
-/// Clocks (cpufreq, or "cpu MHz" in `/proc/cpuinfo`) and a temperature source (hwmon or a
-/// thermal zone).
+/// Clocks (cpufreq; `/proc/cpuinfo` alone gives none, see `Collector::cpu`) and a temperature
+/// source (hwmon or a thermal zone).
 pub fn probe() -> Probe {
-    let clocks = Path::new(CPU_DIR).join("cpu0/cpufreq/scaling_cur_freq").exists() || read("/proc/cpuinfo").is_some_and(|c| !procfs::cpuinfo_mhz(&c).is_empty());
+    // Only cpufreq gives clocks (#243, rule 38): /proc/cpuinfo's figure is no current clock.
+    let clocks = Path::new(CPU_DIR).join("cpu0/cpufreq/scaling_cur_freq").exists();
     let thermal = !entries("/sys/class/thermal", "thermal_zone").is_empty()
         || entries("/sys/class/hwmon", "hwmon").iter().any(|h| fs::read_dir(h).is_ok_and(|d| d.flatten().any(|e| is_temp_input(&e.file_name().to_string_lossy()))));
     Probe { clocks, thermal }
@@ -293,19 +294,22 @@ impl Collector {
         }
         c.per_core_pct = pct;
         c.per_core_kernel_pct = kpct;
-        // Clocks: cpufreq is live; /proc/cpuinfo only where there is no cpufreq driver (VMs, WSL).
+        // Clocks: cpufreq is live. Without a cpufreq driver (VMs, WSL) /proc/cpuinfo's "cpu MHz"
+        // is often the host's fixed figure, neither the current clock nor known to be the base:
+        // no current clock then (#243, rule 38), and `--dump` prints it as a diagnostic.
         let ids: Vec<u32> = cores.iter().map(|c| c.0).collect();
         self.prev_cores = cores;
         let khz: Vec<Option<u64>> = ids.iter().map(|n| read_u64(format!("{CPU_DIR}/cpu{n}/cpufreq/scaling_cur_freq"))).collect();
         if khz.iter().any(Option::is_some) {
             c.per_core_mhz = khz.iter().map(|k| k.map_or(0, |k| (k / 1000) as u32)).collect();
-            c.clock_live = true;
             if let Some(max) = read_u64(format!("{CPU_DIR}/cpu0/cpufreq/scaling_max_freq")) {
                 c.diag.push(("scaling_max_freq MHz", (max / 1000) as f64));
             }
         } else if let Some(info) = read("/proc/cpuinfo") {
             let mhz = procfs::cpuinfo_mhz(&info);
-            c.per_core_mhz = if mhz.is_empty() { Vec::new() } else { ids.iter().map(|n| mhz.iter().find(|m| m.0 == *n).map_or(0, |m| m.1)).collect() };
+            if !mhz.is_empty() {
+                c.diag.push(("cpuinfo MHz", (mhz.iter().map(|m| m.1 as u64).sum::<u64>() / mhz.len() as u64) as f64));
+            }
         }
         let known: Vec<u32> = c.per_core_mhz.iter().copied().filter(|m| *m > 0).collect();
         if !known.is_empty() {

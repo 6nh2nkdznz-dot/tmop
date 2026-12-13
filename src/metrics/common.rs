@@ -86,8 +86,7 @@ pub type NetCounters<K> = (K, u64, u64);
 pub type NetMark<K> = (Instant, Vec<NetCounters<K>>);
 
 /// Rates and link utilisation since `prev` from the cumulative octet counters of the up hardware
-/// interfaces `ifs`; `link_bps` is their summed link speed (0 when unknown). Rates stay 0 on the
-/// first reading.
+/// interfaces `ifs`; `link_bps` is their summed link speed (0 when none reports one).
 ///
 /// Each interface is measured against its own earlier reading, not a sum against a sum (#241):
 /// one that was not counted last time (just plugged in, or up again after Wi-Fi dropped) and
@@ -95,29 +94,31 @@ pub type NetMark<K> = (Instant, Vec<NetCounters<K>>);
 /// interface coming back up added all it had moved since boot to one sample, a burst of
 /// gigabytes per second that never happened.
 ///
-/// Unlike [`super::faults::CounterRate`], which gives no value at all on a first reading or a
-/// reset and none for readings less than [`super::faults::MIN_RATE_SECS`] apart, a network
-/// sample always has a rate: 0 where nothing can be measured, and over any time above 1 ms (the
-/// floor only keeps two readings at the same instant from dividing by zero). The network readouts,
-/// graphs and alerts take a number for every sample, and an unmeasured interface moved nothing
-/// that this sample can show.
+/// As [`super::faults::CounterRate`], a rate needs two readings (#243, rule 39): the first
+/// reading, two readings without time between them and a sample in which none of the interfaces
+/// was counted the time before give no rate (`None`), never 0. Without any up interface nothing
+/// can move, a measured 0. Over any time above 1 ms (the floor keeps two readings a moment apart
+/// from making a burst of a few bytes).
+///
+/// Utilisation is there only with a link speed and the rates (rule 40).
 pub fn net_delta<K: PartialEq>(prev: Option<&NetMark<K>>, now: Instant, ifs: &[NetCounters<K>], link_bps: u64) -> NetworkSample {
-    let mut n = NetworkSample { available: true, ..Default::default() };
-    if let Some((t, before)) = prev {
-        let dt = now.saturating_duration_since(*t).as_secs_f64().max(1e-3);
-        let (mut rx, mut tx) = (0.0, 0.0);
+    let mut n = NetworkSample { link_bps: (link_bps > 0).then_some(link_bps as f64), ..Default::default() };
+    if let Some((t, before)) = prev.filter(|(t, _)| now > *t) {
+        let dt = now.duration_since(*t).as_secs_f64().max(1e-3);
+        let (mut rx, mut tx, mut counted) = (0.0, 0.0, 0);
         for (id, r, s) in ifs {
             let Some((_, pr, ps)) = before.iter().find(|b| b.0 == *id) else { continue };
             rx += r.saturating_sub(*pr) as f64;
             tx += s.saturating_sub(*ps) as f64;
+            counted += 1;
         }
-        n.rx_bps = rx / dt;
-        n.tx_bps = tx / dt;
+        if counted > 0 || ifs.is_empty() {
+            n.rx_bps = Some(rx / dt);
+            n.tx_bps = Some(tx / dt);
+        }
     }
-    n.link_bps = link_bps as f64;
-    if link_bps > 0 {
-        let bits = (n.rx_bps + n.tx_bps) * 8.0;
-        n.utilization_pct = (bits / link_bps as f64 * 100.0).clamp(0.0, 100.0) as f32;
+    if let (Some(link), Some(rx), Some(tx)) = (n.link_bps, n.rx_bps, n.tx_bps) {
+        n.utilization_pct = Some(((rx + tx) * 8.0 / link * 100.0).clamp(0.0, 100.0) as f32);
     }
     n
 }
@@ -257,7 +258,7 @@ pub fn volumes_storage(disks: &[DiskUse], space_of: impl Fn(&str) -> Option<(u64
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn windows_drive(d: &DiskUse, model: &str, firmware: &str) -> DiskDrive {
     let name = format!("Disk {}", d.0);
-    DiskDrive { id: d.0.to_string(), title: disk_title(&name, &d.1), name, volumes: d.1.clone(), model: model.to_string(), firmware: firmware.to_string(), active_pct: d.2, read_bps: d.3, write_bps: d.4, space: None, temperature: None }
+    DiskDrive { id: d.0.to_string(), title: disk_title(&name, &d.1), name, volumes: d.1.clone(), model: model.to_string(), firmware: firmware.to_string(), active_pct: Some(d.2), read_bps: Some(d.3), write_bps: Some(d.4), space: None, temperature: None }
 }
 
 /// A disk's model from the vendor and product its device reports, either of which may be empty
@@ -588,7 +589,7 @@ mod tests {
         assert!(pdh_disks(&[], &read, &write).is_empty());
         let d = windows_drive(&disks[1], "Samsung SSD 990 PRO 2TB", "4B2QJXD7");
         assert_eq!((d.id.as_str(), d.name.as_str(), d.volumes.as_str(), d.title.as_str(), d.model.as_str()), ("1", "Disk 1", "E:", "Disk 1 (E:)", "Samsung SSD 990 PRO 2TB"));
-        assert_eq!((d.active_pct, d.read_bps, d.write_bps), (60.0, 2000.0, 300.0));
+        assert_eq!((d.active_pct, d.read_bps, d.write_bps), (Some(60.0), Some(2000.0), Some(300.0)));
         assert_eq!(windows_drive(&disks[2], "", "").title, "Disk 2");
     }
 
@@ -694,17 +695,25 @@ mod tests {
     #[test]
     fn net_rates_and_utilization() {
         let t0 = Instant::now();
-        let first = net_delta::<u32>(None, t0, &[(1, 1000, 2000)], 0);
-        assert!(first.available);
-        assert_eq!((first.rx_bps, first.tx_bps, first.utilization_pct), (0.0, 0.0, 0.0));
+        // The first reading has no rate: no reading, not 0 (#243, rule 39); its link speed is known.
+        let first = net_delta::<u32>(None, t0, &[(1, 1000, 2000)], 8_000);
+        assert_eq!((first.rx_bps, first.tx_bps, first.utilization_pct, first.link_bps), (None, None, None, Some(8000.0)));
         let t1 = t0 + Duration::from_secs(2);
         let n = net_delta(Some(&(t0, vec![(1, 1000, 2000)])), t1, &[(1, 3000, 2500)], 8_000);
-        assert_eq!((n.rx_bps, n.tx_bps, n.link_bps), (1000.0, 250.0, 8000.0));
-        assert!((n.utilization_pct - 100.0).abs() < 1e-4);
+        assert_eq!((n.rx_bps, n.tx_bps, n.link_bps), (Some(1000.0), Some(250.0), Some(8000.0)));
+        assert!(n.utilization_pct.is_some_and(|u| (u - 100.0).abs() < 1e-4));
         let n = net_delta(Some(&(t0, vec![(1, 1000, 2000)])), t1, &[(1, 1000, 2000)], 1_000_000_000);
-        assert_eq!(n.utilization_pct, 0.0);
-        // A counter reset reads as no traffic.
-        assert_eq!(net_delta(Some(&(t0, vec![(1, 5000, 5000)])), t1, &[(1, 10, 10)], 0).rx_bps, 0.0);
+        assert_eq!(n.utilization_pct, Some(0.0), "idle on a known link: a measured 0");
+        // No link speed: no utilisation and no link speed, never 0 (rule 40).
+        let n = net_delta(Some(&(t0, vec![(1, 1000, 2000)])), t1, &[(1, 3000, 2500)], 0);
+        assert_eq!((n.rx_bps, n.link_bps, n.utilization_pct), (Some(1000.0), None, None));
+        // A counter reset reads as no traffic on that interface.
+        assert_eq!(net_delta(Some(&(t0, vec![(1, 5000, 5000)])), t1, &[(1, 10, 10)], 0).rx_bps, Some(0.0));
+        // No time between two readings, or no interface read both times: no reading.
+        assert_eq!(net_delta(Some(&(t1, vec![(1, 1000, 2000)])), t1, &[(1, 3000, 2500)], 0).rx_bps, None);
+        assert_eq!(net_delta(Some(&(t0, vec![(1, 1000, 2000)])), t1, &[(2, 3000, 2500)], 0).rx_bps, None);
+        // No up interface at all: nothing can move, a measured 0.
+        assert_eq!(net_delta::<u32>(Some(&(t0, vec![(1, 1000, 2000)])), t1, &[], 0).rx_bps, Some(0.0));
     }
 
     /// Regression (#241, rule 5 of `metrics::props`, which the old sums fail): Wi-Fi drops for a
@@ -722,14 +731,14 @@ mod tests {
         let both = (t0, vec![(eth, 1_000, 0), (wifi, gb5, 0)]);
         // Wi-Fi down: not counted. Its share is gone, not negative.
         let down = net_delta(Some(&both), at(2), &[(eth, 3_000, 0)], 0);
-        assert_eq!(down.rx_bps, 1_000.0);
+        assert_eq!(down.rx_bps, Some(1_000.0));
         let down_mark = (at(2), vec![(eth, 3_000, 0)]);
         // Back up with 4 KB more than before: not 2.5 GB/s.
         let back = net_delta(Some(&down_mark), at(4), &[(eth, 5_000, 0), (wifi, gb5 + 4_000, 0)], 0);
-        assert_eq!(back.rx_bps, 1_000.0, "only eth0 can be measured");
+        assert_eq!(back.rx_bps, Some(1_000.0), "only eth0 can be measured");
         let back_mark = (at(4), vec![(eth, 5_000, 0), (wifi, gb5 + 4_000, 0)]);
         let next = net_delta(Some(&back_mark), at(6), &[(eth, 7_000, 0), (wifi, gb5 + 8_000, 0)], 0);
-        assert_eq!(next.rx_bps, 3_000.0, "and both from the next sample on");
+        assert_eq!(next.rx_bps, Some(3_000.0), "and both from the next sample on");
     }
 
     #[test]

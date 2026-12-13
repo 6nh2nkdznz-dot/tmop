@@ -9,10 +9,13 @@
 //! 1. A rate is never negative, NaN or infinite.
 //! 2. Where both readings are valid, a rate is the change of the counter divided by the real time
 //!    between the two readings.
-//! 3. The first reading gives no rate. A counter that went back (reset, a 32- or 64-bit counter
-//!    that wrapped, a device replaced) gives no rate, never a spike: hard faults
-//!    ([`super::faults::CounterRate`]) have no value for that sample, network and disk rates
-//!    count it as nothing moved (0).
+//! 3. The first reading gives no rate: no value at all, never 0 (#243; rule 39 in
+//!    [`super::reading`]). Nor do two readings without time between them, and for network and
+//!    disks a sample in which no interface or disk was read both times (another set of disks on
+//!    Linux). A counter that went back (reset, a 32- or 64-bit counter that wrapped, a device
+//!    replaced) gives no rate, never a spike: hard faults ([`super::faults::CounterRate`]) have
+//!    no value for that sample; a network interface or disk whose counter went back counts as
+//!    nothing moved (0) beside the others measured.
 //! 4. Hard faults: readings less than 0.2 s apart give no rate and the older reading is kept, so
 //!    the next rate covers the whole time; after a pause the rate is the average over the pause,
 //!    so rate x time is exactly what the counter moved.
@@ -54,8 +57,8 @@
 //!     between them is more than twice the slower of their intervals plus 0.25 s. So a late
 //!     sample is no gap, and a pause or sleep is one of its real length: the clock places every
 //!     sample at its real time, never one update after the one before.
-//! 20. A sample without a reading (no temperature, power, fault rate or CPU share) is stored as a
-//!     gap (NaN), never as 0.
+//! 20. A sample without a reading (no temperature, power, fault rate, CPU share, current clock,
+//!     network or disk rate; a disk that is gone) is stored as a gap (NaN), never as 0.
 //! 21. The clock: the newest sample has age 0, ages grow towards the older samples and are the
 //!     real time back from the newest in updates; the sample it finds nearest to a time is the
 //!     nearest one.
@@ -71,7 +74,7 @@
 //!     by the sample clock, so a sleep is a span over its 60 s limit and gives no value (rule 14).
 //!
 //! Rules 24-32 (from stored samples to points on screen, and the text printed beside them) carry
-//! the list on in [`crate::ui::graph_map`]; rules 33-37 (a reading is measured, estimated or
+//! the list on in [`crate::ui::graph_map`]; rules 33-41 (a reading is measured, estimated or
 //! unavailable, #243) in [`super::reading`].
 //!
 //! **Inputs left out, and why** (each is noted at its generator): a monotonic clock does not run
@@ -235,31 +238,47 @@ proptest! {
             })
             .collect();
         let n = net_delta(if first { None } else { Some(&prev) }, now, &ifs, link);
-        prop_assert!(n.available);
-        for v in [n.rx_bps, n.tx_bps] {
+        for v in [n.rx_bps, n.tx_bps].into_iter().flatten() {
             prop_assert!(v.is_finite() && v >= 0.0, "rule 1: {v}");
         }
-        prop_assert!((0.0..=100.0).contains(&n.utilization_pct), "{}", n.utilization_pct);
-        prop_assert_eq!(n.link_bps, link as f64);
+        prop_assert_eq!(n.rx_bps.is_some(), n.tx_bps.is_some());
+        // Rule 40: a link speed only where one is reported, never 0; utilisation only with it and
+        // the rates, within 0-100 %.
+        prop_assert_eq!(n.link_bps, (link > 0).then_some(link as f64), "rule 40");
+        prop_assert_eq!(n.utilization_pct.is_some(), link > 0 && n.rx_bps.is_some(), "rule 40: {:?}", n.utilization_pct);
+        if let Some(u) = n.utilization_pct {
+            prop_assert!((0.0..=100.0).contains(&u), "{u}");
+        }
         if first {
-            prop_assert_eq!((n.rx_bps, n.tx_bps), (0.0, 0.0), "rule 3: the first reading");
+            prop_assert_eq!((n.rx_bps, n.tx_bps), (None, None), "rule 3: the first reading has no rate, not 0");
             return Ok(());
         }
+        // Interfaces read both times; with none (and some up) or without time: no reading.
+        let counted = ifs.iter().filter(|i| before.contains_key(&i.0)).count();
+        if adv == 0 || (counted == 0 && !ifs.is_empty()) {
+            prop_assert_eq!((n.rx_bps, n.tx_bps), (None, None), "rule 3: nothing to compare");
+            return Ok(());
+        }
+        let (Some(rx), Some(tx)) = (n.rx_bps, n.tx_bps) else {
+            return Err(TestCaseError::fail("rule 2: two readings of the same interfaces give a rate"));
+        };
         let dt = (adv as f64 / 1000.0).max(1e-3);
         let moved = |pick: fn(&(u8, u64, u64)) -> u64, old: fn(&(u64, u64)) -> u64| -> f64 {
             ifs.iter().filter_map(|i| before.get(&i.0).map(|b| pick(i).saturating_sub(old(b)) as f64)).sum()
         };
-        prop_assert!(close(n.rx_bps, moved(|i| i.1, |b| b.0) / dt, 1e-9), "rule 2/5: rx {}", n.rx_bps);
-        prop_assert!(close(n.tx_bps, moved(|i| i.2, |b| b.1) / dt, 1e-9), "rule 2/5: tx {}", n.tx_bps);
-        if link > 0 {
-            let want = ((n.rx_bps + n.tx_bps) * 8.0 / link as f64 * 100.0).min(100.0);
-            prop_assert!(close(n.utilization_pct as f64, want, 1e-5), "{} vs {want}", n.utilization_pct);
+        prop_assert!(close(rx, moved(|i| i.1, |b| b.0) / dt, 1e-9), "rule 2/5: rx {rx}");
+        prop_assert!(close(tx, moved(|i| i.2, |b| b.1) / dt, 1e-9), "rule 2/5: tx {tx}");
+        if let Some(u) = n.utilization_pct {
+            let want = ((rx + tx) * 8.0 / link as f64 * 100.0).min(100.0);
+            prop_assert!(close(u as f64, want, 1e-5), "{u} vs {want}");
         }
-        // An interface not seen before, with any counters at all, changes nothing.
+        // An interface not seen before, with any counters at all, changes nothing; next to none
+        // counted (no interface was up before) it is no reading.
         let mut more = ifs.clone();
         more.push((200, u64::MAX, u64::MAX / 3));
         let m = net_delta(Some(&prev), now, &more, link);
-        prop_assert_eq!((m.rx_bps, m.tx_bps), (n.rx_bps, n.tx_bps), "rule 5: a new interface");
+        let want = if counted > 0 { (n.rx_bps, n.tx_bps) } else { (None, None) };
+        prop_assert_eq!((m.rx_bps, m.tx_bps), want, "rule 5: a new interface");
     }
 
     /// Rules 1, 3 and 6 for the disks of each backend.
@@ -317,27 +336,31 @@ proptest! {
         };
         let dt = Duration::from_millis(adv);
         let total = disk_delta(Some(&DiskTotals::of(&lp)), &DiskTotals::of(&lc), dt);
-        prop_assert!((0.0..=100.0).contains(&total.active_pct));
-        prop_assert!(total.read_bps.is_finite() && total.read_bps >= 0.0 && total.write_bps.is_finite() && total.write_bps >= 0.0);
-        if DiskTotals::of(&lp).disks != DiskTotals::of(&lc).disks || adv == 0 {
-            prop_assert_eq!((total.read_bps, total.write_bps, total.active_pct), (0.0, 0.0, 0.0), "another set of disks or no time: nothing to measure");
-        }
+        // Rule 3: another set of disks, no disks or no time: nothing to measure, no reading (not 0).
+        let comparable = DiskTotals::of(&lp).disks == DiskTotals::of(&lc).disks && adv > 0 && !lc.is_empty();
+        prop_assert_eq!((total.active_pct.is_some(), total.read_bps.is_some(), total.write_bps.is_some()), (comparable, comparable, comparable), "rule 3");
+        prop_assert!(total.active_pct.is_none_or(|a| (0.0..=100.0).contains(&a)));
+        prop_assert!([total.read_bps, total.write_bps].into_iter().flatten().all(|v| v.is_finite() && v >= 0.0), "rule 1");
         let drives = disk_drives(&lp, &lc, dt);
         prop_assert_eq!(drives.len(), lc.len());
         for d in &drives {
-            prop_assert!((0.0..=100.0).contains(&d.active_pct) && d.read_bps.is_finite() && d.read_bps >= 0.0 && d.write_bps.is_finite() && d.write_bps >= 0.0);
-            if !lp.iter().any(|p| p.name == d.id) {
-                prop_assert_eq!((d.read_bps, d.write_bps, d.active_pct), (0.0, 0.0, 0.0), "rule 6: a new disk");
-            }
+            prop_assert!(d.active_pct.is_none_or(|a| (0.0..=100.0).contains(&a)));
+            prop_assert!([d.read_bps, d.write_bps].into_iter().flatten().all(|v| v.is_finite() && v >= 0.0), "rule 1");
+            let read_before = lp.iter().any(|p| p.name == d.id) && adv > 0;
+            prop_assert_eq!((d.active_pct.is_some(), d.read_bps.is_some(), d.write_bps.is_some()), (read_before, read_before, read_before), "rule 6: a new disk has no reading, never 0");
         }
         // Rule 11 between the two Linux views: over the same disks the total's active time lies
         // between its disks' and is their average where none of them is cut off at 100 %.
         if same_disks && adv > 0 && !drives.is_empty() {
-            let (lo, hi) = drives.iter().fold((f32::MAX, f32::MIN), |(lo, hi), d| (lo.min(d.active_pct), hi.max(d.active_pct)));
-            prop_assert!(total.active_pct >= lo - 1e-3 && total.active_pct <= hi + 1e-3, "rule 11: {} outside {lo}..{hi}", total.active_pct);
+            let each: Vec<f32> = drives.iter().filter_map(|d| d.active_pct).collect();
+            let Some(total_active) = total.active_pct.filter(|_| each.len() == drives.len()) else {
+                return Err(TestCaseError::fail("the same disks over time have a reading"));
+            };
+            let (lo, hi) = each.iter().fold((f32::MAX, f32::MIN), |(lo, hi), a| (lo.min(*a), hi.max(*a)));
+            prop_assert!(total_active >= lo - 1e-3 && total_active <= hi + 1e-3, "rule 11: {total_active} outside {lo}..{hi}");
             if hi < 100.0 {
-                let mean = drives.iter().map(|d| d.active_pct as f64).sum::<f64>() / drives.len() as f64;
-                prop_assert!(close(total.active_pct as f64, mean, 1e-4), "rule 11: {} vs the disks' average {mean}", total.active_pct);
+                let mean = each.iter().map(|a| *a as f64).sum::<f64>() / each.len() as f64;
+                prop_assert!(close(total_active as f64, mean, 1e-4), "rule 11: {total_active} vs the disks' average {mean}");
             }
         }
         // macOS: `disk_rates` and `disk_drives` keyed by registry id.
@@ -354,22 +377,34 @@ proptest! {
                 (*id as u64, mc((n.read, n.written, if *di >= 0 { busy.saturating_add(*di as u64 * 64) } else { busy / 2 })))
             })
             .collect();
-        let (active, read, write) = disk_rates(&mp, &mn, dt);
-        prop_assert!((0.0..=100.0).contains(&active) && read.is_finite() && read >= 0.0 && write.is_finite() && write >= 0.0);
-        let mut measured = Vec::new();
+        let rates = disk_rates(&mp, &mn, dt);
+        let mut measured: Vec<(f32, f64, f64)> = Vec::new();
         for d in mac_drives(&mp, &mn, dt) {
-            prop_assert!((0.0..=100.0).contains(&d.active_pct) && d.read_bps.is_finite() && d.read_bps >= 0.0 && d.write_bps.is_finite() && d.write_bps >= 0.0);
-            if mp.contains_key(&d.id.parse::<u64>().expect("a registry id")) {
-                measured.push(d);
+            let read_before = mp.contains_key(&d.id.parse::<u64>().expect("a registry id")) && adv > 0;
+            match (d.active_pct, d.read_bps, d.write_bps) {
+                (Some(a), Some(r), Some(w)) => {
+                    prop_assert!(read_before, "rule 6: a new disk has no reading");
+                    prop_assert!((0.0..=100.0).contains(&a) && r.is_finite() && r >= 0.0 && w.is_finite() && w >= 0.0);
+                    measured.push((a, r, w));
+                }
+                (None, None, None) => prop_assert!(!read_before, "rule 3: a disk read both times has a reading"),
+                other => return Err(TestCaseError::fail(format!("all of a disk's figures or none: {other:?}"))),
             }
         }
+        // Rule 3: no disk read both times, or no time: no reading, never 0.
+        let Some((active, read, write)) = rates else {
+            prop_assert!(measured.is_empty(), "rule 3: disks were measured, yet no grouped reading");
+            return Ok(());
+        };
+        prop_assert!(!measured.is_empty(), "rule 3: a grouped reading without a disk measured");
+        prop_assert!((0.0..=100.0).contains(&active) && read.is_finite() && read >= 0.0 && write.is_finite() && write >= 0.0);
         // Rules 6 and 11 between the two macOS views: the grouped active time is the average of
         // the disks measured, each cut off at 100 % on its own, and the rates are their sum.
-        let mean = if measured.is_empty() { 0.0 } else { measured.iter().map(|d| d.active_pct as f64).sum::<f64>() / measured.len() as f64 };
+        let mean = measured.iter().map(|d| d.0 as f64).sum::<f64>() / measured.len() as f64;
         prop_assert!(close(active as f64, mean, 1e-4), "rule 11: {active} vs the disks' average {mean}");
         // (Unless the bytes of one interval pass u64::MAX, where the sum saturates.)
         let secs = dt.as_secs_f64().max(1e-3);
-        for (got, each) in [(read, measured.iter().map(|d| d.read_bps).sum::<f64>()), (write, measured.iter().map(|d| d.write_bps).sum())] {
+        for (got, each) in [(read, measured.iter().map(|d| d.1).sum::<f64>()), (write, measured.iter().map(|d| d.2).sum())] {
             if each * secs < u64::MAX as f64 {
                 prop_assert!(close(got, each, 1e-9), "rule 6: {got} vs the disks' sum {each}");
             }
@@ -678,6 +713,11 @@ proptest! {
             snap.cpu.total_pct = Some(i as f32);
             snap.cpu.per_core_pct = vec![Some(i as f32); p.cores];
             snap.memory.hard_faults = p.faults;
+            // The same samples without a network or disk rate and without a current clock (rules
+            // 20 and 38-39, #243).
+            snap.network.rx_bps = p.faults.map(f64::from);
+            snap.disk.active_pct = p.faults;
+            snap.cpu.current_mhz = p.faults.map(|f| f as u32 + 1);
             // Every third sample without a kernel share (rule 20, #243).
             snap.cpu.kernel_pct = (!i.is_multiple_of(3)).then_some(i as f32);
             let gap = all.last().is_some_and(|b| want_gap(t - b.0, last_iv, p.interval));
@@ -712,6 +752,12 @@ proptest! {
             }
             for (k, v) in h.hard_faults.values.iter().enumerate() {
                 prop_assert_eq!(v.to_bits(), faults[faults.len() - n + k].to_bits(), "rule 20: no rate is NaN, not 0");
+            }
+            for (k, ((rx, disk), clock)) in h.net_rx.values.iter().zip(&h.disk.values).zip(&h.clock.values).enumerate() {
+                let want = faults[faults.len() - n + k];
+                prop_assert_eq!((rx.to_bits(), disk.to_bits()), (want.to_bits(), want.to_bits()), "rule 20: no network or disk rate is NaN, not 0");
+                prop_assert_eq!(clock.is_nan(), want.is_nan(), "rules 20 and 38: no current clock is NaN, not 0");
+                prop_assert!(h.net_tx.values[k].is_nan() && h.disk_read.values[k].is_nan(), "never set: no reading");
             }
             for (k, v) in h.kernel.values.iter().enumerate() {
                 let i = kept[k].1 as usize;

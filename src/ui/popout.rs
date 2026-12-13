@@ -53,7 +53,7 @@ pub fn reading(q: Quadrant, fd: &FrameData<'_>, fahrenheit: bool) -> Reading {
     let sm = fd.smooth;
     let pct = |v: f32| Some((v / 100.0).clamp(0.0, 1.0));
     match q {
-        Quadrant::Cpu => Reading { quadrant: q, fraction: sm.cpu.and_then(pct), text: s.cpu.total().text(pct0), aux: s.cpu.current_mhz.map(|m| format!("{:.2} GHz", m as f32 / 1000.0)).unwrap_or_default() },
+        Quadrant::Cpu => Reading { quadrant: q, fraction: sm.cpu.and_then(pct), text: s.cpu.total().text(pct0), aux: super::speed_text(s.cpu.clock(), s.cpu.base_mhz).unwrap_or_default() },
         Quadrant::Memory => Reading {
             quadrant: q,
             fraction: pct(sm.memory),
@@ -73,15 +73,20 @@ pub fn reading(q: Quadrant, fd: &FrameData<'_>, fahrenheit: bool) -> Reading {
             },
             aux: if s.gpu.dedicated_used > 0 { format!("{:.1} GB", s.gpu.dedicated_used as f64 / 1073741824.0) } else { String::new() },
         },
-        Quadrant::Disk if !s.disk_known() => Reading { quadrant: q, fraction: None, text: "N/A".into(), aux: String::new() },
-        // Separated disks share the tile like separated GPUs: "12% / 3%".
-        Quadrant::Disk => Reading { quadrant: q, fraction: pct(sm.disk), text: if fd.disks_separated { super::disk_drives::active_times(&s.disk.drives) } else { format!("{:.0}%", s.disk.active_pct) }, aux: format!("R {}  W {}", format_rate(s.disk.read_bps), format_rate(s.disk.write_bps)) },
-        Quadrant::Network if !s.net_known() => Reading { quadrant: q, fraction: None, text: "N/A".into(), aux: String::new() },
+        // No reading (the first sample, counters that could not be read) is a dash with no meter
+        // and no rates under it (#243, rule 39). Separated disks share the tile like separated
+        // GPUs: "12% / 3%".
+        Quadrant::Disk => Reading {
+            quadrant: q,
+            fraction: sm.disk.and_then(pct),
+            text: if fd.disks_separated { super::disk_drives::active_times(&s.disk.drives) } else { s.disk.active().text(pct0) },
+            aux: if s.disk_known() { format!("R {}  W {}", s.disk.read().text(format_rate), s.disk.write().text(format_rate)) } else { String::new() },
+        },
         Quadrant::Network => Reading {
             quadrant: q,
-            fraction: pct(sm.net),
-            text: format_rate(s.network.rx_bps + s.network.tx_bps),
-            aux: format!("\u{2193}{} \u{2191}{}", format_rate(s.network.rx_bps), format_rate(s.network.tx_bps)),
+            fraction: sm.net.and_then(pct),
+            text: s.network.total().text(format_rate),
+            aux: if s.net_known() { format!("\u{2193}{} \u{2191}{}", s.network.rx().text(format_rate), s.network.tx().text(format_rate)) } else { String::new() },
         },
         Quadrant::Thermal => match s.thermal.hottest() {
             Some(h) => Reading {

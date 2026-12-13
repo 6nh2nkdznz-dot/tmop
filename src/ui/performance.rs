@@ -14,7 +14,7 @@ use super::widgets::{self, draw_graph, Button, ButtonSize, Graph, GraphLine, Ico
 use super::{App, Device, FrameData};
 use crate::docker::model::{Container, EngineStatus};
 use crate::metrics::drive_temp::Level as DriveLevel;
-use crate::metrics::reading::{pct0, Reading};
+use crate::metrics::reading::{ghz, pct0, Reading, NONE_TEXT};
 use crate::metrics::{Clock, DiskDrive, History, SampleStamps, GpuAdapter, GpuTempKind, Series, SOURCES};
 use crate::process::{format_bytes, format_rate};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Shape, Stroke};
@@ -327,7 +327,8 @@ impl App {
         let c = fd.metric(d.key());
         match d {
             Device::Cpu => {
-                let ghz = s.cpu.current_mhz.filter(|_| self.caps.clocks).map(|m| format!(" \u{b7} {:.2} GHz", m as f32 / 1000.0)).unwrap_or_default();
+                // Only a live clock; the base clock is no reading of the speed (#243, rule 38).
+                let ghz = s.cpu.clock().value().map(|m| format!(" \u{b7} {}", ghz(m))).unwrap_or_default();
                 DevView { value: format!("{}{ghz}", s.cpu.total().text(pct0)), lines: vec![(&fd.hist.cpu, c, (0.0, 100.0))], dashed_second: false }
             }
             Device::Memory => DevView {
@@ -340,10 +341,13 @@ impl App {
                 lines: vec![(&fd.hist.gpu, c, (0.0, 100.0))],
                 dashed_second: false,
             },
-            Device::Disk => DevView { value: if s.disk_known() { format!("{:.0}%", s.disk.active_pct) } else { "\u{2014}".to_string() }, lines: vec![(&fd.hist.disk, c, (0.0, 100.0))], dashed_second: false },
+            Device::Disk => DevView { value: s.disk.active().text(pct0), lines: vec![(&fd.hist.disk, c, (0.0, 100.0))], dashed_second: false },
             Device::Network => {
                 let peak = fd.hist.net_rx.max().max(fd.hist.net_tx.max()).max(1024.0);
-                let value = if s.net_known() { rate_pair(s.network.rx_bps, s.network.tx_bps) } else { "\u{2014}".to_string() };
+                let value = match (s.network.rx().value(), s.network.tx().value()) {
+                    (Some(rx), Some(tx)) => rate_pair(rx, tx),
+                    _ => NONE_TEXT.to_string(),
+                };
                 DevView { value, lines: vec![(&fd.hist.net_rx, c, (0.0, peak)), (&fd.hist.net_tx, c, (0.0, peak))], dashed_second: true }
             }
             Device::Thermal => DevView {
@@ -432,7 +436,7 @@ impl App {
             }
             let view = match (adapter.and_then(|a| Some((a, fd.hist.gpu_adapter(&a.id)?))), drive.and_then(|v| Some((v, fd.hist.disk_drive(&v.id)?)))) {
                 (Some((a, series)), _) => DevView { value: format!("{:.0}%", a.utilization_pct), lines: vec![(series, fd.metric("gpu"), (0.0, 100.0))], dashed_second: false },
-                (_, Some((v, series))) => DevView { value: format!("{:.0}%", v.active_pct), lines: vec![(&series.active, fd.metric("disk"), (0.0, 100.0))], dashed_second: false },
+                (_, Some((v, series))) => DevView { value: v.active().text(pct0), lines: vec![(&series.active, fd.metric("disk"), (0.0, 100.0))], dashed_second: false },
                 _ => self.dev_view(d, fd),
             };
             let gpu_title;
@@ -505,7 +509,7 @@ impl App {
                 let (ph, hover) = plot(ui, &pc, "cpu", ix, cy, gw, 200.0, 36.0, &percent_labels(), &lines, &readout);
                 if figure {
                     let temp = s.thermal.cpu.as_ref().map(|c| c.1).or_else(|| s.thermal.board_max_c()).map(|t| self.temp(t)).unwrap_or_else(|| "\u{2014}".to_string());
-                    let ghz = s.cpu.current_mhz.filter(|_| self.caps.clocks).map(|m| format!(" \u{b7} {:.2} GHz", m as f32 / 1000.0)).unwrap_or_default();
+                    let ghz = s.cpu.clock().value().map(|m| format!(" \u{b7} {}", ghz(m))).unwrap_or_default();
                     let l3 = if det.l3 > 0 { format!(" \u{b7} L3 {}", format_bytes(det.l3 as f64)) } else { String::new() };
                     let die = format!("{}C / {}T{ghz}{l3}", det.cores, threads);
                     let ghz_of = |m: Option<u32>| m.map(|m| format!("{:.2} GHz", m as f32 / 1000.0)).unwrap_or_else(|| "\u{2014}".to_string());
@@ -683,26 +687,27 @@ impl App {
                 // The grouped figures, or those of the disk shown on its own.
                 let one = self.selected_drive(fd).and_then(|(_, d)| Some((d, fd.hist.disk_drive(&d.id)?)));
                 let (title, sub) = one.map_or(("Disk", SOURCES.disk), |(d, _)| (d.title.as_str(), drive_subtitle(d)));
-                let (active, shown_active, read_bps, write_bps) = match one {
-                    Some((d, _)) => (d.active_pct, d.active_pct, d.read_bps, d.write_bps),
-                    None => (s.disk.active_pct, fd.smooth.disk, s.disk.read_bps, s.disk.write_bps),
+                // No reading (the first sample, counters that could not be read) is a dash (#243).
+                let (active, shown_active, read_r, write_r) = match one {
+                    Some((d, _)) => (d.active(), d.active(), d.read(), d.write()),
+                    None => (s.disk.active(), fd.smooth.disk_share(), s.disk.read(), s.disk.write()),
                 };
                 let (h_active, h_read, h_write) = match one {
                     Some((_, h)) => (&h.active, &h.read, &h.write),
                     None => (&fd.hist.disk, &fd.hist.disk_read, &fd.hist.disk_write),
                 };
-                let value = if s.disk_known() { (format!("{shown_active:.0}"), "%".into()) } else { ("\u{2014}".to_string(), String::new()) };
-                let hd = Head { title, sub: sub.into(), value, side: format!("R {} \u{b7} W {}", format_rate(read_bps), format_rate(write_bps)) };
+                let value = shown_active.text_unit(|v| format!("{v:.0}"), "%");
+                let hd = Head { title, sub: sub.into(), value, side: format!("R {} \u{b7} W {}", read_r.text(format_rate), write_r.text(format_rate)) };
                 cy += head(&p, &pal, ix, cy, iw, &hd) + 10.0;
                 let lines = [PlotLine::new(h_active, c, (0.0, 100.0))];
-                let readout = |age: usize| format!("{} \u{b7} {:.0}%", pc.ago(age), at(h_active, age));
+                let readout = |age: usize| format!("{} \u{b7} {}", pc.ago(age), share_at(h_active, age));
                 let (ph, hover) = plot(ui, &pc, "disk", ix, cy, gw, 150.0, 36.0, &percent_labels(), &lines, &readout);
                 if figure {
                     let which = match one {
                         Some((d, _)) => ("Disk", d.name.clone()),
                         None => ("Disks", "all physical disks".to_string()),
                     };
-                    let labels = [which, ("Read", format_rate(read_bps)), ("Write", format_rate(write_bps)), ("Active time", format!("{active:.1}%"))];
+                    let labels = [which, ("Read", read_r.text(format_rate)), ("Write", write_r.text(format_rate)), ("Active time", active.text(|a| format!("{a:.1}%")))];
                     figure_at(&p, &pal, Exploded::Disk, ix + gw, cy, 194.0, &labels);
                 }
                 cy += ph + 10.0;
@@ -710,12 +715,12 @@ impl App {
                 cy += 34.0;
                 let m = widgets::eased(ui.ctx(), "perf-disk-rate", h_read.max().max(h_write.max()).max(1024.0 * 1024.0));
                 let lines = [PlotLine::new(h_read, c, (0.0, m)), PlotLine::new(h_write, write, (0.0, m))];
-                let readout = |age: usize| format!("{} \u{b7} R {} \u{b7} W {}", pc.ago(age), format_rate(at(h_read, age) as f64), format_rate(at(h_write, age) as f64));
+                let readout = |age: usize| format!("{} \u{b7} R {} \u{b7} W {}", pc.ago(age), rate_at(h_read, age), rate_at(h_write, age));
                 let (ph, hover) = plot(ui, &pc, "disk-rate", ix, cy, iw, 130.0, 64.0, &rate_labels(m), &lines, &readout);
                 cy += ph + 10.0;
                 legend_row(&p, &pal, ix + 64.0, cy + 12.0, &[("Read", c, false), ("Write", write, false)], hover.as_deref(), ix + iw);
                 cy += 24.0;
-                let mut facts = vec![("Active time".to_string(), format!("{active:.1}%")), ("Read speed".to_string(), format_rate(read_bps)), ("Write speed".to_string(), format_rate(write_bps))];
+                let mut facts = vec![("Active time".to_string(), active.text(|a| format!("{a:.1}%"))), ("Read speed".to_string(), read_r.text(format_rate)), ("Write speed".to_string(), write_r.text(format_rate))];
                 // Only when the disk reports one.
                 if let Some((d, _)) = one.filter(|(d, _)| !d.firmware.is_empty()) {
                     facts.push(("Firmware".to_string(), d.firmware.clone()));
@@ -743,27 +748,29 @@ impl App {
             }
             Device::Network => {
                 let c = fd.metric("network");
-                let (num, unit) = if s.net_known() { split_unit(&format_rate(s.network.rx_bps + s.network.tx_bps)) } else { ("\u{2014}".to_string(), String::new()) };
-                let hd = Head { title: "Network", sub: SOURCES.network.into(), value: (num, unit), side: if s.network.link_bps > 0.0 { format!("{:.2}% of link", s.network.utilization_pct) } else { String::new() } };
+                // No reading is a dash; the share of the link only with a known link speed (#243,
+                // rules 39 and 40).
+                let (num, unit) = split_unit(&s.network.total().text(format_rate));
+                let hd = Head { title: "Network", sub: SOURCES.network.into(), value: (num, unit), side: s.network.utilization().value().map(|u| format!("{u:.2}% of link")).unwrap_or_default() };
                 cy += head(&p, &pal, ix, cy, iw, &hd) + 10.0;
                 let m = widgets::eased(ui.ctx(), "perf-net-rate", fd.hist.net_rx.max().max(fd.hist.net_tx.max()).max(100.0 * 1024.0));
                 let lines = [PlotLine::new(&fd.hist.net_rx, c, (0.0, m)), PlotLine::new(&fd.hist.net_tx, c, (0.0, m)).dashed(c)];
-                let readout = |age: usize| format!("{} \u{b7} \u{2193} {} \u{b7} \u{2191} {}", pc.ago(age), format_rate(at(&fd.hist.net_rx, age) as f64), format_rate(at(&fd.hist.net_tx, age) as f64));
+                let readout = |age: usize| format!("{} \u{b7} \u{2193} {} \u{b7} \u{2191} {}", pc.ago(age), rate_at(&fd.hist.net_rx, age), rate_at(&fd.hist.net_tx, age));
                 let (ph, hover) = plot(ui, &pc, "network", ix, cy, gw, 200.0, 64.0, &rate_labels(m), &lines, &readout);
                 if figure {
                     let n = &s.network;
-                    let link = link_speed_text(n.link_bps);
-                    let labels = [("Receive", format!("\u{2193} {}", format_rate(n.rx_bps))), ("Send", format!("\u{2191} {}", format_rate(n.tx_bps))), ("Utilization", link_use_text(n.link_bps, n.utilization_pct)), ("Link speed", link)];
+                    let link = link_speed_text(n.link());
+                    let labels = [("Receive", format!("\u{2193} {}", n.rx().text(format_rate))), ("Send", format!("\u{2191} {}", n.tx().text(format_rate))), ("Utilization", link_use_text(n.utilization())), ("Link speed", link)];
                     figure_at(&p, &pal, Exploded::Network, ix + gw, cy, 200.0, &labels);
                 }
                 cy += ph + 10.0;
                 legend_row(&p, &pal, ix + 64.0, cy + 12.0, &[("Receive", c, false), ("Send", c, true)], hover.as_deref(), ix + gw);
                 cy += 24.0;
                 let facts = vec![
-                    ("Receive".to_string(), format_rate(s.network.rx_bps)),
-                    ("Send".to_string(), format_rate(s.network.tx_bps)),
-                    ("Link speed".to_string(), link_speed_text(s.network.link_bps)),
-                    ("Utilization".to_string(), link_use_text(s.network.link_bps, s.network.utilization_pct)),
+                    ("Receive".to_string(), s.network.rx().text(format_rate)),
+                    ("Send".to_string(), s.network.tx().text(format_rate)),
+                    ("Link speed".to_string(), link_speed_text(s.network.link())),
+                    ("Utilization".to_string(), link_use_text(s.network.utilization())),
                 ];
                 cy += dl(&p, &pal, ix, cy, iw, &facts);
             }
@@ -941,7 +948,9 @@ impl App {
 
         // Facts under the cores.
         let facts: Vec<(String, String)> = [
-            self.caps.clocks.then(|| ("Speed".to_string(), s.cpu.current_mhz.map(|m| format!("{:.2} GHz", m as f32 / 1000.0)).unwrap_or_else(|| "N/A".into()))),
+            // The current clock only: without a live one a dash, and the base clock under its own
+            // name below (#243, rule 38).
+            self.caps.clocks.then(|| ("Speed".to_string(), s.cpu.clock().text(ghz))),
             self.caps.thermal.then(|| ("Temp".to_string(), s.thermal.cpu.as_ref().map(|c| c.1).or_else(|| s.thermal.board_max_c()).map(|t| self.temp(t)).unwrap_or_else(|| "\u{2014}".into()))),
             Some(("Processes".to_string(), s.process_count.to_string())),
             Some(("Threads".to_string(), s.thread_count.to_string())),
@@ -1094,11 +1103,11 @@ impl App {
         let det = self.pro.cpu_details.clone().unwrap_or_default();
         let yes_no = |b: Option<bool>| b.map(|v| if v { "Yes" } else { "No" }.to_string()).unwrap_or_else(|| "Unknown".into());
         let plan = self.pro.power.ok().map(|i| i.scheme_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "\u{2014}".into());
-        let ghz = |m: Option<u32>| m.map(|m| format!("{:.2} GHz", m as f32 / 1000.0)).unwrap_or_else(|| "N/A".into());
+        let speed = |m: Option<u32>| Reading::measured(m).text(ghz);
         let clocks = [
-            ("Base speed", ghz(s.cpu.base_mhz)),
-            ("Boost speed", ghz(s.cpu.boost_mhz)),
-            ("Fastest core", s.cpu.per_core_mhz.iter().max().map(|m| format!("{:.2} GHz", *m as f32 / 1000.0)).unwrap_or_else(|| "N/A".into())),
+            ("Base speed", speed(s.cpu.base_mhz)),
+            ("Boost speed", speed(s.cpu.boost_mhz)),
+            ("Fastest core", s.cpu.fastest_core().text(ghz)),
         ];
         let items: Vec<(String, String, bool, Option<Color32>)> = clocks
             .into_iter()
@@ -1412,7 +1421,18 @@ fn at(s: &Series, age: usize) -> f32 {
 /// A CPU share `age` updates old as the hover readout writes it: "\u{2014}" for a sample without
 /// one (NaN in the history, #243) or one the series does not have.
 fn share_at(s: &Series, age: usize) -> String {
-    Reading::measured(s.values.len().checked_sub(1 + age).and_then(|i| s.values.get(i)).copied()).text(pct0)
+    value_at(s, age).text(pct0)
+}
+
+/// A rate `age` updates old as the hover readout writes it, "\u{2014}" for a sample without one
+/// (the first one, counters that could not be read; #243, rule 39).
+fn rate_at(s: &Series, age: usize) -> String {
+    value_at(s, age).text(|v| format_rate(v as f64))
+}
+
+/// The value `age` updates old, no reading for NaN or one the series does not have.
+fn value_at(s: &Series, age: usize) -> Reading<f32> {
+    Reading::measured(s.values.len().checked_sub(1 + age).and_then(|i| s.values.get(i)).copied())
 }
 
 /// "-m:ss" for a sample `age` updates old.
@@ -1548,21 +1568,14 @@ fn temp_or_none(c: f32, fmt: impl Fn(f32) -> String) -> String {
 }
 
 /// "1.0 Gb/s" for a link speed in bit/s; 0 is how a system that does not report it shows up.
-fn link_speed_text(bps: f64) -> String {
-    if bps > 0.0 {
-        format!("{:.1} Gb/s", bps / 1e9)
-    } else {
-        "Not reported".to_string()
-    }
+fn link_speed_text(link: Reading<f64>) -> String {
+    link.text(|bps| format!("{:.1} Gb/s", bps / 1e9))
 }
 
-/// Utilization of the link; unknown (as the link speed is) when the speed is.
-fn link_use_text(bps: f64, pct: f32) -> String {
-    if bps > 0.0 {
-        format!("{pct:.2}%")
-    } else {
-        "Not reported".to_string()
-    }
+/// Utilization of the link; no reading (as the link speed) when the speed is unknown (#243,
+/// rule 40).
+fn link_use_text(pct: Reading<f32>) -> String {
+    pct.text(|p| format!("{p:.2}%"))
 }
 
 fn dash_or(s: Option<String>) -> String {
@@ -1835,10 +1848,10 @@ mod tests {
 
     #[test]
     fn unknown_values_read_as_not_reported() {
-        assert_eq!(link_speed_text(0.0), "Not reported");
-        assert_eq!(link_speed_text(1e9), "1.0 Gb/s");
-        assert_eq!(link_use_text(0.0, 0.0), "Not reported");
-        assert_eq!(link_use_text(1e9, 2.5), "2.50%");
+        assert_eq!(link_speed_text(Reading::measured(None)), "\u{2014}");
+        assert_eq!(link_speed_text(Reading::measured(Some(1e9))), "1.0 Gb/s");
+        assert_eq!(link_use_text(Reading::measured(None)), "\u{2014}");
+        assert_eq!(link_use_text(Reading::measured(Some(2.5))), "2.50%");
         assert_eq!(temp_or_none(f32::NAN, |t| format!("{t}")), "no reading");
         assert_eq!(temp_or_none(41.0, |t| format!("{t:.0} C")), "41 C");
     }
