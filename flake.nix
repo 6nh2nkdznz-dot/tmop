@@ -2,7 +2,7 @@
   description = "TMOP (Task Manager OverPowered): a skinnable system monitor";
 
   # nixos-26.05: the newest stable release; its rustc (1.95 or newer) meets the 1.95 that
-  # egui/eframe 0.37 declare as rust-version. The exact revision is pinned in flake.lock.
+  # egui/eframe 0.38 declare as rust-version. The exact revision is pinned in flake.lock.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 
   outputs =

@@ -121,7 +121,7 @@ impl Run {
                 }
             }
             match write_png(&path, &image, self.popout.is_some()) {
-                Ok(()) => eprintln!("TMOP: wrote {} ({}x{})", path.display(), image.size[0], image.size[1]),
+                Ok(()) => eprintln!("TMOP: wrote {} ({}x{})", path.display(), image.width(), image.height()),
                 Err(e) => {
                     eprintln!("TMOP: cannot write {}: {e}", path.display());
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -162,11 +162,11 @@ impl Run {
 /// not black for [`Corners::Square`]; the centre pixel is opaque either way. Returns the pixel
 /// values found (as `r,g,b,a`, alpha premultiplied as read from the framebuffer).
 pub fn check_popout(image: &eframe::egui::ColorImage, corners: Corners) -> Result<String, String> {
-    let [w, h] = image.size;
+    let (w, h) = (image.width(), image.height());
     if w < 2 || h < 2 {
         return Err(format!("{w}x{h} image"));
     }
-    let px = |x: usize, y: usize| image.pixels[y * w + x];
+    let px = |x: usize, y: usize| image.pixels()[y * w + x];
     let rgba = |c: eframe::egui::Color32| format!("{},{},{},{}", c.r(), c.g(), c.b(), c.a());
     let edges = [px(0, 0), px(w - 1, 0), px(0, h - 1), px(w - 1, h - 1)];
     let centre = px(w / 2, h / 2);
@@ -185,9 +185,9 @@ pub fn check_popout(image: &eframe::egui::ColorImage, corners: Corners) -> Resul
 /// Writes `image` as an RGBA PNG: opaque, or with the framebuffer's alpha (`keep_alpha`,
 /// converted from premultiplied to the straight alpha PNG stores).
 pub fn write_png(path: &Path, image: &eframe::egui::ColorImage, keep_alpha: bool) -> Result<(), String> {
-    let [w, h] = image.size;
+    let (w, h) = (image.width(), image.height());
     let mut data = Vec::with_capacity(w * h * 4);
-    for p in &image.pixels {
+    for p in image.pixels() {
         if keep_alpha {
             data.extend_from_slice(&p.to_srgba_unmultiplied());
         } else {
@@ -278,7 +278,7 @@ mod tests {
     fn frame(inside: eframe::egui::Color32, corner: eframe::egui::Color32) -> eframe::egui::ColorImage {
         let mut img = eframe::egui::ColorImage::filled([40, 30], inside);
         for (x, y) in [(0, 0), (39, 0), (0, 29), (39, 29)] {
-            img.pixels[y * 40 + x] = corner;
+            img.pixels_mut()[y * 40 + x] = corner;
         }
         img
     }

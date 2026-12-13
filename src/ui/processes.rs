@@ -1244,11 +1244,17 @@ impl App {
                 if let Some(row) = scroll_to {
                     table = table.scroll_to_row(row, None);
                 }
+                // Where the header and the rows drawn end, and the lines between the columns (see
+                // `table::column_lines_below`).
+                let drawn_bottom = std::cell::Cell::new(f32::NEG_INFINITY);
+                let mut right_edges = Vec::with_capacity(cols.len());
                 table
                     .header(table::HEADER_H, |mut header| {
                         for (k, c) in cols.iter().enumerate() {
                             header.col(|ui| {
                                 let r = ui.max_rect();
+                                drawn_bottom.set(drawn_bottom.get().max(r.bottom()));
+                                right_edges.push(r.right());
                                 if !c.is_trend() && (r.width() - widths[k]).abs() > 1.0 {
                                     resized.push((c.id().to_string(), r.width()));
                                 }
@@ -1295,6 +1301,7 @@ impl App {
                                 for ci in 0..=cols.len() {
                                     row.col(|ui| {
                                         let r = ui.max_rect();
+                                        drawn_bottom.set(drawn_bottom.get().max(r.bottom()));
                                         let p = ui.painter();
                                         p.rect_filled(r, 0.0, with_alpha(pal.text, 0.02));
                                         p.line_segment([pos2(r.left(), r.top() + 0.5), pos2(r.right(), r.top() + 0.5)], Stroke::new(1.0_f32, pal.row_rule()));
@@ -1309,6 +1316,7 @@ impl App {
                                 for ci in 0..=cols.len() {
                                     row.col(|ui| {
                                         let r = ui.max_rect();
+                                        drawn_bottom.set(drawn_bottom.get().max(r.bottom()));
                                         ui.painter().rect_filled(r, 0.0, with_alpha(pal.text, 0.025));
                                         if ci == 0 {
                                             ui.painter().text(pos2(r.left() + 56.0, r.center().y), Align2::LEFT_CENTER, format!("+ {n} more processes"), theme::ui(13.0), pal.text_faint);
@@ -1349,6 +1357,7 @@ impl App {
                                     });
                                 }
                                 row.col(|ui| {
+                                    drawn_bottom.set(drawn_bottom.get().max(ui.max_rect().bottom()));
                                     cell_ui(ui, r, PCol::Data(Column::Name), &pal, CellCtx { kids: 0, ..cx }, icons, false, true);
                                 });
                                 let resp = row.response();
@@ -1382,6 +1391,11 @@ impl App {
                             }
                         });
                     });
+                // Only resizable columns have a line (none for the frame after a move).
+                if relayout {
+                    right_edges.clear();
+                }
+                table::column_lines_below(ui, &right_edges, drawn_bottom.get(), table_inner.bottom());
             });
         });
         if built.entries.is_empty() {
