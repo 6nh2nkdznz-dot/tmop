@@ -261,21 +261,27 @@ pub fn trace(out: &mut Trace, values: &VecDeque<f32>, at: &Placement<'_>, rect: 
             out.run.push(pos2(rect.right(), newest.y));
         }
         let start = out.pts.len();
-        if out.run.len() == 1 {
-            // A lone sample between gaps has no line to sit on: a dot.
-            if newest.x <= rect.right() + 0.5 {
-                out.pts.push(newest);
-                out.runs.push(Run { start, end: start + 1, dot: true, current });
+        if out.run.len() > 1 {
+            if smooth {
+                smooth_into(&out.run, y_clamp, &mut out.pts, &mut out.merged, &mut out.slopes);
+            } else {
+                out.pts.extend_from_slice(&out.run);
             }
-            continue;
+            cut_at_x(&mut out.pts, start, rect.right());
+            if out.pts.len() - start >= 2 {
+                out.runs.push(Run { start, end: out.pts.len(), dot: false, current });
+                continue;
+            }
+            // The smoothing merged the run into one point (samples under 0.05 px apart): a line
+            // of one point would not show, so it is a dot like a lone sample (rule 27).
+            out.pts.truncate(start);
         }
-        if smooth {
-            smooth_into(&out.run, y_clamp, &mut out.pts, &mut out.merged, &mut out.slopes);
-        } else {
-            out.pts.extend_from_slice(&out.run);
+        // A lone sample between gaps has no line to sit on: a dot, where it can be seen. Not one
+        // beyond the left edge (rule 28): the painter clipped it away anyway.
+        if newest.x <= rect.right() + 0.5 && newest.x >= rect.left() - 0.5 {
+            out.pts.push(newest);
+            out.runs.push(Run { start, end: start + 1, dot: true, current });
         }
-        cut_at_x(&mut out.pts, start, rect.right());
-        out.runs.push(Run { start, end: out.pts.len(), dot: false, current });
     }
 }
 
@@ -376,11 +382,20 @@ pub fn hover(at: &Placement<'_>, n: usize, pointer_x: f32) -> Option<Hover> {
     let u = axis.age_at(axis.right - pointer_x) - at.offset;
     let clock = at.clock.filter(|c| c.covers(n));
     let age_of = |a: usize| clock.map_or(a as f32, |c| c.age(a));
-    // The sample nearest in time.
-    let best = match clock {
+    // The sample nearest in time, then whichever of it and its neighbours is nearest on screen:
+    // on compressed time the two can differ (the scale shrinks towards the left, so the midpoint
+    // in time between two samples lies left of their midpoint on screen).
+    let near = match clock {
         Some(c) => c.nearest(u, n)?,
         None => Some(u.round().max(0.0) as usize).filter(|a| *a < n)?,
     };
+    let dist = |a: usize| (axis.x_of(age_of(a) + at.offset) - pointer_x).abs();
+    let mut best = near;
+    for a in [near.saturating_sub(1), (near + 1).min(n - 1)] {
+        if dist(a) < dist(best) {
+            best = a;
+        }
+    }
     Some(Hover { age: best, x: axis.x_of(age_of(best) + at.offset).min(axis.right) })
 }
 
@@ -434,3 +449,73 @@ pub(crate) fn raw_runs_of(values: &VecDeque<f32>, at: &Placement<'_>, x_min: f32
     t.bounds.iter().map(|&to| std::mem::replace(&mut from, to)..to).map(|r| t.raw[r].to_vec()).collect()
 }
 
+#[cfg(test)]
+mod props;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::{History, Snapshot};
+    use std::time::Duration;
+
+    /// A history of `(seconds, interval in ms, value)` samples.
+    fn history(samples: &[(f64, Option<u64>, f32)]) -> History {
+        let mut h = History::new(64);
+        for (t, iv, v) in samples {
+            let mut s = Snapshot::default();
+            s.cpu.total_pct = *v;
+            h.push_at(&s, *t, iv.map(Duration::from_millis));
+        }
+        h
+    }
+
+    fn drawn(h: &History, rect: Rect, p: f32, regions: u32, smooth: bool) -> Vec<(Vec<Pos2>, bool)> {
+        let mut t = Trace::default();
+        let at = Placement { clock: h.sample_clock(), axis: TimeAxis::new(rect.right(), rect.width(), p, regions), offset: 0.0 };
+        trace(&mut t, &h.cpu.values, &at, rect, YScale::new((0.0, 100.0)), smooth);
+        t.iter().map(|(pts, run)| (pts.to_vec(), run.dot)).collect()
+    }
+
+    /// Regression (rule 27, found by `every_run_leaves_a_mark_inside_the_rect`): two samples whose
+    /// points lie under 0.05 px apart (a long history in a narrow sparkline, at the smallest px per
+    /// update) were merged by the smoothing into a "line" of one point, which draws nothing,
+    /// while a lone sample is a dot. A short burst between two pauses vanished from such a graph.
+    #[test]
+    fn a_short_run_the_smoothing_merges_is_a_dot() {
+        // Two refreshes while paused: no interval, so one update apart, 0.02 px.
+        let h = history(&[(1.0, None, 0.0), (2.0, None, 0.0)]);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), eframe::egui::vec2(4.0, 4.0));
+        assert_eq!(drawn(&h, rect, MIN_PX_PER_UPDATE, 1, true), vec![(vec![pos2(4.0, 4.0)], true)]);
+        assert_eq!(drawn(&h, rect, MIN_PX_PER_UPDATE, 1, false), vec![(vec![pos2(3.98, 4.0), pos2(4.0, 4.0)], false)], "unsmoothed: a line");
+    }
+
+    /// Regression (rule 28, found by `every_run_leaves_a_mark_inside_the_rect`): a lone sample
+    /// beyond the left edge (the first one past the window, after a gap) was handed to the painter
+    /// as a dot far outside the graph. The painter's clip hid it, so nothing changes on screen.
+    #[test]
+    fn a_lone_sample_beyond_the_left_edge_is_no_dot() {
+        let h = history(&[(0.0, Some(1000), 50.0), (100.0, Some(1000), 50.0), (101.0, Some(1000), 50.0)]);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), eframe::egui::vec2(40.0, 10.0));
+        let runs = drawn(&h, rect, 2.0, 1, false);
+        assert_eq!(runs.len(), 1, "the newest two only: {runs:?}");
+        assert!(runs.iter().flat_map(|r| &r.0).all(|p| p.x >= 0.0));
+    }
+
+    /// Regression (rule 31, found by `the_pointer_reads_the_nearest_sample`): on compressed time
+    /// the pointer read out the sample nearest in time, which need not be the one nearest on
+    /// screen: the scale shrinks towards the left, so left of the middle between two samples the
+    /// older one is nearer on screen but the newer one nearer in time. Here the pointer sits on
+    /// the left edge, 299 px from the older sample and 869 px from the newer one, and the readout
+    /// named the newer.
+    #[test]
+    fn the_pointer_reads_the_sample_nearest_on_screen() {
+        let h = history(&[(1.0, None, 0.0), (49.565, Some(500), 0.0)]);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), eframe::egui::vec2(868.9, 4.0));
+        let at = Placement { clock: h.sample_clock(), axis: TimeAxis::new(rect.right(), rect.width(), 30.647701, 2), offset: 0.0 };
+        let hv = hover(&at, 2, 0.0).expect("a sample");
+        assert_eq!(hv.age, 1, "the older sample, at {}", at.axis.x_of(h.sample_clock().unwrap().age(1)));
+        // On uncompressed time, nearest in time is nearest on screen.
+        let flat = Placement { axis: TimeAxis::new(rect.right(), rect.width(), 30.647701, 1), ..at };
+        assert_eq!(hover(&flat, 2, 0.0).map(|h| h.age), Some(0), "u {}", flat.axis.age_at(868.9));
+    }
+}
