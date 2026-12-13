@@ -4,6 +4,7 @@
 use super::{legend_row, plot, PlotCtx, PlotLine};
 use crate::metrics::faults::FaultSource;
 use crate::metrics::{History, Snapshot, SOURCES};
+use crate::ui::graph_map;
 use crate::ui::theme;
 use crate::ui::widgets;
 use crate::ui::FrameData;
@@ -25,16 +26,7 @@ pub(super) fn shown(snap: &Snapshot, hist: &History) -> Option<FaultSource> {
 /// The top of the y axis for a peak of `max` per second: 1, 2 or 4 times a power of ten, at
 /// least [`FLOOR`], so the quarter labels are round numbers.
 pub(super) fn axis_top(max: f32) -> f32 {
-    let mut decade = FLOOR;
-    loop {
-        for m in [1.0, 2.0, 4.0] {
-            // No peak (NaN) is the floor.
-            if max.is_nan() || decade * m >= max {
-                return decade * m;
-            }
-        }
-        decade *= 10.0;
-    }
+    graph_map::round_top(max, FLOOR)
 }
 
 /// A count in few characters: "75", "2.5k", "40k", "1.2M".
@@ -87,7 +79,7 @@ pub(super) fn section(ui: &mut egui::Ui, pc: &PlotCtx<'_>, fd: &FrameData<'_>, x
     let labels = [1.0, 0.75, 0.5, 0.25, 0.0].map(|f| count_text(top * f));
     let lines = [PlotLine::new(series, c, (0.0, top))];
     let readout = |age: usize| {
-        let v = series.values.len().checked_sub(1 + age).and_then(|i| series.values.get(i)).copied();
+        let v = graph_map::value_at(&series.values, age);
         format!("{} \u{b7} {}", pc.ago(age), rate_text(v))
     };
     let mut cy = y + 6.0;

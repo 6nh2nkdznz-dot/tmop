@@ -7,6 +7,7 @@ use super::kit;
 use super::pro_pages::{page_layout, toolbar};
 use super::table::{self, Cell as TableCell, Col, TableState};
 use super::theme::{self, with_alpha, Palette};
+use super::graph_map;
 use super::widgets::{self, Button, ButtonKind, ButtonSize, Dot, Icon};
 use super::{App, FrameData};
 use crate::metrics::{Clock, History, SampleStamps, Series};
@@ -786,14 +787,7 @@ fn sum_tail(a: &Series, b: &Series, n: usize) -> Series {
 
 /// Value range of `s` with room around it, at least `min_span` wide, so small moves show.
 fn auto_range(s: &Series, min_span: f32) -> (f32, f32) {
-    let lo = s.values.iter().copied().fold(f32::MAX, f32::min);
-    let hi = s.values.iter().copied().fold(0.0, f32::max);
-    if lo > hi {
-        return (0.0, min_span.max(1.0));
-    }
-    let span = (hi - lo).max(min_span.max(1.0));
-    let mid = (hi + lo) / 2.0;
-    (mid - span * 0.6, mid + span * 0.6)
+    graph_map::auto_range(&s.values, min_span)
 }
 
 /// A checkbox in a 36 px chip; true when clicked.
