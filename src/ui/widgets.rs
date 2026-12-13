@@ -1292,6 +1292,13 @@ pub fn sparkline_static(p: &egui::Painter, rect: Rect, lines: &[(&Series, Color3
     spark_lines(p, rect, lines, fill, false, false, None, |_| false);
 }
 
+/// [`sparkline_static`] of samples taken at the times of `clock` (#242): placed by time, their
+/// time span fitted across the width. Without a clock that covers them, the same as
+/// [`sparkline_static`].
+pub fn sparkline_fitted(p: &egui::Painter, rect: Rect, lines: &[(&Series, Color32, (f32, f32))], fill: f32, clock: Option<Clock<'_>>) {
+    spark_lines(p, rect, lines, fill, false, false, clock, |_| false);
+}
+
 /// [`sparkline_timed`] with every line dashed and unfilled (`graphs.dashedSummary`).
 pub fn sparkline_dashed(p: &egui::Painter, rect: Rect, lines: &[(&Series, Color32, (f32, f32))], clock: Option<Clock<'_>>) {
     spark_lines(p, rect, lines, 0.0, true, true, clock, |_| true);
@@ -1335,7 +1342,7 @@ fn spark_lines(p: &egui::Painter, rect: Rect, lines: &[(&Series, Color32, (f32, 
     // A live series keeps a fixed time scale (its full history, see spark_px), so it grows in from
     // the right instead of stretching (every point moving) while the history fills.
     let n = lines.iter().map(|(s, _, _)| if live { s.capacity.max(s.values.len()) } else { s.values.len() }).max().unwrap_or(2).max(2);
-    let px = if live { spark_px(rect.width(), n) } else { rect.width() / (n - 1) as f32 };
+    let px = if live { spark_px(rect.width(), n) } else { graph_map::fit_px(rect.width(), n, clock) };
     let smooth = SPARK_SMOOTH.load(std::sync::atomic::Ordering::Relaxed);
     let (phase, glide) = if glide { spark_glide() } else { (0.0, false) };
     for (i, (series, color, range)) in lines.iter().enumerate() {

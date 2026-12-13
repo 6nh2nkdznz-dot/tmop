@@ -144,6 +144,14 @@ pub fn glide_offset(phase: f32, glide: bool, n: usize) -> f32 {
     if glide && n >= 2 { shift - 1.0 } else { shift }
 }
 
+/// Px per update that fits `n` samples across `width`: their time span where `clock` covers
+/// them, else `n - 1` updates (one per sample). Evenly spaced, the two are the same.
+pub fn fit_px(width: f32, n: usize, clock: Option<Clock<'_>>) -> f32 {
+    let n = n.max(2);
+    let span = clock.filter(|c| c.covers(n)).map(|c| c.age(n - 1)).filter(|a| *a > 0.0).unwrap_or((n - 1) as f32);
+    width / span
+}
+
 /// How the samples of one line are placed.
 #[derive(Clone, Copy, Debug)]
 pub struct Placement<'a> {
