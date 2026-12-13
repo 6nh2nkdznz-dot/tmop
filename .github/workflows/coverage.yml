@@ -21,9 +21,11 @@ jobs:
   coverage:
     name: Coverage (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    # Report only: a hiccup of the instrumented build must not turn a pull request red. A failing
-    # test fails the normal test jobs, which are the gate.
-    continue-on-error: true
+    # Report only: a hiccup of the coverage tooling must not turn a pull request red. Each step
+    # after the toolchain setup has continue-on-error, so the job itself ends green; the last step
+    # says in the summary and as a warning which step failed. (continue-on-error on the job alone
+    # leaves the job listed as failed in the checks of a pull request.) A failing test fails the
+    # normal test jobs, which are the gate.
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -47,11 +49,15 @@ jobs:
         with:
           key: coverage-${{ matrix.name }}
 
-      - uses: taiki-e/install-action@cargo-llvm-cov
+      - id: install
+        uses: taiki-e/install-action@cargo-llvm-cov
+        continue-on-error: true
 
       # The same headless X server as the Linux test job, so x11_finds_a_window runs and counts.
       - name: Xvfb
+        id: xvfb
         if: runner.os == 'Linux'
+        continue-on-error: true
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb x11-utils libxkbcommon-x11-0
@@ -63,9 +69,13 @@ jobs:
       # The same run as `cargo test --locked` in the CI workflow (default features, all targets),
       # instrumented. --ignore-run-fail: a failing test still gives a report.
       - name: Test with coverage
+        id: test
+        continue-on-error: true
         run: cargo llvm-cov --locked --no-report --ignore-run-fail
 
       - name: Reports
+        id: reports
+        continue-on-error: true
         run: |
           mkdir -p coverage
           cargo llvm-cov report --lcov --output-path coverage/lcov.info
@@ -73,10 +83,28 @@ jobs:
           cargo llvm-cov report --summary-only | tee coverage/summary.txt
 
       - name: Summary per module
+        id: summary
+        continue-on-error: true
         run: pwsh -NoProfile -File scripts/coverage-summary.ps1 -Lcov coverage/lcov.info -Title "${{ matrix.name }}" >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v7
+      - id: upload
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
         with:
           name: coverage-${{ matrix.name }}
           path: coverage
-          if-no-files-found: error
+          if-no-files-found: warn
+
+      - name: Say if coverage was not measured
+        if: always()
+        env:
+          OUTCOMES: install=${{ steps.install.outcome }} xvfb=${{ steps.xvfb.outcome }} test=${{ steps.test.outcome }} reports=${{ steps.reports.outcome }} summary=${{ steps.summary.outcome }} upload=${{ steps.upload.outcome }}
+        run: |
+          for o in $OUTCOMES; do
+            if [ "${o#*=}" = failure ]; then
+              msg="Coverage was not measured in this run (${{ matrix.name }}): step '${o%%=*}' failed"
+              echo "::warning::$msg"
+              echo "**$msg.** This is report only and does not fail the pull request; see the log of that step." >> "$GITHUB_STEP_SUMMARY"
+              break
+            fi
+          done
