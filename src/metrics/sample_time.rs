@@ -20,7 +20,9 @@
 //!
 //! Only sample times and what is measured against them use this clock: the history's stamps, the
 //! alerts' hold times, the CPU package power's span. Waits, timeouts, animation and repaint
-//! scheduling stay on `Instant`, the clock the system's own timers run on.
+//! scheduling stay on `Instant`, the clock the system's own timers run on. So do the counter
+//! rates; what multiplies a rate by a time span (App history's bytes) takes the span on their
+//! clock, `Snapshot::rate_secs`, not from the sample times.
 
 use std::time::Duration;
 
@@ -43,9 +45,15 @@ mod imp {
     const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
 
     pub fn now() -> Duration {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
-        if unsafe { libc::clock_gettime(CLOCK, &mut ts) } == 0 {
+        // Not a struct literal: on some targets (32-bit musl, glibc with 64-bit time) libc's
+        // timespec has private padding fields, and a literal would not compile there.
+        let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // SAFETY: `ts` points to writable memory of a timespec's size and alignment for the
+        // duration of the call; on success (0) the call has written all of it.
+        if unsafe { libc::clock_gettime(CLOCK, ts.as_mut_ptr()) } == 0 {
+            // SAFETY: initialised by the successful call above.
+            let ts = unsafe { ts.assume_init() };
+            // Both are non-negative and tv_nsec is below 10^9 on success (POSIX).
             Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
         } else {
             // Not reached on any supported kernel; the clock that does not count suspend is
@@ -79,7 +87,13 @@ mod tests {
     /// The clock never goes back and keeps pace with `Instant` while the machine is awake.
     #[test]
     fn advances_at_the_rate_of_real_time() {
-        let (a, i) = (now(), Instant::now());
+        // Each reading of this clock is bracketed by two of `Instant`, so the check holds however
+        // long the thread is descheduled between reads (a loaded CI runner): awake, both clocks
+        // run at the same rate (Linux: BOOTTIME is MONOTONIC plus the time suspended; macOS:
+        // the same mach ticks plus the time asleep; elsewhere the same clock).
+        let i0 = Instant::now();
+        let a = now();
+        let i1 = Instant::now();
         let mut prev = a;
         for _ in 0..1000 {
             let t = now();
@@ -87,12 +101,15 @@ mod tests {
             prev = t;
         }
         std::thread::sleep(Duration::from_millis(200));
-        let (b, e) = (now(), i.elapsed());
+        let i2 = Instant::now();
+        let b = now();
+        let i3 = Instant::now();
         let d = b - a;
-        assert!(d >= Duration::from_millis(200), "{d:?} over a 200 ms sleep");
-        // Both clocks read 200 ms or more; they agree to a few ms (scheduling between the reads).
-        let diff = d.abs_diff(e);
-        assert!(diff < Duration::from_millis(50), "this clock {d:?}, Instant {e:?}");
+        // Clock resolutions and rounding to whole nanoseconds; a sleep may end a tick early.
+        let slack = Duration::from_millis(2);
+        assert!(d + slack >= Duration::from_millis(200), "{d:?} over a 200 ms sleep");
+        let (inner, outer) = (i2 - i1, i3 - i0);
+        assert!(d + slack >= inner && d <= outer + slack, "this clock {d:?}, Instant between {inner:?} and {outer:?}");
     }
 
     /// On Linux it is CLOCK_BOOTTIME, the clock `/proc/uptime` is read from (the kernel's
