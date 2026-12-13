@@ -106,7 +106,8 @@ this way; the others follow in later steps.
 Rules 33-37, written out at the top of `reading.rs`, continue the numbered list: no reading is
 never shown as a number, a value shows as itself, an estimate always carries its mark, a CSV
 cell (and a Flight Recorder row) reads back as written, and an alert takes no input from no
-reading. They are checked with generated inputs in `reading.rs`, `src/pro/recorder.rs` and
+reading and fires only on a stretch its values stand for (no more than three samples in a row
+without one). They are checked with generated inputs in `reading.rs`, `src/pro/recorder.rs` and
 `src/alerts.rs`.
 
 `TMOP --dump` is written by a pure function of one sample (`src/dump.rs`). Its golden tests print

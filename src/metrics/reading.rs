@@ -12,7 +12,7 @@
 //! ([`crate::metrics::CpuSample::total`], ...) that wraps the `Option` in a [`Reading`]. A
 //! [`Reading`] is the only way from such a field to text, a CSV cell or a graph value:
 //! * text: the value, an estimate followed by [`ESTIMATE_MARK`] (" (est.)", the wording of the
-//!   "Power (est.)" column), no reading as [`NONE_TEXT`] ("â"; `--dump` writes [`NONE_PLAIN`],
+//!   "Power (est.)" column), no reading as [`NONE_TEXT`] ("—"; `--dump` writes [`NONE_PLAIN`],
 //!   "n/a", as since #110);
 //! * a CSV cell: the value, an empty cell for no reading (the column's name says what it is);
 //! * a graph value: the value, NaN for no reading, which the graphs never draw (rule 26).
@@ -30,8 +30,10 @@
 //! 36. A CSV cell reads back as written: no reading stays none, a value comes back within the
 //!     rounding of its format; a Flight Recorder row keeps whether each CPU share was there, and
 //!     rows written before #243 (always a number) still load.
-//! 37. An alert takes no input from no reading: leaving samples without a value out of any
-//!     sequence changes none of the alert's events, and such samples alone never fire it.
+//! 37. An alert takes no input from no reading: such samples alone never fire or re-arm it, and
+//!     leaving up to [`crate::alerts::MAX_MISSING`] of them in a row out of any sequence changes
+//!     none of its events. More in a row break a stretch above the limit, so an alert fires only
+//!     on a stretch its values stand for, never on a few values far apart.
 
 use std::fmt;
 
