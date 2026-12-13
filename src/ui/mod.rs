@@ -43,6 +43,7 @@ pub mod updates;
 pub mod widgets;
 
 use crate::docker::model::EngineStatus;
+use crate::metrics::reading::Reading;
 use crate::metrics::{history_capacity, History, Sampler, Snapshot};
 use crate::palette::{self, PaletteCatalog};
 use crate::platform::Caps;
@@ -294,19 +295,32 @@ impl Device {
 /// Values eased between data updates ("Smooth graph motion and gauge needles").
 #[derive(Clone, Debug, Default)]
 pub struct Smooth {
-    pub cpu: f32,
-    pub kernel: f32,
+    /// CPU busy and kernel share; `None` while the sample has none (#243): no number to ease
+    /// towards, and none to show.
+    pub cpu: Option<f32>,
+    pub kernel: Option<f32>,
     pub memory: f32,
     pub disk: f32,
     pub gpu: f32,
     pub thermal: f32,
     pub clock: f32,
     pub net: f32,
-    pub per_core: Vec<f32>,
+    /// Each logical processor's busy share, `None` like [`Smooth::cpu`].
+    pub per_core: Vec<Option<f32>>,
     pub per_core_mhz: Vec<f32>,
 }
 
 impl Smooth {
+    /// The eased CPU busy share, measured as [`crate::metrics::CpuSample::total`].
+    pub fn cpu_share(&self) -> Reading<f32> {
+        Reading::measured(self.cpu)
+    }
+
+    /// The eased busy share of logical processor `i`.
+    pub fn core_share(&self, i: usize) -> Reading<f32> {
+        Reading::measured(self.per_core.get(i).copied().flatten())
+    }
+
     /// Eases every value towards `s` over `dt` and returns whether any of them still moves
     /// (#194). Any of them can be on screen without a gliding graph to keep the frames going:
     /// the header and System information tiles show CPU, RAM, disk and GPU; the popout's meter
@@ -325,20 +339,26 @@ impl Smooth {
                 *cur = target;
             }
         };
-        settle(&mut self.cpu, s.cpu.total_pct, SETTLED);
+        // A share eases from the one before; without a share there is nothing to show, and the
+        // first share after none is taken as it is.
+        let mut settle_share = |cur: &mut Option<f32>, target: Option<f32>| match (cur.as_mut(), target) {
+            (Some(c), Some(t)) => settle(c, t, SETTLED),
+            _ => *cur = target,
+        };
+        settle_share(&mut self.cpu, s.cpu.total().value());
+        settle_share(&mut self.kernel, s.cpu.kernel().value());
+        if self.per_core.len() != s.cpu.per_core_pct.len() {
+            self.per_core = vec![None; s.cpu.per_core_pct.len()];
+        }
+        for (i, c) in self.per_core.iter_mut().enumerate() {
+            settle_share(c, s.cpu.core(i).value());
+        }
         settle(&mut self.memory, s.memory.used_pct, SETTLED);
         settle(&mut self.disk, s.disk.active_pct, SETTLED);
         settle(&mut self.gpu, s.gpu.utilization_pct, SETTLED);
-        settle(&mut self.kernel, s.cpu.kernel_pct, SETTLED);
         settle(&mut self.thermal, s.thermal.max_c().unwrap_or(0.0), SETTLED);
         settle(&mut self.clock, s.cpu.current_mhz.unwrap_or(0) as f32, SETTLED_MHZ);
         settle(&mut self.net, s.network.utilization_pct, SETTLED);
-        if self.per_core.len() != s.cpu.per_core_pct.len() {
-            self.per_core = s.cpu.per_core_pct.clone();
-        }
-        for (c, t) in self.per_core.iter_mut().zip(&s.cpu.per_core_pct) {
-            settle(c, *t, SETTLED);
-        }
         if self.per_core_mhz.len() != s.cpu.per_core_mhz.len() {
             self.per_core_mhz = s.cpu.per_core_mhz.iter().map(|m| *m as f32).collect();
         }
@@ -1673,29 +1693,55 @@ mod tests {
     #[test]
     fn eased_values_settle_on_the_sample_and_then_stop_moving() {
         let mut s = Snapshot::default();
-        s.cpu.total_pct = 40.0;
+        s.cpu.total_pct = Some(40.0);
         s.memory.used_pct = 55.5;
         s.cpu.current_mhz = Some(4200);
         let mut sm = Smooth::default();
         let dt = 1.0 / 60.0;
+        let mut idle = Snapshot::default();
+        idle.cpu.total_pct = Some(0.0);
+        sm.step(&idle, dt, false);
         assert!(sm.step(&s, dt, true), "a jump of 40 points eases");
-        assert!(sm.cpu > 0.0 && sm.cpu < 40.0, "{}", sm.cpu);
+        assert!(sm.cpu.is_some_and(|c| c > 0.0 && c < 40.0), "{:?}", sm.cpu);
         let mut frames = 1;
         while sm.step(&s, dt, true) {
             frames += 1;
             assert!(frames < 120, "never settles");
         }
         assert!(frames > 10, "eases over several frames, not {frames}");
-        assert_eq!((sm.cpu, sm.memory, sm.clock), (40.0, 55.5, 4200.0), "the values end on the sample exactly");
+        assert_eq!((sm.cpu, sm.memory, sm.clock), (Some(40.0), 55.5, 4200.0), "the values end on the sample exactly");
         assert!(!sm.step(&s, dt, true), "a settled value stays still");
         // Off: values follow at once and never ask for frames.
         let mut off = Smooth::default();
         assert!(!off.step(&s, dt, false));
-        assert_eq!(off.cpu, 40.0);
+        assert_eq!(off.cpu, Some(40.0));
         // A reading that is not a number cannot keep the frames going.
         s.gpu.utilization_pct = f32::NAN;
         assert!(!sm.step(&s, dt, true));
         assert!(!sm.step(&s, dt, true), "nor later");
+    }
+
+    /// A sample without a CPU share has nothing to ease towards and nothing to show (#243): the
+    /// eased share is none at once, holds no frames, and the next share is taken as it is.
+    #[test]
+    fn a_sample_without_a_cpu_share_eases_nothing() {
+        let dt = 1.0 / 60.0;
+        let mut s = Snapshot::default();
+        s.cpu.total_pct = Some(80.0);
+        s.cpu.per_core_pct = vec![Some(80.0), Some(10.0)];
+        let mut sm = Smooth::default();
+        sm.step(&s, dt, false);
+        let mut none = s.clone();
+        none.cpu.total_pct = None;
+        none.cpu.per_core_pct = vec![None, Some(10.0)];
+        assert!(!sm.step(&none, dt, true), "no reading holds no frames");
+        assert_eq!((sm.cpu, sm.per_core.clone()), (None, vec![None, Some(10.0)]));
+        assert_eq!(sm.cpu_share().text(crate::metrics::reading::pct0), "\u{2014}");
+        assert_eq!(sm.cpu_share().bar(), 0.0, "an empty bar beside the dash");
+        let mut back = s.clone();
+        back.cpu.total_pct = Some(30.0);
+        sm.step(&back, dt, true);
+        assert_eq!(sm.cpu, Some(30.0), "no easing from no reading");
     }
 
     /// Every eased value holds the frames while it moves, alone: the popout's meters show
@@ -1705,22 +1751,24 @@ mod tests {
     fn each_eased_value_alone_keeps_the_frames_going() {
         let base = || {
             let mut s = Snapshot::default();
-            s.cpu.per_core_pct = vec![0.0; 4];
+            s.cpu.total_pct = Some(0.0);
+            s.cpu.kernel_pct = Some(0.0);
+            s.cpu.per_core_pct = vec![Some(0.0); 4];
             s.cpu.per_core_mhz = vec![1000; 4];
             s.cpu.current_mhz = Some(1000);
             s
         };
         type Change = (&'static str, fn(&mut Snapshot));
         let changes: [Change; 10] = [
-            ("cpu", |s| s.cpu.total_pct = 30.0),
-            ("kernel", |s| s.cpu.kernel_pct = 30.0),
+            ("cpu", |s| s.cpu.total_pct = Some(30.0)),
+            ("kernel", |s| s.cpu.kernel_pct = Some(30.0)),
             ("memory", |s| s.memory.used_pct = 30.0),
             ("disk", |s| s.disk.active_pct = 30.0),
             ("gpu", |s| s.gpu.utilization_pct = 30.0),
             ("temperature", |s| s.thermal.zones = vec![("zone".into(), 70.0)]),
             ("clock", |s| s.cpu.current_mhz = Some(4000)),
             ("network", |s| s.network.utilization_pct = 30.0),
-            ("a core", |s| s.cpu.per_core_pct[2] = 30.0),
+            ("a core", |s| s.cpu.per_core_pct[2] = Some(30.0)),
             ("a core's clock", |s| s.cpu.per_core_mhz[1] = 4000),
         ];
         let dt = 1.0 / 60.0;

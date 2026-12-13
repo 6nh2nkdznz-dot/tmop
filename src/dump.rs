@@ -1,0 +1,290 @@
+//! The text of `TMOP --dump` (#243): a pure function of one sample, its processes, the OS and the
+//! backend's [`Sources`], so what it prints can be checked against a fixed sample (the golden test
+//! below). `main.rs` takes the two samples and hands the second one here.
+//!
+//! A value that may be missing is printed through [`Reading::plain`] or [`opt`]: the value, or
+//! `n/a` (#110), never 0 and never Rust syntax.
+
+use crate::metrics::drive_temp::DriveTemp;
+use crate::metrics::reading::Reading;
+use crate::metrics::{GpuAdapter, Snapshot, Sources};
+use crate::platform::Os;
+use crate::process::{group, power, ProcessRow};
+use std::io::{self, Write};
+
+/// A value that may be absent: the bare value, or `n/a`.
+pub fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
+    v.map_or_else(|| crate::metrics::reading::NONE_PLAIN.to_string(), |v| v.to_string())
+}
+
+/// `(name, number)` pairs as `name 1.5<unit>, name 2.0<unit>`; `n/a` for none.
+fn pairs(v: &[(String, f32)], unit: &str) -> String {
+    if v.is_empty() {
+        return "n/a".to_string();
+    }
+    v.iter().map(|(k, n)| format!("{k} {n:.1}{unit}")).collect::<Vec<_>>().join(", ")
+}
+
+/// One GPU adapter as labelled fields; absent readings are `n/a`.
+fn adapter_text(a: &GpuAdapter) -> String {
+    let temps = if a.temps.is_empty() { "n/a".to_string() } else { a.temps.iter().map(|t| format!("{} {:.1} C ({})", t.kind.label(), t.c, t.source)).collect::<Vec<_>>().join(", ") };
+    format!(
+        "id {}  name {}  utilization {:.1}%  engines {}  dedicated {} / {} bytes  shared {} / {} bytes  temps {temps}  power {} W  clock {} MHz",
+        a.id,
+        a.name,
+        a.utilization_pct,
+        pairs(&a.engines, "%"),
+        opt(a.dedicated_used),
+        opt(a.dedicated_total),
+        opt(a.shared_used),
+        opt(a.shared_total),
+        opt(a.power_w.map(|w| format!("{w:.1}"))),
+        opt(a.clock_mhz),
+    )
+}
+
+/// A drive's temperature with its other sensors and its own limits; `n/a` for none.
+fn drive_temp_text(t: Option<&DriveTemp>) -> String {
+    let Some(t) = t else { return "n/a".to_string() };
+    let sensors = if t.sensors.is_empty() { String::new() } else { format!("  sensors {}", t.sensors.iter().map(|c| format!("{c:.1} C")).collect::<Vec<_>>().join(", ")) };
+    format!("{:.1} C{sensors}  warning {}  critical {}  level {:?} ({})", t.c, opt(t.warning_c.map(|c| format!("{c:.0} C"))), opt(t.critical_c.map(|c| format!("{c:.0} C"))), t.level(), t.source)
+}
+
+/// A share as the report prints it, right-aligned in `width` characters: "  5.8%", "   n/a".
+fn share(r: Reading<f32>, width: usize) -> String {
+    format!("{:>width$}", r.plain(|v| format!("{v:.1}%")))
+}
+
+/// Writes the report of sample `s` and its processes `procs` (whose "Power (est.)" figures it
+/// sets, as the sampler would without an idle level) on `os`, whose backend names its sources in
+/// `sources`.
+pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: Os, sources: &Sources) -> io::Result<()> {
+    let package_w = s.cpu.power.as_ref().map(|p| p.watts);
+    // Two samples hold no idle level: the estimate here is the capacity share only.
+    power::split(procs, package_w, None, s.cpu.total_pct.unwrap_or(f32::NAN));
+    writeln!(out, "CPU     {}  kernel {}  cores {}  clock {} MHz", share(s.cpu.total(), 6), share(s.cpu.kernel(), 5), s.cpu.per_core_pct.len(), opt(s.cpu.current_mhz))?;
+    if os == Os::Windows {
+        writeln!(
+            out,
+            "Clock    base {} MHz  MaxMhz {}  MhzLimit {}  %ProcessorPerformance {}  ProcessorFrequency {}  live {}",
+            opt(s.cpu.base_mhz),
+            opt(s.cpu.max_mhz),
+            opt(s.cpu.mhz_limit),
+            opt(s.cpu.perf_pct),
+            opt(s.cpu.pdh_freq_mhz),
+            s.cpu.clock_live
+        )?;
+    } else {
+        let diag: String = s.cpu.diag.iter().map(|(k, v)| format!("  {k} {v}")).collect();
+        writeln!(out, "Clock    base {} MHz  max {}  boost {}  live {}{diag}", opt(s.cpu.base_mhz), opt(s.cpu.max_mhz), opt(s.cpu.boost_mhz), s.cpu.clock_live)?;
+    }
+    match &s.cpu.power {
+        Some(p) => {
+            let packages: String = p.packages.iter().map(|(n, w)| format!("  package {n} {w:.1} W")).collect();
+            writeln!(out, "Power    CPU package {:.1} W{packages}  [{}]", p.watts, p.source)?;
+        }
+        None => writeln!(out, "Power    CPU package not reported")?,
+    }
+    if package_w.is_some() {
+        // The "Power (est.)" column (#226): the biggest estimates and what no process was given.
+        let mut by_power: Vec<_> = procs.iter().filter(|p| p.power_w.is_some_and(|w| w > 0.0)).collect();
+        by_power.sort_by(|a, b| b.power_w.unwrap_or(0.0).total_cmp(&a.power_w.unwrap_or(0.0)));
+        let given: f32 = procs.iter().filter_map(|p| p.power_w).sum();
+        let unattributed = power::unattributed(procs, package_w);
+        let top: Vec<String> = by_power.iter().take(5).map(|p| format!("{} ({}) {:.1}% {}", p.name, p.pid, p.cpu_pct, power::format_watts(p.power_w))).collect();
+        writeln!(out, "Power    est. per process (no idle level yet): attributed {given:.2} W, not attributed {:.2} W; top: {}", unattributed.unwrap_or(0.0), top.join(", "))?;
+    }
+    writeln!(out, "Memory   {:5.1}%  {} / {} bytes", s.memory.used_pct, s.memory.total.saturating_sub(s.memory.available), s.memory.total)?;
+    if os != Os::Windows {
+        writeln!(out, "Swap     {} / {} bytes  commit {} / {}", opt(s.memory.swap_used), opt(s.memory.swap_total), opt(s.memory.commit_used), opt(s.memory.commit_limit))?;
+    }
+    if let Some(f) = sources.hard_faults {
+        let pages = f.pages_read.map(|_| format!("  pages read {}", opt(s.memory.pages_read.map(|r| format!("{r:.1}/s"))))).unwrap_or_default();
+        writeln!(out, "Faults   {} {}{pages}", f.label.to_lowercase(), opt(s.memory.hard_faults.map(|r| format!("{r:.1}/s"))))?;
+    }
+    writeln!(out, "Disk     {:5.1}%  read {:.0} B/s  write {:.0} B/s", s.disk.active_pct, s.disk.read_bps, s.disk.write_bps)?;
+    for d in &s.disk.drives {
+        let space = d.space.map(|(used, total)| format!("  {used} / {total} bytes")).unwrap_or_default();
+        let firmware = if d.firmware.is_empty() { String::new() } else { format!("  firmware {}", d.firmware) };
+        writeln!(out, "  {}  [{}]{firmware}  {:5.1}%  read {:.0} B/s  write {:.0} B/s{space}  temp {}", d.title, d.model, d.active_pct, d.read_bps, d.write_bps, drive_temp_text(d.temperature.as_ref()))?;
+    }
+    writeln!(out, "Network  rx {:.0} B/s  tx {:.0} B/s  link {:.0} b/s", s.network.rx_bps, s.network.tx_bps, s.network.link_bps)?;
+    writeln!(out, "GPU      {:5.1}%  available {}  engines {}", s.gpu.utilization_pct, s.gpu.available, pairs(&s.gpu.engines, "%"))?;
+    for (i, a) in s.gpu.adapters.iter().enumerate() {
+        writeln!(out, "GPU {i}    {}", adapter_text(a))?;
+    }
+    writeln!(out, "GPU      {} processes", s.gpu.processes.len())?;
+    if let Some(note) = &s.gpu.note {
+        writeln!(out, "GPU      {note}")?;
+    }
+    let cpu_temp = s.thermal.cpu.as_ref().map(|(label, c)| format!("{label} {c:.1} C"));
+    let gpu_temps: Vec<(String, f32)> = s.thermal.gpu.iter().map(|g| (g.label.clone(), g.c)).collect();
+    let hottest = s.thermal.hottest().map(|h| format!("{} {:.1} C ({})", h.what, h.c, h.source));
+    writeln!(out, "Thermal  {}  cpu {}  gpu {}  hottest {}  [{}]", pairs(&s.thermal.zones, " C"), opt(cpu_temp), pairs(&gpu_temps, " C"), opt(hottest), s.thermal.sources)?;
+    let handles = s.handle_count.map(|h| format!(", {h} {}", sources.handles.to_lowercase())).unwrap_or_default();
+    writeln!(out, "Procs    {} processes, {} threads{handles}", s.process_count, s.thread_count)?;
+    let mut top: Vec<_> = procs.iter().collect();
+    top.sort_by_key(|p| std::cmp::Reverse(p.private_working_set));
+    for p in top.iter().take(5) {
+        writeln!(out, "  {:>6} {:<28} {:>10} KB  user {}", p.pid, p.name, p.private_working_set / 1024, opt(p.user.as_deref()))?;
+    }
+    // The entries of the Processes page with Group by app, largest first.
+    let all: Vec<usize> = (0..procs.len()).collect();
+    let groups = group::groups(os, procs, &all);
+    let largest: Vec<String> = groups.iter().take(8).map(|(i, n)| format!("{} ({}) {n}", procs[*i].name, procs[*i].pid)).collect();
+    writeln!(out, "Groups   {} by app, largest: {}", groups.len(), largest.join(", "))?;
+    for e in &s.errors {
+        writeln!(out, "error: {e}")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::cpu_power::CpuPower;
+    use crate::metrics::faults::FaultSource;
+    use crate::metrics::{DiskDrive, GpuTemp, GpuTempKind, GpuThermal};
+
+    #[test]
+    fn opt_prints_the_bare_value_or_na() {
+        assert_eq!(opt(Some(4700u32)), "4700");
+        assert_eq!(opt(Some(0u64)), "0");
+        assert_eq!(opt(Some("x")), "x");
+        assert_eq!(opt(None::<u32>), "n/a");
+    }
+
+    #[test]
+    fn pairs_are_a_plain_list() {
+        assert_eq!(pairs(&[], "%"), "n/a");
+        assert_eq!(pairs(&[("3D".into(), 2.53), ("Copy".into(), 0.0)], "%"), "3D 2.5%, Copy 0.0%");
+    }
+
+    #[test]
+    fn adapter_text_has_no_rust_syntax() {
+        let a = GpuAdapter { id: "0x1".into(), name: "Card".into(), dedicated_used: Some(5), ..Default::default() };
+        let t = adapter_text(&a);
+        assert!(t.contains("name Card") && t.contains("dedicated 5 / n/a bytes") && t.contains("clock n/a MHz"), "{t}");
+        assert!(!t.contains("Some(") && !t.contains("None") && !t.contains(char::from(34)) && !t.contains(char::from(91)), "{t}");
+    }
+
+    const FAULTS: FaultSource = FaultSource { label: "Hard faults", about: "", pages_read: Some("") };
+
+    fn sources(hard_faults: Option<FaultSource>, handles: &'static str) -> Sources {
+        Sources { disk: "d", network: "n", gpu: "g", no_gpu: "none", thermal: "t", thermal_hint: "h", sensor: "Sensor", handles, hard_faults }
+    }
+
+    fn proc_row(pid: u32, name: &str, cpu: f32, kb: u64, user: Option<&str>) -> ProcessRow {
+        ProcessRow { pid, name: name.into(), cpu_pct: cpu, private_working_set: kb * 1024, user: user.map(String::from), ..Default::default() }
+    }
+
+    fn processes() -> Vec<ProcessRow> {
+        vec![
+            proc_row(4, "System", 3.0, 100, None),
+            proc_row(1200, "busy.exe", 12.0, 250_000, Some("ann")),
+            proc_row(1300, "idle.exe", 0.0, 4_000, Some("ann")),
+        ]
+    }
+
+    /// A sample with measured values (CPU shares, memory, a disk, a GPU), an estimate (the
+    /// "Power (est.)" split of a package reading, itself the processor's estimate) and values
+    /// without a reading (clock, swap, a drive temperature, GPU memory sizes, hard faults).
+    fn full() -> Snapshot {
+        let mut s = Snapshot::default();
+        s.cpu.total_pct = Some(25.0);
+        s.cpu.kernel_pct = Some(5.5);
+        s.cpu.per_core_pct = vec![Some(30.0), Some(20.0)];
+        s.cpu.logical_count = 2;
+        s.cpu.base_mhz = Some(3000);
+        s.cpu.max_mhz = Some(4000);
+        s.cpu.power = Some(CpuPower { watts: 20.0, packages: vec![(0, 20.0)], source: "RAPL" });
+        s.memory.total = 16 << 30;
+        s.memory.available = 12 << 30;
+        s.memory.used_pct = 25.0;
+        s.memory.swap_total = Some(1 << 30);
+        s.memory.pages_read = Some(2.5);
+        s.disk.available = true;
+        s.disk.active_pct = 3.25;
+        s.disk.read_bps = 1024.0;
+        s.disk.write_bps = 2048.0;
+        s.disk.drives = vec![DiskDrive { id: "0".into(), name: "Disk 0".into(), title: "Disk 0 (C:)".into(), model: "SSD".into(), active_pct: 3.25, read_bps: 1024.0, write_bps: 2048.0, space: Some((100, 400)), ..Default::default() }];
+        s.network.available = true;
+        s.network.rx_bps = 500.0;
+        s.network.tx_bps = 250.0;
+        s.network.link_bps = 1e9;
+        s.gpu.available = true;
+        s.gpu.utilization_pct = 7.0;
+        s.gpu.engines = vec![("3D".into(), 7.0)];
+        let temp = GpuTemp { kind: GpuTempKind::Gpu, c: 45.0, source: "WDDM" };
+        s.gpu.adapters = vec![GpuAdapter { id: "g0".into(), name: "Card".into(), utilization_pct: 7.0, engines: vec![("3D".into(), 7.0)], dedicated_used: Some(1 << 20), temperature_c: Some(45.0), temps: vec![temp], ..Default::default() }];
+        s.thermal.cpu = Some(("Package".into(), 55.0));
+        s.thermal.cpu_source = Some("PawnIO".into());
+        s.thermal.gpu = vec![GpuThermal { label: "Card \u{b7} GPU (WDDM)".into(), kind: GpuTempKind::Gpu, c: 45.0, source: "WDDM" }];
+        s.thermal.sources = "PawnIO".into();
+        s.process_count = 3;
+        s.thread_count = 40;
+        s.handle_count = Some(900);
+        s
+    }
+
+    fn text(s: &Snapshot, os: Os, sources: &Sources) -> String {
+        let mut out = Vec::new();
+        report(&mut out, s, &mut processes(), os, sources).expect("written to memory");
+        String::from_utf8(out).expect("UTF-8")
+    }
+
+    /// The golden test of `--dump` (#243): a change in what is printed must change this text.
+    #[test]
+    fn the_report_of_a_fixed_sample() {
+        let want = "\
+CPU      25.0%  kernel  5.5%  cores 2  clock n/a MHz
+Clock    base 3000 MHz  MaxMhz 4000  MhzLimit n/a  %ProcessorPerformance n/a  ProcessorFrequency n/a  live false
+Power    CPU package 20.0 W  package 0 20.0 W  [RAPL]
+Power    est. per process (no idle level yet): attributed 3.00 W, not attributed 17.00 W; top: busy.exe (1200) 12.0% 2.4 W, System (4) 3.0% 0.6 W
+Memory    25.0%  4294967296 / 17179869184 bytes
+Faults   hard faults n/a  pages read 2.5/s
+Disk       3.2%  read 1024 B/s  write 2048 B/s
+  Disk 0 (C:)  [SSD]    3.2%  read 1024 B/s  write 2048 B/s  100 / 400 bytes  temp n/a
+Network  rx 500 B/s  tx 250 B/s  link 1000000000 b/s
+GPU        7.0%  available true  engines 3D 7.0%
+GPU 0    id g0  name Card  utilization 7.0%  engines 3D 7.0%  dedicated 1048576 / n/a bytes  shared n/a / n/a bytes  temps GPU 45.0 C (WDDM)  power n/a W  clock n/a MHz
+GPU      0 processes
+Thermal  n/a  cpu Package 55.0 C  gpu Card \u{b7} GPU (WDDM) 45.0 C  hottest CPU 55.0 C (PawnIO)  [PawnIO]
+Procs    3 processes, 40 threads, 900 handles
+    1200 busy.exe                         250000 KB  user ann
+    1300 idle.exe                           4000 KB  user ann
+       4 System                              100 KB  user n/a
+Groups   3 by app, largest: System (4) 1, busy.exe (1200) 1, idle.exe (1300) 1
+";
+        assert_eq!(text(&full(), Os::Windows, &sources(Some(FAULTS), "Handles")), want);
+    }
+
+    /// The same without readings: the first sample (no CPU share), no package power (so no
+    /// estimate either), no hard-fault counter; on Linux, with its own lines.
+    #[test]
+    fn the_report_of_a_sample_without_readings() {
+        let mut s = full();
+        s.cpu.total_pct = None;
+        s.cpu.kernel_pct = None;
+        s.cpu.per_core_pct = vec![None, None];
+        s.cpu.power = None;
+        s.cpu.current_mhz = Some(3000);
+        s.cpu.diag = vec![("scaling", 1.5)];
+        s.handle_count = None;
+        s.errors = vec!["no sensors".into()];
+        let got = text(&s, Os::Linux, &sources(None, "Open files"));
+        let want = "\
+CPU        n/a  kernel   n/a  cores 2  clock 3000 MHz
+Clock    base 3000 MHz  max 4000  boost n/a  live false  scaling 1.5
+Power    CPU package not reported
+Memory    25.0%  4294967296 / 17179869184 bytes
+Swap     n/a / 1073741824 bytes  commit n/a / n/a
+";
+        assert!(got.starts_with(want), "{got}");
+        assert!(got.contains("\nProcs    3 processes, 40 threads\n"), "{got}");
+        assert!(got.ends_with("\nerror: no sensors\n"), "{got}");
+        assert!(!got.contains("Faults"), "no counter, no line: {got}");
+        // No reading is never a number and never Rust syntax (#110).
+        assert!(!got.contains("Some(") && !got.contains("None") && !got.contains("NaN"), "{got}");
+    }
+}

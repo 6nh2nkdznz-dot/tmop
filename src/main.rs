@@ -52,44 +52,6 @@ fn run_output(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> i32 {
     output_exit_code(result)
 }
 
-/// A value that may be absent: the bare value, or `n/a`.
-fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
-    v.map_or_else(|| "n/a".to_string(), |v| v.to_string())
-}
-
-/// `(name, number)` pairs as `name 1.5<unit>, name 2.0<unit>`; `n/a` for none.
-fn pairs(v: &[(String, f32)], unit: &str) -> String {
-    if v.is_empty() {
-        return "n/a".to_string();
-    }
-    v.iter().map(|(k, n)| format!("{k} {n:.1}{unit}")).collect::<Vec<_>>().join(", ")
-}
-
-/// One GPU adapter as labelled fields; absent readings are `n/a`.
-fn adapter_text(a: &tmop::metrics::GpuAdapter) -> String {
-    let temps = if a.temps.is_empty() { "n/a".to_string() } else { a.temps.iter().map(|t| format!("{} {:.1} C ({})", t.kind.label(), t.c, t.source)).collect::<Vec<_>>().join(", ") };
-    format!(
-        "id {}  name {}  utilization {:.1}%  engines {}  dedicated {} / {} bytes  shared {} / {} bytes  temps {temps}  power {} W  clock {} MHz",
-        a.id,
-        a.name,
-        a.utilization_pct,
-        pairs(&a.engines, "%"),
-        opt(a.dedicated_used),
-        opt(a.dedicated_total),
-        opt(a.shared_used),
-        opt(a.shared_total),
-        opt(a.power_w.map(|w| format!("{w:.1}"))),
-        opt(a.clock_mhz),
-    )
-}
-
-/// A drive's temperature with its other sensors and its own limits; `n/a` for none.
-fn drive_temp_text(t: Option<&tmop::metrics::drive_temp::DriveTemp>) -> String {
-    let Some(t) = t else { return "n/a".to_string() };
-    let sensors = if t.sensors.is_empty() { String::new() } else { format!("  sensors {}", t.sensors.iter().map(|c| format!("{c:.1} C")).collect::<Vec<_>>().join(", ")) };
-    format!("{:.1} C{sensors}  warning {}  critical {}  level {:?} ({})", t.c, opt(t.warning_c.map(|c| format!("{c:.0} C"))), opt(t.critical_c.map(|c| format!("{c:.0} C"))), t.level(), t.source)
-}
-
 /// Writes the two-sample report to `out`; the caller decides what a failed write means.
 fn dump(out: &mut dyn Write) -> io::Result<()> {
     tmop::metrics::set_gpu_detail(true);
@@ -98,89 +60,14 @@ fn dump(out: &mut dyn Write) -> io::Result<()> {
     let _ = c.collect();
     std::thread::sleep(std::time::Duration::from_secs(1));
     let (s, mut procs) = c.collect();
-    let package_w = s.cpu.power.as_ref().map(|p| p.watts);
-    // Two samples hold no idle level: the estimate here is the capacity share only.
-    tmop::process::power::split(&mut procs, package_w, None, s.cpu.total_pct);
-    writeln!(out, "CPU     {:5.1}%  kernel {:4.1}%  cores {}  clock {} MHz", s.cpu.total_pct, s.cpu.kernel_pct, s.cpu.per_core_pct.len(), opt(s.cpu.current_mhz))?;
-    if cfg!(windows) {
-        writeln!(
-            out,
-            "Clock    base {} MHz  MaxMhz {}  MhzLimit {}  %ProcessorPerformance {}  ProcessorFrequency {}  live {}",
-            opt(s.cpu.base_mhz),
-            opt(s.cpu.max_mhz),
-            opt(s.cpu.mhz_limit),
-            opt(s.cpu.perf_pct),
-            opt(s.cpu.pdh_freq_mhz),
-            s.cpu.clock_live
-        )?;
-    } else {
-        let diag: String = s.cpu.diag.iter().map(|(k, v)| format!("  {k} {v}")).collect();
-        writeln!(out, "Clock    base {} MHz  max {}  boost {}  live {}{diag}", opt(s.cpu.base_mhz), opt(s.cpu.max_mhz), opt(s.cpu.boost_mhz), s.cpu.clock_live)?;
-    }
-    match &s.cpu.power {
-        Some(p) => {
-            let packages: String = p.packages.iter().map(|(n, w)| format!("  package {n} {w:.1} W")).collect();
-            writeln!(out, "Power    CPU package {:.1} W{packages}  [{}]", p.watts, p.source)?;
-        }
-        None => writeln!(out, "Power    CPU package not reported")?,
-    }
-    if package_w.is_some() {
-        // The "Power (est.)" column (#226): the biggest estimates and what no process was given.
-        let mut by_power: Vec<_> = procs.iter().filter(|p| p.power_w.is_some_and(|w| w > 0.0)).collect();
-        by_power.sort_by(|a, b| b.power_w.unwrap_or(0.0).total_cmp(&a.power_w.unwrap_or(0.0)));
-        let given: f32 = procs.iter().filter_map(|p| p.power_w).sum();
-        let unattributed = tmop::process::power::unattributed(&procs, package_w);
-        let top: Vec<String> = by_power.iter().take(5).map(|p| format!("{} ({}) {:.1}% {}", p.name, p.pid, p.cpu_pct, tmop::process::power::format_watts(p.power_w))).collect();
-        writeln!(out, "Power    est. per process (no idle level yet): attributed {given:.2} W, not attributed {:.2} W; top: {}", unattributed.unwrap_or(0.0), top.join(", "))?;
-    }
-    writeln!(out, "Memory   {:5.1}%  {} / {} bytes", s.memory.used_pct, s.memory.total.saturating_sub(s.memory.available), s.memory.total)?;
-    if !cfg!(windows) {
-        writeln!(out, "Swap     {} / {} bytes  commit {} / {}", opt(s.memory.swap_used), opt(s.memory.swap_total), opt(s.memory.commit_used), opt(s.memory.commit_limit))?;
-    }
-    if let Some(f) = tmop::metrics::SOURCES.hard_faults {
-        let pages = f.pages_read.map(|_| format!("  pages read {}", opt(s.memory.pages_read.map(|r| format!("{r:.1}/s"))))).unwrap_or_default();
-        writeln!(out, "Faults   {} {}{pages}", f.label.to_lowercase(), opt(s.memory.hard_faults.map(|r| format!("{r:.1}/s"))))?;
-    }
-    writeln!(out, "Disk     {:5.1}%  read {:.0} B/s  write {:.0} B/s", s.disk.active_pct, s.disk.read_bps, s.disk.write_bps)?;
-    for d in &s.disk.drives {
-        let space = d.space.map(|(used, total)| format!("  {used} / {total} bytes")).unwrap_or_default();
-        let firmware = if d.firmware.is_empty() { String::new() } else { format!("  firmware {}", d.firmware) };
-        writeln!(out, "  {}  [{}]{firmware}  {:5.1}%  read {:.0} B/s  write {:.0} B/s{space}  temp {}", d.title, d.model, d.active_pct, d.read_bps, d.write_bps, drive_temp_text(d.temperature.as_ref()))?;
-    }
-    writeln!(out, "Network  rx {:.0} B/s  tx {:.0} B/s  link {:.0} b/s", s.network.rx_bps, s.network.tx_bps, s.network.link_bps)?;
-    writeln!(out, "GPU      {:5.1}%  available {}  engines {}", s.gpu.utilization_pct, s.gpu.available, pairs(&s.gpu.engines, "%"))?;
-    for (i, a) in s.gpu.adapters.iter().enumerate() {
-        writeln!(out, "GPU {i}    {}", adapter_text(a))?;
-    }
-    writeln!(out, "GPU      {} processes", s.gpu.processes.len())?;
-    if let Some(note) = &s.gpu.note {
-        writeln!(out, "GPU      {note}")?;
-    }
-    let cpu_temp = s.thermal.cpu.as_ref().map(|(label, c)| format!("{label} {c:.1} C"));
-    let gpu_temps: Vec<(String, f32)> = s.thermal.gpu.iter().map(|g| (g.label.clone(), g.c)).collect();
-    let hottest = s.thermal.hottest().map(|h| format!("{} {:.1} C ({})", h.what, h.c, h.source));
-    writeln!(out, "Thermal  {}  cpu {}  gpu {}  hottest {}  [{}]", pairs(&s.thermal.zones, " C"), opt(cpu_temp), pairs(&gpu_temps, " C"), opt(hottest), s.thermal.sources)?;
-    let handles = s.handle_count.map(|h| format!(", {h} {}", tmop::metrics::SOURCES.handles.to_lowercase())).unwrap_or_default();
-    writeln!(out, "Procs    {} processes, {} threads{handles}", s.process_count, s.thread_count)?;
-    let mut top: Vec<_> = procs.iter().collect();
-    top.sort_by_key(|p| std::cmp::Reverse(p.private_working_set));
-    for p in top.iter().take(5) {
-        writeln!(out, "  {:>6} {:<28} {:>10} KB  user {}", p.pid, p.name, p.private_working_set / 1024, opt(p.user.as_deref()))?;
-    }
-    // The entries of the Processes page with Group by app, largest first.
-    let all: Vec<usize> = (0..procs.len()).collect();
-    let groups = tmop::process::group::groups(tmop::platform::OS, &procs, &all);
-    let largest: Vec<String> = groups.iter().take(8).map(|(i, n)| format!("{} ({}) {n}", procs[*i].name, procs[*i].pid)).collect();
-    writeln!(out, "Groups   {} by app, largest: {}", groups.len(), largest.join(", "))?;
-    for e in &s.errors {
-        writeln!(out, "error: {e}")?;
-    }
-    Ok(())
+    // The text is a pure function of the sample, tested against a fixed one (#243).
+    tmop::dump::report(out, &s, &mut procs, tmop::platform::OS, &tmop::metrics::SOURCES)
 }
 
 #[cfg(all(windows, feature = "screensaver"))]
 mod scr {
     use eframe::egui;
+    use tmop::metrics::reading::{pct0, Reading};
     use tmop::metrics::{history_capacity, Sampler};
     use tmop::screensaver::ScrMode;
     use tmop::settings::{self, Settings};
@@ -256,7 +143,8 @@ mod scr {
                         // Placed by the time of each sample, as the app's own graphs (#201).
                         g.clock = h.sample_clock();
                         draw_graph(ui.painter(), rr, &g);
-                        ui.painter().text(rr.left_top() - egui::vec2(0.0, 36.0), egui::Align2::LEFT_TOP, format!("{label}  {:.0}%", s.last()), theme::display(26.0), c);
+                        // The newest sample; "\u{2014}" before the first and for one without a reading (#243).
+                        ui.painter().text(rr.left_top() - egui::vec2(0.0, 36.0), egui::Align2::LEFT_TOP, format!("{label}  {}", Reading::measured(s.values.back().copied()).text(pct0)), theme::display(26.0), c);
                     }
                 }
             });
@@ -541,31 +429,4 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| Ok(Box::new(App::new(cc, settings, status, launch)))),
     )
     .inspect_err(|e| tmop::startup::report(&e.to_string()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn opt_prints_the_bare_value_or_na() {
-        assert_eq!(opt(Some(4700u32)), "4700");
-        assert_eq!(opt(Some(0u64)), "0");
-        assert_eq!(opt(Some("x")), "x");
-        assert_eq!(opt(None::<u32>), "n/a");
-    }
-
-    #[test]
-    fn pairs_are_a_plain_list() {
-        assert_eq!(pairs(&[], "%"), "n/a");
-        assert_eq!(pairs(&[("3D".into(), 2.53), ("Copy".into(), 0.0)], "%"), "3D 2.5%, Copy 0.0%");
-    }
-
-    #[test]
-    fn adapter_text_has_no_rust_syntax() {
-        let a = tmop::metrics::GpuAdapter { id: "0x1".into(), name: "Card".into(), dedicated_used: Some(5), ..Default::default() };
-        let t = adapter_text(&a);
-        assert!(t.contains("name Card") && t.contains("dedicated 5 / n/a bytes") && t.contains("clock n/a MHz"), "{t}");
-        assert!(!t.contains("Some(") && !t.contains("None") && !t.contains(char::from(34)) && !t.contains(char::from(91)), "{t}");
-    }
 }

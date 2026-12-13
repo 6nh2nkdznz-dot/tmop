@@ -422,7 +422,7 @@ impl App {
         let installed = get(keys::CPU_MEM, keys::INSTALLED_MEM);
         let tiles = [
             StatTile::new(os, os_value, subtitle_free(&[os_moved, format!("{build_word} {}", get(keys::OS, keys::BUILD))])),
-            StatTile::new("Processor", format!("{} threads", s.cpu.logical_count), if s.cpu.name.is_empty() { get(keys::CPU_MEM, keys::PROCESSOR) } else { s.cpu.name.clone() }).bar(fd.smooth.cpu / 100.0, pal.accent),
+            StatTile::new("Processor", format!("{} threads", s.cpu.logical_count), if s.cpu.name.is_empty() { get(keys::CPU_MEM, keys::PROCESSOR) } else { s.cpu.name.clone() }).bar(fd.smooth.cpu_share().bar() / 100.0, pal.accent),
             StatTile::new("Memory", format_bytes(s.memory.total as f64), if installed.is_empty() { String::new() } else { format!("{installed} installed") }).bar(fd.smooth.memory / 100.0, theme::darken_for(&pal, theme::INDIGO)),
             StatTile::new("Up time", super::fmt_hms(s.uptime), subtitle(&[computer, format!("last boot {}", boot_label(crate::platform::local_time(), s.uptime))])),
         ];

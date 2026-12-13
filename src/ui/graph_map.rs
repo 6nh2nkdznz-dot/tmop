@@ -463,7 +463,7 @@ mod tests {
         let mut h = History::new(64);
         for (t, iv, v) in samples {
             let mut s = Snapshot::default();
-            s.cpu.total_pct = *v;
+            s.cpu.total_pct = Some(*v);
             h.push_at(&s, *t, iv.map(Duration::from_millis));
         }
         h

@@ -26,7 +26,8 @@
 //! **CPU percentages from tick counters**
 //! 7. Busy and kernel shares lie within 0-100 %, and the kernel share never exceeds the busy one.
 //! 8. No time passed, or any of the counters went back: no share at all (`None`, never a made-up
-//!    100 %). The collectors show such a sample as 0 %, as they always did for no time passed.
+//!    100 %). The collectors keep it as no reading (#243): a gap in the graph, "—" in
+//!    text, an empty cell in a recording, no input to an alert; never 0 %.
 //! 9. Where the counters are consistent, busy = (time - idle) / time and kernel = (kernel time -
 //!    idle) / time.
 //! 10. The share of all processors together lies between the least and the most busy processor:
@@ -53,8 +54,8 @@
 //!     between them is more than twice the slower of their intervals plus 0.25 s. So a late
 //!     sample is no gap, and a pause or sleep is one of its real length: the clock places every
 //!     sample at its real time, never one update after the one before.
-//! 20. A sample without a reading (no temperature, power or fault rate) is stored as a gap (NaN),
-//!     never as 0.
+//! 20. A sample without a reading (no temperature, power, fault rate or CPU share) is stored as a
+//!     gap (NaN), never as 0.
 //! 21. The clock: the newest sample has age 0, ages grow towards the older samples and are the
 //!     real time back from the newest in updates; the sample it finds nearest to a time is the
 //!     nearest one.
@@ -70,7 +71,8 @@
 //!     by the sample clock, so a sleep is a span over its 60 s limit and gives no value (rule 14).
 //!
 //! Rules 24-32 (from stored samples to points on screen, and the text printed beside them) carry
-//! the list on in [`crate::ui::graph_map`].
+//! the list on in [`crate::ui::graph_map`]; rules 33-37 (a reading is measured, estimated or
+//! unavailable, #243) in [`super::reading`].
 //!
 //! **Inputs left out, and why** (each is noted at its generator): a monotonic clock does not run
 //! backwards and does not give NaN, so sample times and the hard-fault clock only move forward;
@@ -673,9 +675,11 @@ proptest! {
             ms += p.after_ms;
             let t = ms as f64 / 1000.0;
             let mut snap = Snapshot::default();
-            snap.cpu.total_pct = i as f32;
-            snap.cpu.per_core_pct = vec![i as f32; p.cores];
+            snap.cpu.total_pct = Some(i as f32);
+            snap.cpu.per_core_pct = vec![Some(i as f32); p.cores];
             snap.memory.hard_faults = p.faults;
+            // Every third sample without a kernel share (rule 20, #243).
+            snap.cpu.kernel_pct = (!i.is_multiple_of(3)).then_some(i as f32);
             let gap = all.last().is_some_and(|b| want_gap(t - b.0, last_iv, p.interval));
             h.push_at(&snap, t, p.interval);
             all.push((t, i as f32, gap));
@@ -708,6 +712,10 @@ proptest! {
             }
             for (k, v) in h.hard_faults.values.iter().enumerate() {
                 prop_assert_eq!(v.to_bits(), faults[faults.len() - n + k].to_bits(), "rule 20: no rate is NaN, not 0");
+            }
+            for (k, v) in h.kernel.values.iter().enumerate() {
+                let i = kept[k].1 as usize;
+                prop_assert_eq!(v.to_bits(), (if !i.is_multiple_of(3) { i as f32 } else { f32::NAN }).to_bits(), "rule 20: no CPU share is NaN, not 0");
             }
             // Rule 18.
             prop_assert!(h.times.iter().zip(h.times.iter().skip(1)).all(|(a, b)| a.t <= b.t));
@@ -868,7 +876,7 @@ proptest! {
         let mut snap = Snapshot::default();
         let n = cap + extra;
         for i in 0..n {
-            snap.cpu.total_pct = i as f32;
+            snap.cpu.total_pct = Some(i as f32);
             h.push_at(&snap, i as f64 * 0.5, Some(Duration::from_millis(500)));
         }
         prop_assert_eq!((h.times.len(), h.cpu.values.len(), h.cpu.pushed), (cap, cap, n as u64));

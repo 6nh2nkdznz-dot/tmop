@@ -1954,7 +1954,7 @@ mod tests {
         let mut h = History::new(cap);
         for (i, (t, iv)) in times.iter().enumerate() {
             let mut snap = Snapshot::default();
-            snap.cpu.total_pct = i as f32;
+            snap.cpu.total_pct = Some(i as f32);
             h.push_at(&snap, *t, *iv);
         }
         h

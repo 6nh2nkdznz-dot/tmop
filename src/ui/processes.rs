@@ -834,7 +834,7 @@ fn history_strip(p: &egui::Painter, rect: Rect, fd: &FrameData<'_>, pal: &Palett
     let net_hi = rx.max().max(tx.max()).max(100.0 * 1024.0);
     let disk_rate = format_rate(fd.snap.disk.read_bps + fd.snap.disk.write_bps);
     let net_rate = format_rate(net);
-    let first = format!("{:.0}", fd.snap.cpu.total_pct);
+    let first = fd.snap.cpu.total().text(|v| format!("{v:.0}"));
     let second = format!("{:.1}", used / (1u64 << 30) as f64);
     let (disk_v, disk_u) = split_unit(&disk_rate);
     let (net_v, net_u) = split_unit(&net_rate);

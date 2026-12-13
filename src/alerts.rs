@@ -99,8 +99,10 @@ impl Tracker {
     /// failed read). Returns what, if anything, happened.
     ///
     /// * A disabled alert never fires and forgets any stretch above the limit.
-    /// * A missing sample, or a gap of more than [`MAX_GAP`] before this one, breaks a stretch
-    ///   above the limit; it cannot fire and does not re-arm a fired alert.
+    /// * A missing value (no reading: NaN and infinity count as one) is input to nothing (#243):
+    ///   it cannot fire, re-arm a fired alert or break a stretch above the limit, as if that
+    ///   sample had not come. The time to the next value decides, as for any sample: a gap of
+    ///   more than [`MAX_GAP`] since the last value breaks a stretch above the limit.
     /// * Above means strictly above `limit`; re-arming needs strictly below `limit - margin`.
     /// * Within [`MIN_INTERVAL`] of the last fire it stays quiet, and fires once that has passed
     ///   if the value is still above the limit.
@@ -110,12 +112,7 @@ impl Tracker {
             self.last_sample = None;
             return None;
         }
-        let Some(v) = value.filter(|v| v.is_finite()) else {
-            if matches!(self.phase, Phase::Above { .. }) {
-                self.phase = Phase::Idle;
-            }
-            return None;
-        };
+        let v = value.filter(|v| v.is_finite())?;
         let gap = self.last_sample.map(|t| now.saturating_sub(t));
         self.last_sample = Some(now);
         if gap.is_some_and(|g| g > MAX_GAP) && matches!(self.phase, Phase::Above { .. }) {
@@ -214,7 +211,8 @@ impl Monitor {
         let mut out = Vec::new();
         for m in Metric::ALL {
             let value = match m {
-                Metric::Cpu => Some(snap.cpu.total_pct),
+                // No CPU share in this sample: no input (#243), not 0 %.
+                Metric::Cpu => snap.cpu.total().value(),
                 Metric::Memory => Some(snap.memory.used_pct),
                 Metric::Temperature => snap.thermal.max_c(),
             };
@@ -440,14 +438,45 @@ mod tests {
         assert!(run(&mut t, &rule(), &[(6000, Some(f32::NAN)), (6100, Some(f32::INFINITY))]).is_empty());
     }
 
+    /// No reading is no input (#243): it neither breaks the stretch nor counts as one below the
+    /// limit; the gap rule decides, as when the sample had not come.
     #[test]
-    fn a_missing_sample_breaks_the_stretch() {
+    fn a_missing_sample_neither_breaks_nor_fires() {
         let mut t = Tracker::default();
         let r = rule();
         assert!(run(&mut t, &r, &hold(95.0, 0, 50)).is_empty());
         assert_eq!(t.step(&r, s(51), None), None);
-        assert!(run(&mut t, &r, &hold(95.0, 52, 111)).is_empty());
-        assert_eq!(t.step(&r, s(112), Some(95.0)), Some(Event::Fire));
+        assert_eq!(t.step(&r, s(60), None), None, "the hold has passed, but there is no value to fire on");
+        assert_eq!(t.step(&r, s(61), Some(95.0)), Some(Event::Fire), "11 s without a value is no gap");
+        // Missing values for longer than MAX_GAP: the next value starts a new stretch.
+        let mut t = Tracker::default();
+        assert!(run(&mut t, &r, &hold(95.0, 0, 50)).is_empty());
+        let missing: Vec<_> = (51..=90).map(|at| (at, None)).collect();
+        assert!(run(&mut t, &r, &missing).is_empty());
+        assert_eq!(t.step(&r, s(91), Some(95.0)), None, "41 s since the last value: a gap");
+        assert!(run(&mut t, &r, &hold(95.0, 92, 150)).is_empty());
+        assert_eq!(t.step(&r, s(151), Some(95.0)), Some(Event::Fire));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(crate::metrics::props::config(256))]
+
+        /// Rule 37 (#243): samples without a value are no input. Leaving them out of any sequence
+        /// changes none of the events, whatever the rule; alone they never fire.
+        #[test]
+        fn no_reading_is_no_input(
+            steps in proptest::collection::vec((0..40u64, proptest::option::of(proptest::prop_oneof![80.0..100.0f32, 0.0..100.0f32, proptest::strategy::Just(f32::NAN)])), 1..120),
+            hold_s in 0..90u64,
+        ) {
+            let r = Rule { hold: s(hold_s), ..rule() };
+            let mut at = 0u64;
+            let samples: Vec<(u64, Option<f32>)> = steps.iter().map(|(dt, v)| { at += dt; (at, *v) }).collect();
+            let with = run(&mut Tracker::default(), &r, &samples);
+            let without: Vec<_> = samples.iter().copied().filter(|(_, v)| v.is_some_and(f32::is_finite)).collect();
+            proptest::prop_assert_eq!(&with, &run(&mut Tracker::default(), &r, &without));
+            let none: Vec<_> = samples.iter().map(|(t, _)| (*t, None)).collect();
+            proptest::prop_assert!(run(&mut Tracker::default(), &r, &none).is_empty());
+        }
     }
 
     #[test]
@@ -547,7 +576,7 @@ mod tests {
 
     fn snap(cpu: f32, mem: f32, temp: Option<f32>) -> Snapshot {
         Snapshot {
-            cpu: CpuSample { total_pct: cpu, ..Default::default() },
+            cpu: CpuSample { total_pct: Some(cpu), ..Default::default() },
             memory: MemorySample { used_pct: mem, ..Default::default() },
             thermal: ThermalSample { zones: temp.map(|t| vec![("TZ".into(), t)]).unwrap_or_default(), ..Default::default() },
             ..Default::default()

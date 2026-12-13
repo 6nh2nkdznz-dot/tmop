@@ -9,6 +9,7 @@ use super::summary::proc_icon;
 use super::theme::{self, dim, lighten, mix, with_alpha, MetricColors, Palette};
 use super::widgets::{self, draw_graph, draw_icon, ellipse_points, fill_vertical_gradient, polygon_points, rounded_rect_points, GraphLine, Icon, LedStyle};
 use super::FrameData;
+use crate::metrics::reading::pct0;
 use crate::metrics::Series;
 use crate::platform::transparency::Corners;
 use crate::process::format_rate;
@@ -52,7 +53,7 @@ pub fn reading(q: Quadrant, fd: &FrameData<'_>, fahrenheit: bool) -> Reading {
     let sm = fd.smooth;
     let pct = |v: f32| Some((v / 100.0).clamp(0.0, 1.0));
     match q {
-        Quadrant::Cpu => Reading { quadrant: q, fraction: pct(sm.cpu), text: format!("{:.0}%", s.cpu.total_pct), aux: s.cpu.current_mhz.map(|m| format!("{:.2} GHz", m as f32 / 1000.0)).unwrap_or_default() },
+        Quadrant::Cpu => Reading { quadrant: q, fraction: sm.cpu.and_then(pct), text: s.cpu.total().text(pct0), aux: s.cpu.current_mhz.map(|m| format!("{:.2} GHz", m as f32 / 1000.0)).unwrap_or_default() },
         Quadrant::Memory => Reading {
             quadrant: q,
             fraction: pct(sm.memory),
@@ -656,9 +657,10 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, skin: &Skin, fd: &FrameData<'_>, opac
             let w = 4.5;
             let pitch = 6.0;
             let x0 = strip.center().x - (n as f32 * pitch - (pitch - w)) / 2.0;
-            for (i, v) in cores.iter().enumerate() {
+            for i in 0..cores.len() {
                 let r = Rect::from_min_size(pos2(x0 + i as f32 * pitch, strip.center().y - w / 2.0), vec2(w, w));
-                let t = (v / 100.0).clamp(0.0, 1.0);
+                // A core without a share is unlit (#243).
+                let t = (fd.smooth.core_share(i).bar() / 100.0).clamp(0.0, 1.0);
                 let c = if t > 0.03 { mix(dim(lit, 0.45), lit, (t * 3.0).min(1.0)) } else { mix(unlit, Color32::BLACK, 0.5) };
                 painter.rect_filled(r, 0.5, c);
                 if t > 0.4 && bloom > 0.0 {
@@ -800,9 +802,10 @@ fn draw_classic(ui: &mut egui::Ui, rect: Rect, skin: &Skin, fd: &FrameData<'_>, 
         let (acc, lit, unlit) = accent(skin, Quadrant::Cpu, opacity, &fd.metric_colors);
         let (w, pitch) = (4.5, 6.0);
         let x0 = strip.center().x - (cores.len() as f32 * pitch - (pitch - w)) / 2.0;
-        for (i, v) in cores.iter().enumerate() {
+        for i in 0..cores.len() {
             let r = Rect::from_min_size(pos2(x0 + i as f32 * pitch, strip.center().y - w / 2.0), vec2(w, w));
-            let t = (v / 100.0).clamp(0.0, 1.0);
+            // A core without a share is unlit (#243).
+            let t = (fd.smooth.core_share(i).bar() / 100.0).clamp(0.0, 1.0);
             let c = if t > 0.03 { mix(dim(lit, 0.45), lit, (t * 3.0).min(1.0)) } else { mix(unlit, Color32::BLACK, 0.5) };
             painter.rect_filled(r, 0.5, c);
             if t > 0.4 && fd.bloom > 0.0 {
