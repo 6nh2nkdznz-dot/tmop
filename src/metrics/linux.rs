@@ -147,7 +147,7 @@ pub struct Collector {
     disk_spaces_at: Option<Instant>,
     /// Each drive's own temperature from its hwmon chip, read on a worker thread (#225).
     drive_temps: super::drive_temp::Poll,
-    prev_net: Option<NetMark>,
+    prev_net: Option<NetMark<String>>,
     /// Static cpufreq figures (kHz) read once: max, base.
     freq_max: Option<u64>,
     freq_base: Option<u64>,
@@ -366,23 +366,27 @@ impl Collector {
         let Ok(dir) = fs::read_dir("/sys/class/net") else { return };
         let ifs: Vec<NetIf> = dir
             .flatten()
-            .map(|e| {
+            .filter_map(|e| {
                 let p = e.path();
-                let stat = |f: &str| read_u64(p.join("statistics").join(f)).unwrap_or(0);
-                NetIf {
+                let stat = |f: &str| read_u64(p.join("statistics").join(f));
+                // An interface whose counters cannot be read is left out of this sample rather
+                // than read as 0: compared with a 0, its next reading would add all it had moved
+                // since boot to one sample. Left out, it is measured again from its next reading.
+                let (rx_bytes, tx_bytes) = (stat("rx_bytes")?, stat("tx_bytes")?);
+                Some(NetIf {
                     name: e.file_name().to_string_lossy().into_owned(),
                     up: read(p.join("operstate")).is_some_and(|s| s.trim() == "up"),
                     hardware: p.join("device").exists(),
                     speed_mbps: read(p.join("speed")).and_then(|s| s.trim().parse().ok()),
-                    rx_bytes: stat("rx_bytes"),
-                    tx_bytes: stat("tx_bytes"),
-                }
+                    rx_bytes,
+                    tx_bytes,
+                })
             })
             .collect();
-        let (rx, tx, link) = procfs::net_totals(&ifs);
+        let (counted, link) = procfs::net_counters(&ifs);
         let now = Instant::now();
-        snap.network = net_delta(self.prev_net, now, rx, tx, link);
-        self.prev_net = Some((now, rx, tx));
+        snap.network = net_delta(self.prev_net.as_ref(), now, &counted, link);
+        self.prev_net = Some((now, counted));
     }
 
     /// amdgpu cards from sysfs, then NVIDIA GPUs from NVML (loaded on first use). A hybrid
