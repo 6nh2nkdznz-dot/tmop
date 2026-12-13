@@ -554,7 +554,7 @@ impl Palette {
         v.menu_corner_radius = CornerRadius::same(8);
         v.extreme_bg_color = self.control;
         v.faint_bg_color = self.hover;
-        v.code_bg_color = self.control;
+        v.code.bg_color = self.control;
         v.override_text_color = Some(self.text);
         v.hyperlink_color = self.accent;
         v.selection.bg_fill = self.selection;
@@ -586,7 +586,11 @@ impl Palette {
         v.slider_trailing_fill = true;
         v.popup_shadow = egui::epaint::Shadow { offset: [0, 16], blur: 48, spread: 0, color: Color32::from_black_alpha(140) };
         v.window_shadow = v.popup_shadow;
-        v.striped = false;
+        // egui 0.38 stripes tables by default and pads each table cell by 4 x 2 px; TMOP's tables
+        // paint their own rows edge to edge (they set no item spacing), as with 0.37.
+        v.grid.striped = false;
+        v.table.striped = false;
+        v.table.cell_margin = Margin::ZERO;
         // egui 0.37 defaults that differ from 0.29, set back so the look stays the same: round
         // slider handles, hovered/pressed widgets expanded by 1 px, 2 px rounding on non-interactive
         // frames, and weak text as a tint towards the panel rather than translucent text.
