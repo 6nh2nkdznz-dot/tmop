@@ -13,6 +13,7 @@ pub mod disk_drives;
 pub mod diskspace_page;
 pub mod docker;
 pub mod gpu_activity;
+pub mod graph_map;
 pub mod drivers_page;
 pub mod elide;
 pub mod hardware;
