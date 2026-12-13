@@ -487,6 +487,22 @@ impl Snapshot {
     pub fn net_known(&self) -> bool {
         self.seq == 0 || self.network.available
     }
+
+    /// Rounds the rates the history keeps as `f32` (network and disk throughput) to that
+    /// precision, so a figure printed from the snapshot is the number its graph draws and its
+    /// hover readout prints (#242, rule 31 in [`crate::ui::graph_map`]). A rate on the edge between
+    /// two printed figures could otherwise read "197 B/s" in a card and "198 B/s" under the
+    /// pointer at the same sample. Seven significant digits stay.
+    pub fn round_rates_as_stored(&mut self) {
+        let round = |v: &mut f64| *v = *v as f32 as f64;
+        for v in [&mut self.network.rx_bps, &mut self.network.tx_bps, &mut self.disk.read_bps, &mut self.disk.write_bps] {
+            round(v);
+        }
+        for d in &mut self.disk.drives {
+            round(&mut d.read_bps);
+            round(&mut d.write_bps);
+        }
+    }
 }
 
 /// Ring buffer of recent values for graphs.
@@ -1059,6 +1075,8 @@ impl Sampler {
                             snap.rate_secs = taken.duration_since(rate_epoch).as_secs_f64();
                             // Invariant: CPU% normalisers divide by it.
                             snap.cpu.logical_count = snap.cpu.logical_count.max(1);
+                            // Printed figures are the numbers the graphs draw (#242).
+                            snap.round_rates_as_stored();
                             // The "Power (est.)" column (#226): arithmetic on this sample's figures.
                             snap.cpu.power_idle_w = power_split.attribute(&mut procs, snap.cpu.power.as_ref().map(|p| p.watts), snap.cpu.total_pct);
                             let (snap, procs) = (Arc::new(snap), Arc::new(procs));
@@ -1163,6 +1181,25 @@ mod tests {
             let gone = (0..200).any(|_| matches!(rx.recv_timeout(Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)));
             assert!(gone, "{interval:?}: the thread ended");
         }
+    }
+
+    /// Regression (#242, rule 31, found by `a_rate_prints_as_its_graph_draws_it`): the history
+    /// keeps rates as `f32`, the snapshot had them as `f64`. A network rate of 197.4999959 B/s
+    /// printed "197 B/s" in the Performance card while its graph held 197.5 and the hover
+    /// readout at that sample printed "198 B/s". The sampler now publishes the rate as stored.
+    #[test]
+    fn a_rate_on_the_edge_prints_as_its_graph_draws_it() {
+        use crate::process::format_rate;
+        let mut snap = Snapshot::default();
+        snap.network.rx_bps = 197.49999586009085;
+        snap.disk.drives.push(DiskDrive { read_bps: 197.49999586009085, ..Default::default() });
+        assert_eq!((format_rate(snap.network.rx_bps), format_rate(snap.network.rx_bps as f32 as f64)), ("197 B/s".into(), "198 B/s".into()), "the case");
+        snap.round_rates_as_stored();
+        let mut h = History::new(4);
+        h.push(&snap);
+        assert_eq!(format_rate(snap.network.rx_bps), format_rate(h.net_rx.last() as f64));
+        assert_eq!(snap.network.rx_bps, h.net_rx.last() as f64);
+        assert_eq!(snap.disk.drives[0].read_bps, h.disk_drives[0].1.read.last() as f64);
     }
 
     #[test]
