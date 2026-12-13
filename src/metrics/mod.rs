@@ -981,6 +981,8 @@ impl Sampler {
                 .name("tmop-sampler".into())
                 .spawn(move || {
                     let mut collector = Collector::new();
+                    // The package readings the "Power (est.)" column learns the idle level from.
+                    let mut power_split = crate::process::power::PowerSplit::default();
                     // None before the first sample. Not "now minus an hour": an Instant cannot go back
                     // before the boot on some platforms, and that would panic in the first hour.
                     let mut last: Option<Instant> = None;
@@ -999,9 +1001,11 @@ impl Sampler {
                         {
                             let at = Instant::now();
                             last = Some(at);
-                            let (mut snap, procs) = cost::time(cost::Part::Collect, || collector.collect());
+                            let (mut snap, mut procs) = cost::time(cost::Part::Collect, || collector.collect());
                             // Invariant: CPU% normalisers divide by it.
                             snap.cpu.logical_count = snap.cpu.logical_count.max(1);
+                            // The "Power (est.)" column (#226): arithmetic on this sample's figures.
+                            power_split.attribute(&mut procs, snap.cpu.power.as_ref().map(|p| p.watts));
                             let (snap, procs) = (Arc::new(snap), Arc::new(procs));
                             if let Ok(mut g) = shared.lock() {
                                 // Copy-on-write: clones only if a frame still holds the old one.

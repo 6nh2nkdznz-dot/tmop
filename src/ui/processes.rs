@@ -47,13 +47,15 @@ fn strip_height(area_h: f32) -> f32 {
 }
 /// Network use (bytes/s, sent and received) that the Network column marks hot; its heat grows towards it.
 const NET_HOT: f32 = 10.0 * 1048576.0;
+/// Estimated watts the "Power (est.)" column marks hot; its heat grows towards it.
+const POWER_HOT: f32 = 15.0;
 /// Width of the "Columns" button at the right end of the filter tabs.
 const COLUMNS_W: f32 = 140.0;
 /// The filter tabs; the fourth holds the OS's own processes ("Windows", else "System").
 const VIEWS: [&str; 6] = ["All", "Apps", "Background", process::os_group(), "Services", "Suspended"];
 
 /// Column display order; the first entries are the ones shown by default.
-const ORDER: [Column; 24] = [
+const ORDER: [Column; 25] = [
     Column::Name,
     Column::Pid,
     Column::Status,
@@ -65,6 +67,7 @@ const ORDER: [Column; 24] = [
     Column::DiskWrite,
     Column::Network,
     Column::Gpu,
+    Column::Power,
     Column::Threads,
     Column::Handles,
     Column::PeakMemory,
@@ -83,6 +86,21 @@ const ORDER: [Column; 24] = [
 /// The process table, for [`table::request_relayout`] (its widths come from the settings).
 fn proc_table_id() -> egui::Id {
     egui::Id::unique("tmop-proc-table")
+}
+
+/// The "Power (est.)" line of the process details: the estimate and the package figure it is a
+/// share of ("0.4 W of 31 W CPU package"), a dash without a reading.
+fn power_fact(w: Option<f32>, package_w: Option<f32>) -> String {
+    match (w, package_w.filter(|p| p.is_finite())) {
+        (Some(_), Some(p)) => format!("{} of {} CPU package", process::power::format_watts(w), process::power::format_watts(Some(p))),
+        _ => process::power::format_watts(None),
+    }
+}
+
+/// Whether a backend with `caps` offers the column `c`; "Power (est.)" only once the CPU package
+/// power was read (`power_known`).
+fn column_offered(c: Column, caps: &process::ProcCaps, power_known: bool) -> bool {
+    c.supported(caps) && (c != Column::Power || power_known)
 }
 
 /// Columns not shown until the user enables them.
@@ -125,6 +143,8 @@ pub struct ProcState {
     pub highlights: Highlights,
     /// The table model of the last frame and what it was built from ([`cached_model`]).
     model: Option<(ModelKey, std::sync::Arc<Model>)>,
+    /// The CPU package power was read this session: the "Power (est.)" column is offered (#226).
+    pub power_known: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -145,12 +165,19 @@ struct Agg {
     /// Network send + receive.
     net: f64,
     gpu: f32,
+    /// Estimated watts (#226); NaN without a CPU package reading, so a sum of them is NaN too.
+    power: f32,
 }
 
 impl Agg {
     /// The values of `r` alone.
     fn own(r: &ProcessRow) -> Self {
-        Self { cpu: r.cpu_pct, mem: r.private_working_set, read: r.read_bps, write: r.write_bps, net: r.net_send_bps + r.net_recv_bps, gpu: r.gpu_pct }
+        Self { cpu: r.cpu_pct, mem: r.private_working_set, read: r.read_bps, write: r.write_bps, net: r.net_send_bps + r.net_recv_bps, gpu: r.gpu_pct, power: r.power_w.unwrap_or(f32::NAN) }
+    }
+
+    /// The estimated watts, `None` without a figure.
+    fn power(&self) -> Option<f32> {
+        Some(self.power).filter(|w| w.is_finite())
     }
 }
 
@@ -168,6 +195,7 @@ fn agg_of(i: usize, rows: &[ProcessRow], live: usize, children: &HashMap<usize, 
             a.write += b.write;
             a.net += b.net;
             a.gpu = a.gpu.max(b.gpu);
+            a.power += b.power;
         }
     }
     a
@@ -204,7 +232,7 @@ fn sort_entries(v: &mut [usize], rows: &[ProcessRow], aggs: &HashMap<usize, Agg>
     let own = |i: usize| Agg::own(&rows[i]);
     v.sort_by(|a, b| {
         let o = match col {
-            Column::Cpu | Column::Memory | Column::DiskRead | Column::DiskWrite | Column::Disk | Column::Network | Column::Gpu if aggs.contains_key(a) || aggs.contains_key(b) => {
+            Column::Cpu | Column::Memory | Column::DiskRead | Column::DiskWrite | Column::Disk | Column::Network | Column::Gpu | Column::Power if aggs.contains_key(a) || aggs.contains_key(b) => {
                 let (x, y) = (aggs.get(a).copied().unwrap_or_else(|| own(*a)), aggs.get(b).copied().unwrap_or_else(|| own(*b)));
                 match col {
                     Column::Cpu => f(x.cpu as f64, y.cpu as f64),
@@ -213,6 +241,8 @@ fn sort_entries(v: &mut [usize], rows: &[ProcessRow], aggs: &HashMap<usize, Agg>
                     Column::DiskWrite => f(x.write, y.write),
                     Column::Disk => f(x.read + x.write, y.read + y.write),
                     Column::Network => f(x.net, y.net),
+                    // No figure sorts below every figure (never a NaN in the comparison).
+                    Column::Power => f(x.power().map_or(-1.0, f64::from), y.power().map_or(-1.0, f64::from)),
                     _ => f(x.gpu as f64, y.gpu as f64),
                 }
             }
@@ -906,6 +936,10 @@ impl App {
         // Every action looks its target up in `fd.rows` only (`action_target`).
         let shown_rows = self.proc.highlights.shown_rows(fd.rows);
         let live_n = fd.rows.len();
+        // The "Power (est.)" column is offered once the CPU package power was read (#226).
+        if !self.proc.power_known {
+            self.proc.power_known = fd.hist.has_cpu_power();
+        }
         self.update_spark(fd, &shown_rows);
         self.track_selection(fd);
         if self.proc.filter_seen != self.filter {
@@ -1045,10 +1079,13 @@ impl App {
                 }
                 kit::popup_below_widget(ui, id, &resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
                     ui.set_min_width(170.0);
-                    let caps = self.caps.proc;
-                    for c in ORDER.into_iter().filter(|c| *c != Column::Name && c.supported(&caps)) {
+                    let (caps, power_known) = (self.caps.proc, self.proc.power_known);
+                    for c in ORDER.into_iter().filter(|c| *c != Column::Name && column_offered(*c, &caps, power_known)) {
                         let mut shown = self.column_visible(c);
                         let mut resp = ui.checkbox(&mut shown, theme::button_text(c.title()));
+                        if c == Column::Power {
+                            resp = resp.on_hover_text(process::power::ABOUT);
+                        }
                         if c == Column::Network {
                             let state = if crate::platform::is_elevated() { process::netio::state() } else { process::netio::State::NeedsAdmin };
                             // Off: the column is hidden, nothing to tell.
@@ -1092,6 +1129,9 @@ impl App {
         let net_off = net_reason.is_some();
         // While it has: whether the session dropped events.
         let net_note = net_reason.or_else(|| process::netio::events_lost().note());
+        // What the "Power (est.)" column is, and the package power no process was given (#226).
+        let package_w = fd.snap.cpu.power.as_ref().map(|p| p.watts);
+        let power_note = process::power::header_note(package_w, process::power::unattributed(fd.rows, package_w));
         // The columns in the order the user chose (Name stays first, it carries the tree); hidden
         // ones keep their place for when they return. `shown[place]` indexes `ORDER`, and each
         // trend column travels with its data column (`places`).
@@ -1229,6 +1269,9 @@ impl App {
                                 let mut resp = ui.interact(r, ui.scope_id().with(("hdr", c.id())), reorder.sense(places[k]));
                                 if let (PCol::Data(Column::Network), Some(why)) = (c, &net_note) {
                                     resp = resp.on_hover_text(why.as_str());
+                                }
+                                if *c == PCol::Data(Column::Power) {
+                                    resp = resp.on_hover_text(power_note.as_str());
                                 }
                                 if resp.hovered() {
                                     ui.painter().rect_filled(r, rounding, pal.raise(0.04));
@@ -1412,7 +1455,10 @@ impl App {
             kit::floating_bar(ui, area, "proc-selection", |ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
                 ui.label(RichText::new(format!("{} selected", r.name)).font(theme::semibold(13.0)).color(pal.text));
-                let info = format!("{n} process{} \u{b7} {:.1}% CPU \u{b7} {}", if n == 1 { "" } else { "es" }, self.shown_cpu(agg.cpu, logical), format_bytes(agg.mem as f64));
+                let mut info = format!("{n} process{} \u{b7} {:.1}% CPU \u{b7} {}", if n == 1 { "" } else { "es" }, self.shown_cpu(agg.cpu, logical), format_bytes(agg.mem as f64));
+                if self.column_visible(Column::Power) {
+                    info.push_str(&format!(" \u{b7} {} (est.)", process::power::format_watts(agg.power())));
+                }
                 ui.label(RichText::new(info).font(theme::mono(12.0)).color(pal.text_dim));
                 let (label, action) = if r.status == Status::Suspended { ("Resume", Action::Resume) } else { ("Suspend", Action::Suspend) };
                 if proc_caps.suspend && Button::new(label).size(ButtonSize::Medium).show(ui, &pal).clicked() {
@@ -1549,7 +1595,12 @@ impl App {
         let logical = fd.snap.cpu.logical_count;
         let mut go_parent: Option<(u32, i64)> = None;
         let mut go_network = false;
-        let facts = self.facts(r, &group_name, group_n, parent.as_ref().map(|p| p.0.as_str()), logical, &st);
+        let mut facts = self.facts(r, &group_name, group_n, parent.as_ref().map(|p| p.0.as_str()), logical, &st);
+        if self.proc.power_known {
+            // After the CPU line (#226).
+            let at = facts.iter().position(|f| f.0 == "CPU").map_or(facts.len(), |i| i + 1);
+            facts.insert(at, ("Power (est.)", power_fact(r.power_w, fd.snap.cpu.power.as_ref().map(|p| p.watts)), true, None));
+        }
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             egui::ScrollArea::vertical().id_salt("proc-details-scroll").auto_shrink([false, false]).show_029(ui, [false, true], |ui| {
                 let w = ui.available_width();
@@ -1754,11 +1805,17 @@ impl App {
         table::show(ui, area, "proc-conn-table", pal, &cols, &order, &mut self.proc.conns_table, &key, &cell, icons);
     }
 
+    /// Whether the column is offered at all: the backend fills it, and for "Power (est.)" the CPU
+    /// package power has been read (#226; no column of dashes where there is none).
+    pub fn column_offered(&self, c: Column) -> bool {
+        column_offered(c, &self.caps.proc, self.proc.power_known)
+    }
+
     pub fn column_visible(&self, c: Column) -> bool {
         if c == Column::Name {
             return true;
         }
-        if !c.supported(&self.caps.proc) {
+        if !self.column_offered(c) {
             return false;
         }
         let hidden = &self.settings.window.process_table_hidden_columns;
@@ -1977,6 +2034,7 @@ fn cell_ui(ui: &mut egui::Ui, r: &ProcessRow, pc: PCol, pal: &Palette, cx: CellC
             Column::Disk => ((a.read + a.write) as f32 / (2.0 * cx.max_io)).clamp(0.0, 1.0).sqrt(),
             Column::Network if !cx.net_off => (a.net as f32 / NET_HOT).clamp(0.0, 1.0).sqrt(),
             Column::Gpu => (a.gpu / 15.0).clamp(0.0, 1.0),
+            Column::Power => (a.power().unwrap_or(0.0) / POWER_HOT).clamp(0.0, 1.0).sqrt(),
             _ => 0.0,
         }
     };
@@ -2036,6 +2094,7 @@ fn cell_ui(ui: &mut egui::Ui, r: &ProcessRow, pc: PCol, pal: &Palette, cx: CellC
         Column::Disk => a.read + a.write >= 10.0 * 1048576.0,
         Column::Network => !cx.net_off && a.net >= NET_HOT as f64,
         Column::Gpu => a.gpu >= 20.0,
+        Column::Power => a.power().is_some_and(|w| w >= POWER_HOT),
         _ => false,
     };
     let color = if cx.dim {
@@ -2174,6 +2233,7 @@ fn cell_text(r: &ProcessRow, c: Column, cx: &CellCtx<'_>) -> String {
         Column::Network if cx.net_off => "\u{2014}".to_string(),
         Column::Network => format_rate(a.net),
         Column::Gpu => format!("{:.1}%", a.gpu),
+        Column::Power => process::power::format_watts(a.power()),
         _ => cell(r, c),
     }
 }
@@ -2223,6 +2283,7 @@ pub fn cell(r: &ProcessRow, c: Column) -> String {
         Column::Disk => format_rate(r.io_bps),
         Column::Network => format_rate(r.net_send_bps + r.net_recv_bps),
         Column::Gpu => format!("{:.1}%", r.gpu_pct),
+        Column::Power => process::power::format_watts(r.power_w),
         Column::PeakMemory => format_bytes(r.peak_working_set as f64),
         Column::PageFaults => r.page_faults.to_string(),
         Column::Architecture => r.arch.to_string(),
@@ -2766,6 +2827,54 @@ mod tests {
         // Without grouping each process sorts by its own value.
         let flat = group_rows(Os::Windows, &rows, &visible, false, Column::Cpu, true, rows.len());
         assert_eq!(flat.bg, vec![1, 2, 0]);
+    }
+
+    /// "Power (est.)" (#226): offered only once the CPU package power was read, off by default, its
+    /// group rows add up their members, a missing reading is a dash (never 0), and the CSV follows.
+    #[test]
+    fn the_power_column() {
+        let caps = crate::platform::Caps::WINDOWS.proc;
+        assert!(!column_offered(Column::Power, &caps, false), "no package power: not offered at all");
+        assert!(column_offered(Column::Power, &caps, true) && default_hidden(Column::Power));
+        assert!(column_offered(Column::Cpu, &caps, false));
+        assert_eq!(Column::Power.title(), "Power (est.)");
+
+        // A host with a busy child, beside a lone process; the split of a 44 W sample.
+        let mut host = row(10, 1, 5, "svchost.exe");
+        host.cpu_pct = 0.1;
+        let mut child = row(11, 10, 6, "worker.exe");
+        child.cpu_pct = 9.0;
+        let mut lone = row(20, 1, 7, "busy.exe");
+        lone.cpu_pct = 5.0;
+        let mut rows = vec![host, child, lone];
+        process::power::split(&mut rows, Some(44.0), Some(29.0));
+        let visible = vec![0, 1, 2];
+        let g = group_rows(Os::Windows, &rows, &visible, true, Column::Power, true, rows.len());
+        assert_eq!(g.bg, vec![0, 2], "the group ranks by its total");
+        let total = g.aggs[&0].power().unwrap();
+        assert!((total - rows[0].power_w.unwrap() - rows[1].power_w.unwrap()).abs() < 1e-4, "{total}");
+        let all: f32 = rows.iter().filter_map(|r| r.power_w).sum();
+        assert!((all - 15.0).abs() < 1e-3, "the 15 W above idle, all of it: {all}");
+        let entries = vec![Entry::Row { idx: 0, depth: 0, kids: 1, open: false }, Entry::Row { idx: 2, depth: 0, kids: 0, open: false }];
+        let cols = [PCol::Data(Column::Name), PCol::Data(Column::Power)];
+        let csv = csv_of(&rows, rows.len(), &entries, &g.aggs, &cols, false, 16, false, "");
+        assert_eq!(csv, format!("Name,Power (est.)\r\nsvchost.exe,{}\r\nbusy.exe,{}\r\n", process::power::format_watts(Some(total)), process::power::format_watts(rows[2].power_w)));
+        assert_eq!(power_fact(rows[2].power_w, Some(44.0)), format!("{} of 44 W CPU package", process::power::format_watts(rows[2].power_w)));
+
+        // An exited member still listed adds nothing; a sample without a reading shows dashes.
+        let shown = vec![rows[0].clone(), rows[2].clone(), rows[1].clone()];
+        let g = group_rows(Os::Windows, &shown, &visible, true, Column::Power, true, 2);
+        assert_eq!(g.aggs[&0].power(), shown[0].power_w);
+        process::power::split(&mut rows, None, Some(29.0));
+        let g = group_rows(Os::Windows, &rows, &visible, true, Column::Power, true, rows.len());
+        assert_eq!(g.aggs[&0].power(), None);
+        let csv = csv_of(&rows, rows.len(), &entries, &g.aggs, &cols, false, 16, false, "");
+        assert_eq!(csv, "Name,Power (est.)\r\nsvchost.exe,\u{2014}\r\nbusy.exe,\u{2014}\r\n");
+        assert_eq!(power_fact(None, None), "\u{2014}");
+        // Sorting rows with and without a figure (an exited row keeps its last one) is a total order.
+        let mut mixed: Vec<ProcessRow> = (0..50u32).map(|k| ProcessRow { power_w: (k % 3 != 0).then_some(k as f32), ..row(100 + k, 1, k as i64, "p") }).collect();
+        mixed.sort_by(|a, b| process::compare(a, b, Column::Power));
+        assert!(mixed[..17].iter().all(|r| r.power_w.is_none()) && mixed[49].power_w == Some(49.0));
     }
 
     /// Delete, Shift+Delete and Enter act on the selection only when its row is listed: in the flat

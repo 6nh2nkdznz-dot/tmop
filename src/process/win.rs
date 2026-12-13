@@ -267,6 +267,8 @@ impl Enumerator {
                 create_time: spi.create_time,
                 efficiency: efficiency.contains(&key),
                 has_window: windowed.contains_key(&pid),
+                // Set by the sampler from the CPU package power (#226).
+                power_w: None,
             });
             if spi.next_entry_offset == 0 {
                 break;
