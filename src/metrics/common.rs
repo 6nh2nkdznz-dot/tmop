@@ -56,11 +56,20 @@ pub struct Ticks {
     pub user: u64,
 }
 
-/// (busy %, kernel %) between two readings; None when no time passed.
+/// (busy %, kernel %) between two readings; None when no time passed or when any of the three
+/// counters went back (a reset, or readings that do not belong together). Both shares lie in
+/// 0-100 and the kernel share never exceeds the busy one.
+///
+/// Before #241 a counter that went back counted as no time while the others still counted:
+/// idle stepping back by a little while kernel time went on read as a core 100 % busy, a spike
+/// in the CPU graph made up from half a reading.
 pub fn tick_delta_pct(prev: Ticks, cur: Ticks) -> Option<(f32, f32)> {
-    let di = cur.idle.saturating_sub(prev.idle) as f64;
-    let dk = cur.kernel.saturating_sub(prev.kernel) as f64;
-    let du = cur.user.saturating_sub(prev.user) as f64;
+    if cur.idle < prev.idle || cur.kernel < prev.kernel || cur.user < prev.user {
+        return None;
+    }
+    let di = (cur.idle - prev.idle) as f64;
+    let dk = (cur.kernel - prev.kernel) as f64;
+    let du = (cur.user - prev.user) as f64;
     let total = dk + du;
     if total <= 0.0 {
         return None;
@@ -68,18 +77,42 @@ pub fn tick_delta_pct(prev: Ticks, cur: Ticks) -> Option<(f32, f32)> {
     Some(((((total - di) / total) * 100.0).clamp(0.0, 100.0) as f32, (((dk - di).max(0.0) / total) * 100.0).clamp(0.0, 100.0) as f32))
 }
 
-/// Last cumulative network reading: (when, received octets, sent octets).
-pub type NetMark = (Instant, u64, u64);
+/// One counted network interface's cumulative octet counters: (id, received, sent). The id names
+/// the interface for as long as it exists (Windows: its LUID, Linux: its name, macOS: its index),
+/// so its counters are only ever compared with its own.
+pub type NetCounters<K> = (K, u64, u64);
 
-/// Rates and link utilisation from cumulative octet counters summed over the up hardware
-/// interfaces; `link_bps` is their summed link speed (0 when unknown). Rates stay 0 on the first
-/// reading.
-pub fn net_delta(prev: Option<NetMark>, now: Instant, rx: u64, tx: u64, link_bps: u64) -> NetworkSample {
+/// Last network reading: when, and the counters of each interface counted then.
+pub type NetMark<K> = (Instant, Vec<NetCounters<K>>);
+
+/// Rates and link utilisation since `prev` from the cumulative octet counters of the up hardware
+/// interfaces `ifs`; `link_bps` is their summed link speed (0 when unknown). Rates stay 0 on the
+/// first reading.
+///
+/// Each interface is measured against its own earlier reading, not a sum against a sum (#241):
+/// one that was not counted last time (just plugged in, or up again after Wi-Fi dropped) and
+/// one whose counter went back (a driver reset) add nothing to this sample. With sums, an
+/// interface coming back up added all it had moved since boot to one sample, a burst of
+/// gigabytes per second that never happened.
+///
+/// Unlike [`super::faults::CounterRate`], which gives no value at all on a first reading or a
+/// reset and none for readings less than [`super::faults::MIN_RATE_SECS`] apart, a network
+/// sample always has a rate: 0 where nothing can be measured, and over any time above 1 ms (the
+/// floor only keeps two readings at the same instant from dividing by zero). The network readouts,
+/// graphs and alerts take a number for every sample, and an unmeasured interface moved nothing
+/// that this sample can show.
+pub fn net_delta<K: PartialEq>(prev: Option<&NetMark<K>>, now: Instant, ifs: &[NetCounters<K>], link_bps: u64) -> NetworkSample {
     let mut n = NetworkSample { available: true, ..Default::default() };
-    if let Some((t, prx, ptx)) = prev {
-        let dt = now.duration_since(t).as_secs_f64().max(1e-3);
-        n.rx_bps = rx.saturating_sub(prx) as f64 / dt;
-        n.tx_bps = tx.saturating_sub(ptx) as f64 / dt;
+    if let Some((t, before)) = prev {
+        let dt = now.saturating_duration_since(*t).as_secs_f64().max(1e-3);
+        let (mut rx, mut tx) = (0.0, 0.0);
+        for (id, r, s) in ifs {
+            let Some((_, pr, ps)) = before.iter().find(|b| b.0 == *id) else { continue };
+            rx += r.saturating_sub(*pr) as f64;
+            tx += s.saturating_sub(*ps) as f64;
+        }
+        n.rx_bps = rx / dt;
+        n.tx_bps = tx / dt;
     }
     n.link_bps = link_bps as f64;
     if link_bps > 0 {
@@ -111,12 +144,17 @@ pub fn disk_deltas(prev: &[(u32, DiskCounters)], now: &[(u32, DiskCounters)]) ->
     let mut out = Vec::with_capacity(now.len());
     for (id, n) in now {
         let Some((_, p)) = prev.iter().find(|(pid, _)| pid == id) else { continue };
-        let span = n.query - p.query;
-        if span <= 0 {
+        // The counters come straight from the disk's driver: saturating, so a nonsense value can
+        // neither overflow (a panic in a debug build) nor wrap into a plausible one.
+        let span = n.query.saturating_sub(p.query);
+        // No time, or an idle counter that went back (the counters were reset, or the number now
+        // names another disk): nothing can be measured, so the disk is left out as on a first
+        // reading. Taken as no idle time, it read as 100 % active for one sample.
+        if span <= 0 || n.idle < p.idle {
             continue;
         }
         let secs = span as f64 / 1e7;
-        let idle = ((n.idle - p.idle) as f64 / span as f64).clamp(0.0, 1.0);
+        let idle = (n.idle.saturating_sub(p.idle) as f64 / span as f64).clamp(0.0, 1.0);
         out.push((*id, String::new(), ((1.0 - idle) * 100.0) as f32, n.read.saturating_sub(p.read) as f64 / secs, n.written.saturating_sub(p.written) as f64 / secs));
     }
     out
@@ -520,6 +558,20 @@ mod tests {
         assert_eq!(group_disks(&disk_deltas(&now, &now)), None);
     }
 
+    /// Regression (review of #249): a disk whose idle counter went back (counters reset, or disk
+    /// number 1 now names a freshly attached disk) read as 100 % active for one sample. It is left
+    /// out now, as on a first reading; counters at the ends of their range do not overflow.
+    #[test]
+    fn a_disk_whose_idle_time_went_back_is_no_spike() {
+        let c = |read, written, idle, query| DiskCounters { read, written, idle, query };
+        let prev = [(0, c(0, 0, 0, 0)), (1, c(5_000, 5_000, 9_000_000_000, 100))];
+        let now = [(0, c(0, 0, 10_000_000, 10_000_000)), (1, c(10, 10, 4_000_000, 10_000_100))];
+        assert_eq!(disk_deltas(&prev, &now), [(0, String::new(), 0.0, 0.0, 0.0)]);
+        let edge = [(0, c(0, 0, i64::MIN, i64::MIN))];
+        assert_eq!(disk_deltas(&edge, &[(0, c(0, 0, i64::MAX, i64::MAX))]).len(), 1);
+        assert!(disk_deltas(&[(0, c(0, 0, i64::MAX, i64::MAX))], &edge).is_empty());
+    }
+
     #[test]
     fn pdh_disk_instances_become_one_reading_per_disk() {
         assert_eq!(parse_disk_instance("0 C: D:"), Some((0, "C: D:")));
@@ -625,26 +677,59 @@ mod tests {
         let (busy, kern) = tick_delta_pct(t(0, 0, 0), t(600, 900, 100)).unwrap();
         assert!((busy - 40.0).abs() < 1e-4 && (kern - 30.0).abs() < 1e-4, "{busy} {kern}");
         assert_eq!(tick_delta_pct(t(5, 5, 5), t(5, 5, 5)), None);
-        // Counters that went backwards count as no time, never as negative shares.
+        // Counters that went backwards give no share, never a negative one.
         assert_eq!(tick_delta_pct(t(10, 10, 10), t(0, 0, 0)), None);
-        let (busy, kern) = tick_delta_pct(t(100, 100, 0), t(50, 300, 0)).unwrap();
-        assert_eq!((busy, kern), (100.0, 100.0));
+    }
+
+    /// Regression (#241, found by rule 8 of `metrics::props`): idle went back by 50 ticks while
+    /// kernel time went on. That used to read as 100 % busy and 100 % kernel: a spike on the CPU
+    /// graph and in a recording, made up from the counters that did not go back.
+    #[test]
+    fn a_counter_that_went_back_gives_no_share_not_a_spike() {
+        let t = |idle, kernel, user| Ticks { idle, kernel, user };
+        assert_eq!(tick_delta_pct(t(100, 100, 0), t(50, 300, 0)), None);
+        assert_eq!(tick_delta_pct(t(0, 0, 100), t(900, 1000, 99)), None, "user went back");
     }
 
     #[test]
     fn net_rates_and_utilization() {
         let t0 = Instant::now();
-        let first = net_delta(None, t0, 1000, 2000, 0);
+        let first = net_delta::<u32>(None, t0, &[(1, 1000, 2000)], 0);
         assert!(first.available);
         assert_eq!((first.rx_bps, first.tx_bps, first.utilization_pct), (0.0, 0.0, 0.0));
         let t1 = t0 + Duration::from_secs(2);
-        let n = net_delta(Some((t0, 1000, 2000)), t1, 3000, 2500, 8_000);
+        let n = net_delta(Some(&(t0, vec![(1, 1000, 2000)])), t1, &[(1, 3000, 2500)], 8_000);
         assert_eq!((n.rx_bps, n.tx_bps, n.link_bps), (1000.0, 250.0, 8000.0));
         assert!((n.utilization_pct - 100.0).abs() < 1e-4);
-        let n = net_delta(Some((t0, 1000, 2000)), t1, 1000, 2000, 1_000_000_000);
+        let n = net_delta(Some(&(t0, vec![(1, 1000, 2000)])), t1, &[(1, 1000, 2000)], 1_000_000_000);
         assert_eq!(n.utilization_pct, 0.0);
         // A counter reset reads as no traffic.
-        assert_eq!(net_delta(Some((t0, 5000, 5000)), t1, 10, 10, 0).rx_bps, 0.0);
+        assert_eq!(net_delta(Some(&(t0, vec![(1, 5000, 5000)])), t1, &[(1, 10, 10)], 0).rx_bps, 0.0);
+    }
+
+    /// Regression (#241, rule 5 of `metrics::props`, which the old sums fail): Wi-Fi drops for a
+    /// moment and comes back. While it was down it was not counted; with the counters summed over
+    /// the interfaces, its return added all it had received since boot (here 5 GB) to one sample:
+    /// a 2.5 GB/s spike on the network graph and readout and in a recording, and a graph scaled to
+    /// it for as long as the spike is on screen. Measured per interface it adds nothing until it
+    /// has a reading to compare with.
+    #[test]
+    fn an_interface_that_comes_back_up_is_no_burst() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let (eth, wifi) = ("eth0", "wlan0");
+        let gb5 = 5_000_000_000;
+        let both = (t0, vec![(eth, 1_000, 0), (wifi, gb5, 0)]);
+        // Wi-Fi down: not counted. Its share is gone, not negative.
+        let down = net_delta(Some(&both), at(2), &[(eth, 3_000, 0)], 0);
+        assert_eq!(down.rx_bps, 1_000.0);
+        let down_mark = (at(2), vec![(eth, 3_000, 0)]);
+        // Back up with 4 KB more than before: not 2.5 GB/s.
+        let back = net_delta(Some(&down_mark), at(4), &[(eth, 5_000, 0), (wifi, gb5 + 4_000, 0)], 0);
+        assert_eq!(back.rx_bps, 1_000.0, "only eth0 can be measured");
+        let back_mark = (at(4), vec![(eth, 5_000, 0), (wifi, gb5 + 4_000, 0)]);
+        let next = net_delta(Some(&back_mark), at(6), &[(eth, 7_000, 0), (wifi, gb5 + 8_000, 0)], 0);
+        assert_eq!(next.rx_bps, 3_000.0, "and both from the next sample on");
     }
 
     #[test]

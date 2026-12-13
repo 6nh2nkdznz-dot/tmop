@@ -242,7 +242,7 @@ pub struct Collector {
     logical: usize,
     prev_sys: Option<Ticks>,
     prev_cores: Vec<ProcessorPerformance>,
-    prev_net: Option<NetMark>,
+    prev_net: Option<NetMark<u64>>,
     pdh: Option<Pdh>,
     procs: Enumerator,
     /// Registry `~MHz` of CPU 0 (read once).
@@ -979,7 +979,8 @@ impl Collector {
             snap.errors.push("GetIfTable2 failed".into());
             return;
         }
-        let (mut rx, mut tx, mut link) = (0u64, 0u64, 0u64);
+        // Each interface by its LUID, which stays the same while it exists (see `net_delta`).
+        let (mut ifs, mut link) = (Vec::new(), 0u64);
         unsafe {
             let n = (*table).NumEntries as usize;
             let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), n);
@@ -988,15 +989,14 @@ impl Collector {
                 if !hardware || r.Type == IF_TYPE_SOFTWARE_LOOPBACK || r.OperStatus != IfOperStatusUp {
                     continue;
                 }
-                rx += r.InOctets;
-                tx += r.OutOctets;
-                link += r.ReceiveLinkSpeed.max(r.TransmitLinkSpeed);
+                ifs.push((r.InterfaceLuid.Value, r.InOctets, r.OutOctets));
+                link = link.saturating_add(r.ReceiveLinkSpeed.max(r.TransmitLinkSpeed));
             }
             FreeMibTable(table as *const _);
         }
         let now = Instant::now();
-        snap.network = net_delta(self.prev_net, now, rx, tx, link);
-        self.prev_net = Some((now, rx, tx));
+        snap.network = net_delta(self.prev_net.as_ref(), now, &ifs, link);
+        self.prev_net = Some((now, ifs));
     }
 }
 

@@ -426,7 +426,7 @@ pub struct Collector {
     mem_total: u64,
     page: u64,
     prev_cores: Vec<[u32; 4]>,
-    prev_net: Option<NetMark>,
+    prev_net: Option<NetMark<u16>>,
     /// Pages read in (`pageins`), for their rate.
     pageins: super::faults::CounterRate,
     prev_disk: Option<(Instant, HashMap<u64, DiskCounters>)>,
@@ -628,17 +628,17 @@ impl Collector {
             snap.errors.push("sysctl NET_RT_IFLIST2 failed".into());
             return;
         };
-        let (mut rx, mut tx, mut link) = (0u64, 0u64, 0u64);
+        // Each interface by its index (see `net_delta`).
+        let (mut ifs, mut link) = (Vec::new(), 0u64);
         for r in parse_iflist2(&buf) {
             if counts_interface(&if_name(r.index), r.flags) {
-                rx = rx.wrapping_add(r.ibytes);
-                tx = tx.wrapping_add(r.obytes);
+                ifs.push((r.index, r.ibytes, r.obytes));
                 link = link.saturating_add(r.baudrate);
             }
         }
         let now = Instant::now();
-        snap.network = net_delta(self.prev_net, now, rx, tx, link);
-        self.prev_net = Some((now, rx, tx));
+        snap.network = net_delta(self.prev_net.as_ref(), now, &ifs, link);
+        self.prev_net = Some((now, ifs));
     }
 
     fn gpu(&self, snap: &mut Snapshot) {

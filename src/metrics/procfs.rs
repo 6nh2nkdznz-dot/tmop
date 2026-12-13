@@ -269,11 +269,12 @@ pub struct NetIf {
     pub tx_bytes: u64,
 }
 
-/// (received, sent, summed link speed in bits/s) over the up hardware interfaces.
-pub fn net_totals(ifs: &[NetIf]) -> (u64, u64, u64) {
-    ifs.iter().filter(|i| i.up && i.hardware && i.name != "lo").fold((0, 0, 0), |(rx, tx, link), i| {
-        (rx + i.rx_bytes, tx + i.tx_bytes, link + i.speed_mbps.filter(|s| *s > 0).map_or(0, |s| s as u64 * 1_000_000))
-    })
+/// The up hardware interfaces' counters as (name, received, sent), each measured on its own by
+/// [`super::common::net_delta`], and their summed link speed in bits/s.
+pub fn net_counters(ifs: &[NetIf]) -> (Vec<(String, u64, u64)>, u64) {
+    let counted = ifs.iter().filter(|i| i.up && i.hardware && i.name != "lo");
+    let link = counted.clone().fold(0u64, |link, i| link.saturating_add(i.speed_mbps.filter(|s| *s > 0).map_or(0, |s| s as u64 * 1_000_000)));
+    (counted.map(|i| (i.name.clone(), i.rx_bytes, i.tx_bytes)).collect(), link)
 }
 
 /// A sysfs temperature (`temp*_input`, `thermal_zone*/temp`) in millidegrees as °C. None for
@@ -562,6 +563,21 @@ softirq 1 2 3
         assert!((busy - 17.0).abs() < 1e-3 && (kern - 7.0).abs() < 1e-3, "{busy} {kern}");
     }
 
+    /// Review of #249: `tick_delta_pct` gives no share once a counter it is given went back. The
+    /// kernel's iowait field does go back (Documentation/filesystems/proc.rst: "The value of iowait
+    /// field in /proc/stat will decrease in certain conditions"): a sleeping CPU's time moves from
+    /// iowait to idle when the task it waited for wakes elsewhere. Idle and iowait are added up
+    /// before the shares are taken, so that move is not a counter going back and the share stays.
+    #[test]
+    fn iowait_going_back_into_idle_keeps_the_share() {
+        // One second of a core at USER_HZ 100: +5 user, +2 system, +1 softirq, idle +97 while
+        // iowait gave back 5 ticks of what it had counted to idle.
+        let (_, a) = parse_stat("cpu0 81234 12 20456 3412339 9015 0 3121 0 0 0\n");
+        let (_, b) = parse_stat("cpu0 81239 12 20458 3412436 9010 0 3122 0 0 0\n");
+        let (busy, kern) = super::super::common::tick_delta_pct(a[0].1, b[0].1).expect("a share, not a gap");
+        assert!((busy - 8.0).abs() < 1e-3 && (kern - 3.0).abs() < 1e-3, "{busy} {kern}");
+    }
+
     const MEMINFO: &str = "MemTotal:       16303580 kB
 MemFree:         9812516 kB
 MemAvailable:   13512300 kB
@@ -712,7 +728,7 @@ HugePages_Total:       0
     }
 
     #[test]
-    fn net_totals_count_up_hardware_interfaces() {
+    fn net_counters_count_up_hardware_interfaces() {
         let i = |name: &str, up, hardware, speed, rx, tx| NetIf { name: name.into(), up, hardware, speed_mbps: speed, rx_bytes: rx, tx_bytes: tx };
         let ifs = [
             i("lo", true, false, None, 9999, 9999),
@@ -721,8 +737,10 @@ HugePages_Total:       0
             i("eth1", false, true, Some(1000), 1, 1),
             i("docker0", true, false, None, 5000, 5000),
         ];
-        assert_eq!(net_totals(&ifs), (110, 220, 1_000_000_000));
-        assert_eq!(net_totals(&[]), (0, 0, 0));
+        let (counted, link) = net_counters(&ifs);
+        assert_eq!(counted, [("eth0".to_string(), 100, 200), ("wlan0".to_string(), 10, 20)]);
+        assert_eq!(link, 1_000_000_000);
+        assert_eq!(net_counters(&[]), (vec![], 0));
     }
 
     #[test]

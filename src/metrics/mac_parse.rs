@@ -147,8 +147,8 @@ pub fn disk_rates(prev: &HashMap<u64, DiskCounters>, cur: &HashMap<u64, DiskCoun
     let (mut active, mut n, mut rd, mut wr) = (0.0f64, 0usize, 0u64, 0u64);
     for (id, c) in cur {
         let Some(p) = prev.get(id) else { continue };
-        rd += c.read_bytes.saturating_sub(p.read_bytes);
-        wr += c.write_bytes.saturating_sub(p.write_bytes);
+        rd = rd.saturating_add(c.read_bytes.saturating_sub(p.read_bytes));
+        wr = wr.saturating_add(c.write_bytes.saturating_sub(p.write_bytes));
         active += (c.busy_ns.saturating_sub(p.busy_ns) as f64 / 1e9 / secs).min(1.0);
         n += 1;
     }
@@ -318,6 +318,10 @@ mod tests {
         assert!((act - 75.0).abs() < 1e-4, "{act}");
         assert_eq!((r, w), (2000.0, 1000.0));
         assert_eq!(disk_rates(&prev, &HashMap::new(), Duration::from_secs(1)), (0.0, 0.0, 0.0));
+        // Two broken counters near the top of u64 saturate the sum instead of overflowing it.
+        let huge = HashMap::from([(1, d(u64::MAX, u64::MAX, 0)), (2, d(u64::MAX, u64::MAX, 0))]);
+        let zero = HashMap::from([(1, d(0, 0, 0)), (2, d(0, 0, 0))]);
+        assert_eq!(disk_rates(&zero, &huge, Duration::from_secs(1)).1, u64::MAX as f64);
         // The same readings, each disk on its own: in ID order, the new disk 4 at zero.
         let drives = disk_drives(&prev, &cur, Duration::from_secs(1));
         let got: Vec<(&str, &str, f32, f64, f64)> = drives.iter().map(|d| (d.id.as_str(), d.name.as_str(), d.active_pct, d.read_bps, d.write_bps)).collect();
