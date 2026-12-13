@@ -401,7 +401,9 @@ impl Column {
             Column::Pid => 52.0,
             Column::Status | Column::Architecture => 70.0,
             Column::Cpu | Column::Gpu | Column::Threads | Column::Handles | Column::Priority | Column::Session => 56.0,
-            Column::Memory | Column::DiskRead | Column::DiskWrite | Column::Disk | Column::Network | Column::Power => 76.0,
+            Column::Memory | Column::DiskRead | Column::DiskWrite | Column::Disk | Column::Network => 76.0,
+            // Room for its title and the sort arrow ("POWER (EST.) ↓", about 100 px at 11 pt).
+            Column::Power => 120.0,
             _ => 84.0,
         }
     }

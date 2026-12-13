@@ -2877,6 +2877,22 @@ mod tests {
         assert!(mixed[..17].iter().all(|r| r.power_w.is_none()) && mixed[49].power_w == Some(49.0));
     }
 
+    /// The "Power (est.)" header, sorted (semibold, with the arrow), fits its default width with the
+    /// header's 10 px insets: at the first width (80 px) it was clipped to "ER (EST.) ↓".
+    #[test]
+    fn the_power_header_fits_its_default_width() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, None);
+        let mut text_w = 0.0;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let label = format!("{} \u{2193}", PCol::Data(Column::Power).title("").to_uppercase());
+            text_w = widgets::tracked_width(ui.painter(), &label, theme::semibold(11.0), 0.08);
+        })
+        .drop_without_applying_deltas();
+        let col_w = PCol::Data(Column::Power).width(&Default::default());
+        assert!(text_w > 60.0 && text_w + 20.0 <= col_w, "title {text_w} px in a {col_w} px column");
+    }
+
     /// Delete, Shift+Delete and Enter act on the selection only when its row is listed: in the flat
     /// list, in an open group (not behind "+ n more" or in a closed group), and in the tree.
     #[test]
