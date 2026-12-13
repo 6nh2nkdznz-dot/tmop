@@ -1046,7 +1046,10 @@ fn graph_cell(app: &App, ui: &egui::Ui, rect: Rect, fd: &FrameData<'_>, title: &
     p.text(pos2(rect.left(), rect.top()), Align2::LEFT_TOP, title, theme::ui(12.0), fd.pal.text_dim);
     p.text(pos2(rect.right(), rect.top()), Align2::RIGHT_TOP, value, theme::mono(12.0), fd.pal.text);
     let area = Rect::from_min_max(pos2(rect.left(), rect.top() + 18.0), rect.max);
-    let g: Graph<'_> = app.graph(lines, fd);
+    // The stats arrive from the engine on their own clock: not moved by the sampler's phase.
+    // TODO(#242): place them by the time each stats sample came (stamps beside `StatsGraphs`);
+    // until then they sit one update apart, as before.
+    let g: Graph<'_> = app.graph(lines, fd).unsynced();
     widgets::draw_graph(&p, area, &g);
 }
 

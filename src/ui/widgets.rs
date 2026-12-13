@@ -419,6 +419,15 @@ impl<'a> Graph<'a> {
             clock: None,
         }
     }
+
+    /// The graph of samples that arrive on a clock of their own (Docker stats), not the system
+    /// sampler's: it neither glides nor moves with the sampler's phase, which says nothing about
+    /// when its own newest sample came. It stands still between its samples, as the Docker
+    /// sparkline does ([`sparkline_unsynced`]).
+    pub fn unsynced(mut self) -> Self {
+        (self.phase, self.glide, self.clock) = (0.0, false, None);
+        self
+    }
 }
 
 /// Eases an auto-scaled graph bound towards `target` over half a second, so a new sample that
@@ -2300,6 +2309,35 @@ mod tests {
         assert!(!take_motion(), "taking clears it");
         note_motion();
         assert!(take_motion());
+    }
+
+    /// Regression (#242): the Docker detail graphs took the system sampler's glide, so between
+    /// two Docker stats samples they scrolled left by up to one update and jumped back at each
+    /// system sample. A graph of another clock draws the same, still picture at any phase.
+    #[test]
+    fn graphs_on_another_clock_stand_still() {
+        let mut s = Series::new(16);
+        for v in [10.0, 30.0, 20.0, 50.0] {
+            s.push(v);
+        }
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(200.0, 60.0));
+        let shapes = |phase: f32, glide: bool| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
+                let p = egui::Painter::new(root.ctx().clone(), egui::LayerId::background(), rect.expand(4.0));
+                let mut g = Graph::new(vec![GraphLine { series: &s, color: Color32::WHITE, range: (0.0, 100.0) }]);
+                (g.phase, g.glide) = (phase, glide);
+                let _ = take_motion();
+                draw_graph(&p, rect, &g.unsynced());
+                assert!(!take_motion(), "phase {phase}: nothing moves between its samples");
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let still = shapes(0.0, false);
+        for (phase, glide) in [(0.4, true), (0.9, true), (0.5, false)] {
+            assert!(shapes(phase, glide) == still, "phase {phase}, glide {glide}");
+        }
     }
 
     #[test]
