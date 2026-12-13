@@ -164,10 +164,13 @@ struct Shared {
 pub struct Poll {
     tx: Option<Sender<Vec<(String, bool)>>>,
     shared: Arc<Mutex<Shared>>,
-    /// Set while the worker is asking; nothing more is sent meanwhile, so a drive that hangs
-    /// (a USB bridge) holds up only its own readings.
+    /// Set while the worker is asking; nothing more is sent meanwhile, so nothing queues up. A
+    /// drive that hangs (a USB bridge) holds up the temperatures of all drives (they age out and
+    /// are hidden), never the samples, the window or the exit: the worker is not joined.
     busy: Arc<AtomicBool>,
     asked: HashMap<String, Instant>,
+    /// id -> the model of the drive under it when last seen, to tell a drive put in its place.
+    seen: HashMap<String, String>,
 }
 
 impl Poll {
@@ -200,14 +203,28 @@ impl Poll {
                 b.store(false, Ordering::Release);
             }
         });
-        Self { tx: spawned.ok().map(|_| tx), shared, busy, asked: HashMap::new() }
+        Self { tx: spawned.ok().map(|_| tx), shared, busy, asked: HashMap::new(), seen: HashMap::new() }
     }
 
     /// Asks the worker for the drives due (while [`wanted`]) and sets each drive's last fresh
     /// reading. Never waits for a drive.
     pub fn fill(&mut self, drives: &mut [DiskDrive]) {
         let now = Instant::now();
-        let Ok(g) = self.shared.lock() else { return };
+        let Ok(mut g) = self.shared.lock() else { return };
+        // A disk that is gone, or another drive under its number (hot-plug: Windows gives a new
+        // disk the lowest free number, Linux the next free sdX): what was learnt of the old one,
+        // whether it spins above all, is not the new one's.
+        let changed: Vec<String> = self.seen.keys().filter(|id| !drives.iter().any(|d| &d.id == *id)).cloned().chain(drives.iter().filter(|d| self.seen.get(&d.id) != Some(&d.model)).map(|d| d.id.clone())).collect();
+        for id in changed {
+            g.spins.remove(&id);
+            g.temps.remove(&id);
+            self.asked.remove(&id);
+            self.seen.remove(&id);
+        }
+        for d in drives.iter() {
+            self.seen.entry(d.id.clone()).or_insert_with(|| d.model.clone());
+        }
+        let g = g;
         let spins = |id: &str| g.spins.get(id).copied().flatten();
         if wanted() && !self.busy.load(Ordering::Acquire) {
             // (id, busy, whether the worker reads it unless it turns out to spin).
@@ -367,6 +384,13 @@ pub mod win {
         ok.then_some((ret as usize).min(std::mem::size_of_val(buf)))
     }
 
+    /// `IncursSeekPenalty` of a `DEVICE_SEEK_PENALTY_DESCRIPTOR` as returned (`None` when it is
+    /// not in the bytes). Read as a byte: the driver's BOOLEAN may be any non-zero value for
+    /// TRUE, which as a Rust `bool` would be undefined behaviour.
+    pub(super) fn seek_penalty(b: &[u8]) -> Option<bool> {
+        b.get(std::mem::offset_of!(DEVICE_SEEK_PENALTY_DESCRIPTOR, IncursSeekPenalty)).map(|v| *v != 0)
+    }
+
     pub struct IoctlReader;
 
     impl super::Reader for IoctlReader {
@@ -374,11 +398,9 @@ pub mod win {
         fn spins(&mut self, id: &str) -> Option<bool> {
             let mut buf = [0u64; 4];
             let len = query(id, StorageDeviceSeekPenaltyProperty, &mut buf)?;
-            if len < std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() {
-                return None;
-            }
-            // SAFETY: the buffer is aligned and holds a whole descriptor.
-            Some(unsafe { (*(buf.as_ptr() as *const DEVICE_SEEK_PENALTY_DESCRIPTOR)).IncursSeekPenalty })
+            // SAFETY: `len` bytes of the buffer were written; u64 backing is readable as bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
+            seek_penalty(bytes)
         }
 
         fn read(&mut self, id: &str) -> Option<DriveTemp> {
@@ -445,6 +467,36 @@ mod tests {
         let b = descriptor(0, 0, &[(0, 40, 0), (1, 42, 0)]);
         assert_eq!(decode_descriptor(&b[..24 + 16]).unwrap().sensors, Vec::<f32>::new());
         assert_eq!(decode_descriptor(&b[..10]), None);
+    }
+
+    /// The offsets [`decode_descriptor`] reads are those of the SDK's structs (as the windows
+    /// crate lays them out, on every Windows target), and the seek penalty is read as a byte.
+    #[cfg(windows)]
+    #[test]
+    fn the_layout_is_windows_own() {
+        use std::mem::{offset_of, size_of};
+        use windows::Win32::System::Ioctl::{STORAGE_PROPERTY_QUERY, STORAGE_TEMPERATURE_DATA_DESCRIPTOR as D, STORAGE_TEMPERATURE_INFO as I};
+        assert_eq!((offset_of!(D, Size), offset_of!(D, CriticalTemperature), offset_of!(D, WarningTemperature), offset_of!(D, InfoCount), offset_of!(D, TemperatureInfo)), (4, 8, 10, 12, 24));
+        assert_eq!((size_of::<I>(), offset_of!(I, Index), offset_of!(I, Temperature), offset_of!(I, OverThreshold)), (16, 0, 2, 4));
+        assert_eq!(size_of::<STORAGE_PROPERTY_QUERY>(), 12);
+        // Version, Size, then the BOOLEAN: any non-zero byte is TRUE; too short, no answer.
+        assert_eq!(win::seek_penalty(&[12, 0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0]), Some(true));
+        assert_eq!(win::seek_penalty(&[12, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0]), Some(false));
+        assert_eq!(win::seek_penalty(&[12, 0, 0, 0, 12, 0, 0, 0]), None);
+    }
+
+    /// Runs on the Windows CI runners and here: asks the first disk as the app does, without
+    /// administrator rights. A virtual disk may report no temperature; a reading must be plausible.
+    /// Disk 0 is the system disk, busy with this very test run, so it is read whether it spins.
+    #[cfg(windows)]
+    #[test]
+    fn the_first_disk_answers_without_rights() {
+        let mut r = win::IoctlReader;
+        let spins = r.spins("0");
+        let t = r.read("0");
+        eprintln!("PhysicalDrive0: spins {spins:?}, {t:?}");
+        assert!(t.as_ref().is_none_or(|t| plausible(t.c)), "{t:?}");
+        assert_eq!(r.read("not a number"), None);
     }
 
     #[test]
@@ -542,6 +594,50 @@ mod tests {
         settle(&mut p, &mut busy);
         assert_eq!(*reads.lock().unwrap(), ["0"]);
         assert_eq!(busy[0].temperature.as_ref().map(|t| t.c), Some(41.0));
+    }
+
+    /// A reader whose disk under every number spins or not as the test says.
+    struct Swap {
+        spins: Arc<Mutex<Option<bool>>>,
+        reads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Reader for Swap {
+        fn spins(&mut self, _: &str) -> Option<bool> {
+            *self.spins.lock().unwrap()
+        }
+        fn read(&mut self, id: &str) -> Option<DriveTemp> {
+            self.reads.lock().unwrap().push(id.to_string());
+            Some(DriveTemp { c: 40.0, sensors: vec![], warning_c: None, critical_c: None, source: "fake" })
+        }
+    }
+
+    /// Hot-plug: an SSD unplugged and a hard disk given its number (or put under it between two
+    /// samples) is asked again whether it spins, so the idle hard disk is not read as the SSD was,
+    /// and the SSD's reading is not shown for it.
+    #[test]
+    fn a_drive_put_in_anothers_place_is_not_taken_for_it() {
+        set_wanted(true);
+        for gap in [true, false] {
+            let spins = Arc::new(Mutex::new(Some(false)));
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let mut p = Poll::new(Swap { spins: spins.clone(), reads: reads.clone() });
+            let disk = |model: &str| DiskDrive { id: "1".into(), model: model.into(), ..Default::default() };
+            let mut ssd = vec![disk("Some SSD")];
+            settle(&mut p, &mut ssd);
+            settle(&mut p, &mut ssd);
+            assert!(!reads.lock().unwrap().is_empty() && ssd[0].temperature.is_some());
+            if gap {
+                settle(&mut p, &mut []);
+            }
+            *spins.lock().unwrap() = Some(true);
+            reads.lock().unwrap().clear();
+            let mut hdd = vec![disk("Some HDD")];
+            settle(&mut p, &mut hdd);
+            settle(&mut p, &mut hdd);
+            assert!(reads.lock().unwrap().is_empty(), "gap {gap}: the idle hard disk was read");
+            assert_eq!(hdd[0].temperature, None, "gap {gap}: the SSD's reading is shown for the hard disk");
+        }
     }
 
     #[test]
