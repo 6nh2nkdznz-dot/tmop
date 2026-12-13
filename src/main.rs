@@ -83,9 +83,17 @@ fn adapter_text(a: &tmop::metrics::GpuAdapter) -> String {
     )
 }
 
+/// A drive's temperature with its other sensors and its own limits; `n/a` for none.
+fn drive_temp_text(t: Option<&tmop::metrics::drive_temp::DriveTemp>) -> String {
+    let Some(t) = t else { return "n/a".to_string() };
+    let sensors = if t.sensors.is_empty() { String::new() } else { format!("  sensors {}", t.sensors.iter().map(|c| format!("{c:.1} C")).collect::<Vec<_>>().join(", ")) };
+    format!("{:.1} C{sensors}  warning {}  critical {}  level {:?} ({})", t.c, opt(t.warning_c.map(|c| format!("{c:.0} C"))), opt(t.critical_c.map(|c| format!("{c:.0} C"))), t.level(), t.source)
+}
+
 /// Writes the two-sample report to `out`; the caller decides what a failed write means.
 fn dump(out: &mut dyn Write) -> io::Result<()> {
     tmop::metrics::set_gpu_detail(true);
+    tmop::metrics::drive_temp::set_wanted(true);
     let mut c = Collector::new();
     let _ = c.collect();
     std::thread::sleep(std::time::Duration::from_secs(1));
@@ -125,7 +133,7 @@ fn dump(out: &mut dyn Write) -> io::Result<()> {
     for d in &s.disk.drives {
         let space = d.space.map(|(used, total)| format!("  {used} / {total} bytes")).unwrap_or_default();
         let firmware = if d.firmware.is_empty() { String::new() } else { format!("  firmware {}", d.firmware) };
-        writeln!(out, "  {}  [{}]{firmware}  {:5.1}%  read {:.0} B/s  write {:.0} B/s{space}", d.title, d.model, d.active_pct, d.read_bps, d.write_bps)?;
+        writeln!(out, "  {}  [{}]{firmware}  {:5.1}%  read {:.0} B/s  write {:.0} B/s{space}  temp {}", d.title, d.model, d.active_pct, d.read_bps, d.write_bps, drive_temp_text(d.temperature.as_ref()))?;
     }
     writeln!(out, "Network  rx {:.0} B/s  tx {:.0} B/s  link {:.0} b/s", s.network.rx_bps, s.network.tx_bps, s.network.link_bps)?;
     writeln!(out, "GPU      {:5.1}%  available {}  engines {}", s.gpu.utilization_pct, s.gpu.available, pairs(&s.gpu.engines, "%"))?;

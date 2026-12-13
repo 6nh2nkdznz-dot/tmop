@@ -16,7 +16,9 @@
 //! * Memory: `GlobalMemoryStatusEx`; hard faults: `NtQuerySystemInformation`
 //!   (`SystemPerformanceInformation`, `PageReadIoCount`; see [`faults`]).
 //! * Disk: PDH `\PhysicalDisk(_Total)\...` (aggregated over all disks) and `\PhysicalDisk(*)\...`
-//!   (each disk); the disks' own counters while PDH's are missing or stay at zero.
+//!   (each disk); the disks' own counters while PDH's are missing or stay at zero. Each drive's
+//!   temperature: `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty`, see
+//!   [`drive_temp`]).
 //! * Network: `GetIfTable2` octet deltas.
 //! * GPU: PDH `\GPU Engine(*)\Utilization Percentage` and `\GPU Adapter Memory(*)\Dedicated Usage`.
 //!   GPU temperature: NVML while it is open, else the driver's report to Windows
@@ -33,6 +35,7 @@
 pub mod common;
 pub mod cost;
 pub mod cpu_power;
+pub mod drive_temp;
 pub mod drm_fdinfo;
 pub mod faults;
 pub mod hwinfo;
@@ -158,6 +161,9 @@ pub struct DiskDrive {
     pub active_pct: f32,
     pub read_bps: f64,
     pub write_bps: f64,
+    /// The temperature the drive itself reports ([`drive_temp`]); `None` when it reports none,
+    /// while no page shows it, or on a system without a source (macOS).
+    pub temperature: Option<drive_temp::DriveTemp>,
 }
 
 #[derive(Clone, Debug, Default)]

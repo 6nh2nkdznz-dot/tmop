@@ -264,6 +264,8 @@ pub struct Collector {
     pdh_disk_proven: bool,
     disk_models: DiskModels,
     disk_spaces: DiskSpaces,
+    /// Each drive's own temperature, asked on a worker thread (#225).
+    drive_temps: super::drive_temp::Poll,
     /// The processor driver's energy meter (#216): a query of its own, dropped for good on a
     /// system without a RAPL package channel (Windows 10, most VMs), so it costs nothing there.
     rapl: Option<Pdh>,
@@ -298,14 +300,14 @@ struct DiskIoctl {
 }
 
 /// Opens a device without read or write access: the queries here need none, nor administrator.
-fn open_device(path: &str) -> Option<windows::Win32::Foundation::HANDLE> {
+pub(super) fn open_device(path: &str) -> Option<windows::Win32::Foundation::HANDLE> {
     use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
     let w = wide(path);
     // SAFETY: a NUL-terminated path; the caller closes the handle.
     unsafe { CreateFileW(PCWSTR(w.as_ptr()), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) }.ok()
 }
 
-fn close_device(h: windows::Win32::Foundation::HANDLE) {
+pub(super) fn close_device(h:windows::Win32::Foundation::HANDLE) {
     // SAFETY: a handle from `open_device`, closed once.
     unsafe {
         let _ = windows::Win32::Foundation::CloseHandle(h);
@@ -621,6 +623,7 @@ impl Collector {
             pdh_disk_proven: false,
             disk_models: DiskModels::default(),
             disk_spaces: DiskSpaces::default(),
+            drive_temps: super::drive_temp::Poll::new(super::drive_temp::win::IoctlReader),
             // Raw counters: energy in pWh and the meter's time in ms (English names work on any
             // display language).
             rapl: Pdh::new(&[("energy", r"\Energy Meter(*)\Energy"), ("time", r"\Energy Meter(*)\Time")]).filter(|p| p.counters.len() == 2),
@@ -798,6 +801,7 @@ impl Collector {
         self.disk_spaces.refresh(&each);
         snap.disk.space = self.disk_spaces.all();
         snap.disk.drives = each.iter().map(|d| DiskDrive { space: self.disk_spaces.of(d.0), ..windows_drive(d, self.disk_models.model(d.0), self.disk_models.firmware(d.0)) }).collect();
+        self.drive_temps.fill(&mut snap.disk.drives);
         if self.pdh.is_none() {
             let what = if disk.is_some() { "GPU and thermal" } else { "disk, GPU and thermal" };
             snap.errors.push(format!("PDH unavailable: {what} readings disabled"));
