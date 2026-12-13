@@ -48,7 +48,7 @@ mod nvml;
 pub mod mac_parse;
 /// The written rules of the time and rate core, checked by property tests (#241).
 #[cfg(test)]
-mod props;
+pub(crate) mod props;
 pub mod sample_time;
 
 #[cfg_attr(windows, path = "win.rs")]
@@ -982,10 +982,35 @@ fn sample_secs(epoch: Duration, now: Duration) -> f64 {
     now.saturating_sub(epoch).as_secs_f64()
 }
 
+/// Where the sampler's samples come from: the system's [`Collector`] and the sample clock, or
+/// fixed readings and times in a test of the whole chain (#242).
+pub(crate) trait Source {
+    /// The time on the sample clock ([`sample_time::now`]).
+    fn now(&mut self) -> Duration;
+    fn collect(&mut self) -> (Snapshot, Vec<ProcessRow>);
+}
+
+/// The system, read live.
+struct Live(Collector);
+
+impl Source for Live {
+    fn now(&mut self) -> Duration {
+        sample_time::now()
+    }
+    fn collect(&mut self) -> (Snapshot, Vec<ProcessRow>) {
+        self.0.collect()
+    }
+}
+
 impl Sampler {
     /// Starts the background sampler. `on_sample` runs on the sampler thread after each publication
     /// (repaint hook, alerts) with the sample and the process list that were published.
     pub fn start(interval: Option<Duration>, history_len: usize, on_sample: impl Fn(&Snapshot, &[ProcessRow]) + Send + 'static) -> Self {
+        Self::start_with(interval, history_len, || Live(Collector::new()), on_sample)
+    }
+
+    /// [`Sampler::start`] reading from the source `make` builds on the sampler thread.
+    pub(crate) fn start_with<S: Source>(interval: Option<Duration>, history_len: usize, make: impl FnOnce() -> S + Send + 'static, on_sample: impl Fn(&Snapshot, &[ProcessRow]) + Send + 'static) -> Self {
         let shared = Arc::new(Mutex::new(Shared {
             latest: Arc::new(Snapshot::default()),
             history: Arc::new(History::new(history_len)),
@@ -1004,7 +1029,7 @@ impl Sampler {
             std::thread::Builder::new()
                 .name("tmop-sampler".into())
                 .spawn(move || {
-                    let mut collector = Collector::new();
+                    let mut source = make();
                     // The package readings the "Power (est.)" column learns the idle level from.
                     let mut power_split = crate::process::power::PowerSplit::default();
                     // None before the first sample. Not "now minus an hour": an Instant cannot go back
@@ -1013,7 +1038,7 @@ impl Sampler {
                     // The history's clock (#201): seconds since the thread started, on a clock
                     // that counts suspended time (#250), so a sleep is a gap of its real length.
                     // When the next sample is due stays on `Instant`, the clock the wait runs on.
-                    let epoch = sample_time::now();
+                    let epoch = source.now();
                     // The rates' clock, for `Snapshot::rate_secs`.
                     let rate_epoch = Instant::now();
                     let since_last = |last: Option<Instant>| last.map_or(Duration::MAX, |t| t.elapsed());
@@ -1029,8 +1054,8 @@ impl Sampler {
                         {
                             let taken = Instant::now();
                             last = Some(taken);
-                            let at = sample_secs(epoch, sample_time::now());
-                            let (mut snap, mut procs) = cost::time(cost::Part::Collect, || collector.collect());
+                            let at = sample_secs(epoch, source.now());
+                            let (mut snap, mut procs) = cost::time(cost::Part::Collect, || source.collect());
                             snap.rate_secs = taken.duration_since(rate_epoch).as_secs_f64();
                             // Invariant: CPU% normalisers divide by it.
                             snap.cpu.logical_count = snap.cpu.logical_count.max(1);
