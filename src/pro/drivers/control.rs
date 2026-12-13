@@ -445,7 +445,7 @@ mod scm {
     //! The Service Control Manager calls. Every handle is closed by [`H`] on every path.
     use super::*;
     use crate::pro::winutil::wide;
-    use windows::core::{HRESULT, PCWSTR};
+    use windows::core::{PCWSTR, WIN32_ERROR};
     use windows::Win32::System::Services::{
         CloseServiceHandle, ControlService, EnumDependentServicesW, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, StartServiceW, ENUM_SERVICE_STATUSW, SC_HANDLE, SC_STATUS_PROCESS_INFO,
         SERVICE_ACTIVE, SERVICE_CONTROL_STOP, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
@@ -471,7 +471,7 @@ mod scm {
     }
 
     fn is(e: &windows::core::Error, code: u32) -> bool {
-        e.code() == HRESULT::from_win32(code)
+        e.code() == WIN32_ERROR(code).to_hresult()
     }
 
     fn manager() -> Result<H, String> {
@@ -499,7 +499,7 @@ mod scm {
     fn wait(h: &H, name: &str, target: u32, pending: u32) -> Result<Option<String>, String> {
         let t0 = std::time::Instant::now();
         let settled = wait_for(target, pending, &mut || status(h), &mut || t0.elapsed(), &mut std::thread::sleep)?;
-        settled_text(name, settled, &|code| windows::core::Error::from(HRESULT::from_win32(code)).message())
+        settled_text(name, settled, &|code| windows::core::Error::from(WIN32_ERROR(code).to_hresult()).message())
     }
 
     /// (name, display name) of the running services that depend on `name`, in the order they are
