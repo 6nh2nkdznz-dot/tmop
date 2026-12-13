@@ -85,6 +85,33 @@ jobs:
           xdpyinfo -display :99 | grep -q X-Resource
           echo "TMOP_TEST_X11_DISPLAY=:99" >> "$GITHUB_ENV"
 
+      # Does the window open (#224)? TMOP renders one frame of its own window to a PNG and exits
+      # (--screenshot, src/shot.rs); a failure to create the GL surface ends it with an error
+      # instead. Once on a headless Wayland compositor with no X server to fall back to (EGL on
+      # Wayland), once on the Xvfb above with no Wayland (GLX, EGL as fallback). Mesa's software
+      # renderer, as the runners have no GPU.
+      - name: Window opens on Wayland
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          sudo apt-get install -y --no-install-recommends weston libegl1 libegl-mesa0 libgl1-mesa-dri libwayland-egl1
+          runtime=$(mktemp -d) && chmod 700 "$runtime"
+          XDG_RUNTIME_DIR=$runtime weston --backend=headless-backend.so --use-pixman --socket=wayland-tmop --idle-time=0 >"$RUNNER_TEMP/weston.log" 2>&1 &
+          for _ in $(seq 100); do [ -S "$runtime/wayland-tmop" ] && break; sleep 0.1; done
+          test -S "$runtime/wayland-tmop" || { cat "$RUNNER_TEMP/weston.log"; exit 1; }
+          env -u DISPLAY XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=wayland-tmop \
+            timeout 120 target/debug/TMOP --screenshot="$RUNNER_TEMP/wayland.png" --wait=1 --shot-home="$(mktemp -d)"
+          test -s "$RUNNER_TEMP/wayland.png"
+
+      - name: Window opens on X11
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          sudo apt-get install -y --no-install-recommends libgl1 libglx-mesa0 libgl1-mesa-dri
+          env -u WAYLAND_DISPLAY DISPLAY=:99 \
+            timeout 120 target/debug/TMOP --screenshot="$RUNNER_TEMP/x11.png" --wait=1 --shot-home="$(mktemp -d)"
+          test -s "$RUNNER_TEMP/x11.png"
+
       # The full suite, including the docker_* integration tests against the runner's engine.
       - name: Test
         run: cargo test --locked
