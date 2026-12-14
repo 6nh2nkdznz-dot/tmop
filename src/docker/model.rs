@@ -286,8 +286,8 @@ impl StatsSample {
     }
 }
 
-/// Sums over all containers. A sum is no reading (`None`) while a tracked container has no reading
-/// for it (rule 65): the total of some of them is not the total.
+/// Sums over all containers (rule 65): each the sum over the tracked containers that have that
+/// reading, no reading (`None`) only when none of them has it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Totals {
     pub containers: usize,
@@ -303,11 +303,19 @@ pub struct Totals {
 }
 
 impl Totals {
-    /// The totals of `samples` (the tracked containers' newest samples), each a reading only when
-    /// every sample has one (rule 65); with no sample at all, nothing runs and every sum is 0.
+    /// The totals of `samples` (the tracked containers' newest samples), each the sum of the
+    /// samples that have that reading (rule 65): a container without networking or without
+    /// block I/O figures, or one in its first second (no CPU share yet), leaves the others' sum
+    /// standing. No reading only when no sample has one; with no sample at all, nothing runs and
+    /// every sum is 0.
     pub fn sum<'a>(mut self, samples: impl IntoIterator<Item = &'a StatsSample> + Clone) -> Self {
         fn all<T: std::iter::Sum<T>>(it: impl Iterator<Item = Option<T>>) -> Option<T> {
-            it.sum()
+            let mut it = it.peekable();
+            if it.peek().is_none() {
+                return Some(std::iter::empty::<T>().sum());
+            }
+            let known: Vec<T> = it.flatten().collect();
+            (!known.is_empty()).then(|| known.into_iter().sum())
         }
         let s = samples;
         self.cpu_pct = all(s.clone().into_iter().map(|x| x.cpu().value()));
@@ -548,15 +556,22 @@ mod tests {
         }
     }
 
-    /// Rule 65: a total is a reading only when every tracked container has that reading; with no
-    /// container to sum it is 0 (nothing runs).
+    /// Rule 65: a total is the sum over the containers that have that reading, no reading only
+    /// when none has it; with no container to sum it is 0 (nothing runs).
     #[test]
-    fn totals_are_readings_only_when_complete() {
+    fn totals_sum_the_containers_with_a_reading() {
         let a = StatsSample { cpu_pct: Some(10.0), mem_used: Some(100), net_rx_bps: Some(5.0), ..Default::default() };
         let b = StatsSample { cpu_pct: Some(2.5), mem_used: None, net_rx_bps: Some(1.0), ..Default::default() };
         let t = Totals::default().sum([&a, &b]);
-        assert_eq!((t.cpu_pct, t.mem_used, t.net_rx_bps, t.net_tx_bps), (Some(12.5), None, Some(6.0), None));
-        assert_eq!(t.mem_used().text(|v| v.to_string()), crate::metrics::reading::NONE_TEXT);
+        assert_eq!((t.cpu_pct, t.mem_used, t.net_rx_bps, t.net_tx_bps), (Some(12.5), Some(100), Some(6.0), None));
+        assert_eq!(t.net_tx().text(|v| v.to_string()), crate::metrics::reading::NONE_TEXT, "no container has it");
+        // 30 containers, one just started (no CPU share, no rates yet) and one without networking:
+        // the totals stay the sum of the others, never "—" and never 0.
+        let mut many: Vec<StatsSample> = (0..28).map(|_| StatsSample { cpu_pct: Some(1.0), mem_used: Some(10), net_rx_bps: Some(2.0), blk_read_bps: Some(3.0), ..Default::default() }).collect();
+        many.push(StatsSample { mem_used: Some(10), ..Default::default() });
+        many.push(StatsSample { cpu_pct: Some(1.0), mem_used: Some(10), blk_read_bps: Some(3.0), ..Default::default() });
+        let t = Totals::default().sum(&many);
+        assert_eq!((t.cpu_pct, t.mem_used, t.net_rx_bps, t.blk_read_bps), (Some(29.0), Some(300), Some(56.0), Some(87.0)));
         let none = Totals::default().sum(std::iter::empty::<&StatsSample>());
         assert_eq!((none.cpu_pct, none.mem_used, none.blk_write_bps), (Some(0.0), Some(0), Some(0.0)));
     }
