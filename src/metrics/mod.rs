@@ -157,9 +157,14 @@ impl CpuSample {
 
 #[derive(Clone, Debug, Default)]
 pub struct MemorySample {
+    /// Physical memory; 0 when it was not read (no machine has none). Shown through
+    /// [`MemorySample::total_bytes`].
     pub total: u64,
+    /// Meaningful only with [`MemorySample::used_pct`]: shown through the accessors below.
     pub available: u64,
-    pub used_pct: f32,
+    /// The share in use; `None` without a reading: the placeholder before the first sample, a
+    /// read that failed (#243, rule 51). Never 0 for "no reading".
+    pub used_pct: Option<f32>,
     /// Committed memory and its limit (Windows commit charge, Linux `Committed_AS` /
     /// `CommitLimit`). None where the OS has no such figure (macOS).
     pub commit_used: Option<u64>,
@@ -177,6 +182,35 @@ pub struct MemorySample {
     /// Pages read from disk per second for those hard faults, where the backend counts them
     /// apart from the reads ([`faults::FaultSource::pages_read`]: Windows); None like above.
     pub pages_read: Option<f32>,
+}
+
+/// The memory figures are measured; each is no reading without a read of the memory (the
+/// placeholder before the first sample, a failed read): never "0 %" or "0 B" (#243, rule 51).
+impl MemorySample {
+    /// The share in use.
+    pub fn used(&self) -> reading::Reading<f32> {
+        reading::Reading::measured(self.used_pct)
+    }
+
+    /// Bytes in use.
+    pub fn in_use(&self) -> reading::Reading<u64> {
+        reading::Reading::measured(self.used_pct.map(|_| self.total.saturating_sub(self.available)))
+    }
+
+    /// Bytes available.
+    pub fn available_bytes(&self) -> reading::Reading<u64> {
+        reading::Reading::measured(self.used_pct.map(|_| self.available))
+    }
+
+    /// The file cache.
+    pub fn cached_bytes(&self) -> reading::Reading<u64> {
+        reading::Reading::measured(self.used_pct.map(|_| self.cached))
+    }
+
+    /// Physical memory (known even where the use could not be read, as on macOS).
+    pub fn total_bytes(&self) -> reading::Reading<u64> {
+        reading::Reading::measured((self.total > 0).then_some(self.total))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -370,19 +404,33 @@ impl GpuSample {
         let reads = self.adapters.iter().map(|a| a.read);
         reads.filter(|r| *r != GpuRead::Now).max()
     }
+
+    /// Whether the utilisation shown for all GPUs together is a held reading: it is the figure of
+    /// a GPU whose figures are all its last reading ([`GpuRead::Held`]), and no GPU read now has
+    /// the same figure. A live figure is never called held (rule 44).
+    pub fn utilization_held(&self) -> bool {
+        let Some(shown) = self.utilization_pct else { return false };
+        let has = |a: &&GpuAdapter| a.utilization_pct == Some(shown);
+        self.adapters.iter().filter(has).any(|a| a.read == GpuRead::Held) && !self.adapters.iter().filter(has).any(|a| a.read != GpuRead::Held)
+    }
 }
 
 /// How this sample's figures of one GPU came about (#243). A GPU that may power down (the
 /// discrete GPU of a hybrid laptop) is not woken to be read: TMOP reads it seldom while it is
-/// idle and not at all while it sleeps.
+/// idle and not at all while it sleeps. Which figures are held is part of it, so each place marks
+/// only those (rule 44).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GpuRead {
     /// Read this sample.
     #[default]
     Now,
-    /// Some of its figures are its last reading, taken while it was idle: Linux reads such a GPU
-    /// every [`procfs::SLEEPY_GPU_PERIOD`]; Windows asks an idle laptop GPU for its temperature
-    /// again only after [`common::WDDM_TEMP_HOLD`]. Marked where they are shown (rule 44).
+    /// Its temperatures are their last reading; utilisation, memory, power and clock are read
+    /// now. Windows asks an idle laptop GPU for its temperature again only after
+    /// [`common::WDDM_TEMP_HOLD`]; Linux reads the hwmon chip of a GPU that may power down only
+    /// now and then. Marked on the temperatures only.
+    HeldTemps,
+    /// Every figure is its last reading, taken while it was idle: Linux reads such a GPU every
+    /// [`procfs::SLEEPY_GPU_PERIOD`]. Marked on each figure shown.
     Held,
     /// Powered down and not woken to be read: no utilisation, memory in use, temperature, power
     /// or clock this sample (no reading, never 0); its name and sizes stay.
@@ -394,9 +442,15 @@ impl GpuRead {
     pub fn note(self) -> Option<&'static str> {
         match self {
             GpuRead::Now => None,
-            GpuRead::Held => Some("Idle, so it is read only now and then and can power down: some figures are its last reading."),
+            GpuRead::HeldTemps => Some("Idle, so its temperature is read only now and then: the temperature is its last reading."),
+            GpuRead::Held => Some("Idle, so it is read only now and then and can power down: its figures are its last reading."),
             GpuRead::Asleep => Some("Asleep: TMOP does not wake it to read it, so it has no reading now."),
         }
+    }
+
+    /// Whether its temperatures are a held reading.
+    pub fn temps_held(self) -> bool {
+        matches!(self, GpuRead::HeldTemps | GpuRead::Held)
     }
 }
 
@@ -557,6 +611,9 @@ pub struct GpuThermal {
     pub kind: GpuTempKind,
     pub c: f32,
     pub source: &'static str,
+    /// The GPU's last reading, not one of this sample ([`GpuRead::HeldTemps`], [`GpuRead::Held`]):
+    /// marked where it is shown (rule 44).
+    pub held: bool,
 }
 
 /// The reading behind [`ThermalSample::max_c`]: what it is ("CPU", "GPU" or the zone's name),
@@ -566,6 +623,8 @@ pub struct Hottest {
     pub what: String,
     pub c: f32,
     pub source: String,
+    /// A held GPU temperature ([`GpuThermal::held`]): marked where it is shown (rule 44).
+    pub held: bool,
 }
 
 impl ThermalSample {
@@ -579,13 +638,24 @@ impl ThermalSample {
 
     /// What [`ThermalSample::max_c`] is, named.
     pub fn hottest(&self) -> Option<Hottest> {
-        let cpu = self.cpu.iter().map(|c| ("CPU".to_string(), c.1, self.cpu_source.clone().unwrap_or_else(|| SOURCES.sensor.to_string())));
-        let gpu = self.gpu.iter().filter(|g| g.kind == GpuTempKind::Gpu).map(|g| ("GPU".to_string(), g.c, g.source.to_string()));
-        let zones = self.zones.iter().map(|z| (z.0.clone(), z.1, SOURCES.sensor.to_string()));
+        self.hottest_of(true)
+    }
+
+    /// The hottest reading taken this sample, a held GPU temperature (its last reading, rule 44)
+    /// left out: the temperature alert's input. A held reading is not new evidence: repeated, it
+    /// would hold an alert up (or set one off) on an idle GPU that has been cooling since.
+    pub fn hottest_now(&self) -> Option<Hottest> {
+        self.hottest_of(false)
+    }
+
+    fn hottest_of(&self, with_held: bool) -> Option<Hottest> {
+        let cpu = self.cpu.iter().map(|c| ("CPU".to_string(), c.1, self.cpu_source.clone().unwrap_or_else(|| SOURCES.sensor.to_string()), false));
+        let gpu = self.gpu.iter().filter(|g| g.kind == GpuTempKind::Gpu && (with_held || !g.held)).map(|g| ("GPU".to_string(), g.c, g.source.to_string(), g.held));
+        let zones = self.zones.iter().map(|z| (z.0.clone(), z.1, SOURCES.sensor.to_string(), false));
         // The first of equals: CPU, then GPU, then the zones.
-        cpu.chain(gpu).chain(zones).fold(None::<Hottest>, |best, (what, c, source)| match best {
+        cpu.chain(gpu).chain(zones).fold(None::<Hottest>, |best, (what, c, source, held)| match best {
             Some(b) if b.c >= c => Some(b),
-            _ => Some(Hottest { what, c, source }),
+            _ => Some(Hottest { what, c, source, held }),
         })
     }
 
@@ -684,9 +754,11 @@ pub struct Snapshot {
     pub network: NetworkSample,
     pub gpu: GpuSample,
     pub thermal: ThermalSample,
-    pub uptime: Duration,
-    pub process_count: usize,
-    pub thread_count: usize,
+    /// Time since boot, and the system's process and thread counts; `None` without a reading (the
+    /// placeholder before the first sample, a read that failed), never 0 (#243, rule 51).
+    pub uptime: Option<Duration>,
+    pub process_count: Option<usize>,
+    pub thread_count: Option<usize>,
     /// Open handles (Windows) or open files; None when the OS has no system-wide count.
     pub handle_count: Option<usize>,
     pub errors: Vec<String>,
@@ -1079,7 +1151,7 @@ impl History {
         for (i, s) in self.per_core_kernel.iter_mut().enumerate() {
             s.push(snap.cpu.core_kernel(i).graph());
         }
-        self.memory.push(snap.memory.used_pct);
+        self.memory.push(snap.memory.used().graph());
         // Disk and network without a reading are gaps (NaN), not 0 (#243, rule 39).
         self.disk.push(snap.disk.active().graph());
         self.disk_read.push(snap.disk.read().graph());
@@ -1117,7 +1189,7 @@ impl History {
         // No live clock is a gap, never the base clock and never 0 (rule 38).
         self.clock.push(snap.cpu.clock().graph());
         self.clock_max.push(snap.cpu.fastest_core().graph());
-        self.memory_bytes.push(snap.memory.total.saturating_sub(snap.memory.available) as f32);
+        self.memory_bytes.push(snap.memory.in_use().graph());
         self.cpu_power.push(snap.cpu.power.as_ref().map_or(f32::NAN, |p| p.watts));
         // No rate (the first sample, a reset) is a gap, not 0 and not a jump.
         self.hard_faults.push(snap.memory.hard_faults.unwrap_or(f32::NAN));
@@ -1739,18 +1811,58 @@ mod tests {
 
     #[test]
     fn only_the_gpu_core_counts_as_hottest_and_never_for_the_cpu() {
-        let g = |kind, c, source| GpuThermal { label: String::new(), kind, c, source };
+        let g = |kind, c, source| GpuThermal { label: String::new(), kind, c, source, held: false };
         let t = ThermalSample { zones: vec![("TZ00".into(), 45.0)], gpu: vec![g(GpuTempKind::Gpu, 80.0, "WDDM"), g(GpuTempKind::MemoryJunction, 96.0, "HWiNFO"), g(GpuTempKind::HotSpot, 92.0, "HWiNFO")], ..Default::default() };
         assert_eq!((t.max_c(), t.board_max_c()), (Some(80.0), Some(45.0)));
-        assert_eq!(t.hottest(), Some(Hottest { what: "GPU".into(), c: 80.0, source: "WDDM".into() }));
+        assert_eq!(t.hottest(), Some(Hottest { what: "GPU".into(), c: 80.0, source: "WDDM".into(), held: false }));
         // Hot spot and memory alone: no hottest reading at all, rather than an alarming one.
         let t = ThermalSample { gpu: vec![g(GpuTempKind::Memory, 90.0, "hwmon amdgpu")], ..Default::default() };
         assert_eq!((t.max_c(), t.hottest()), (None, None));
         // The CPU names its source and wins a tie; a zone is named by itself.
         let t = ThermalSample { cpu: Some(("CPU Package".into(), 70.0)), cpu_source: Some("PawnIO".into()), gpu: vec![g(GpuTempKind::Gpu, 70.0, "NVML")], zones: vec![("TZ00".into(), 30.0)], ..Default::default() };
-        assert_eq!(t.hottest(), Some(Hottest { what: "CPU".into(), c: 70.0, source: "PawnIO".into() }));
+        assert_eq!(t.hottest(), Some(Hottest { what: "CPU".into(), c: 70.0, source: "PawnIO".into(), held: false }));
         let t = ThermalSample { zones: vec![("TZ00".into(), 30.0), ("TZ01".into(), 31.0)], ..Default::default() };
         assert_eq!(t.hottest().map(|h| (h.what, h.source)), Some(("TZ01".to_string(), SOURCES.sensor.to_string())));
+    }
+
+    /// Rule 51: the placeholder before the first sample has no reading of anything, so nothing
+    /// shows "0 %", "0 B", 0 processes or an up time of 00:00:00.
+    #[test]
+    fn the_placeholder_carries_no_readings() {
+        let s = Snapshot::default();
+        assert_eq!(s.seq, 0);
+        assert_eq!([s.cpu.total().value(), s.memory.used().value(), s.disk.active().value(), s.network.utilization().value(), s.gpu.utilization().value(), s.thermal.max_c()], [None; 6]);
+        assert_eq!([s.memory.in_use().value(), s.memory.available_bytes().value(), s.memory.cached_bytes().value(), s.memory.total_bytes().value()], [None; 4]);
+        assert_eq!((s.uptime, s.process_count, s.thread_count, s.handle_count), (None, None, None, None));
+        assert_eq!((s.memory.used().text(reading::pct0), s.memory.in_use().text(|b| b.to_string())), (reading::NONE_TEXT.to_string(), reading::NONE_TEXT.to_string()));
+        // Its history entry is a gap, not 0 (rule 26).
+        let mut h = History::new(4);
+        h.push(&s);
+        assert!(h.memory.values.back().is_some_and(|v| v.is_nan()) && h.memory_bytes.values.back().is_some_and(|v| v.is_nan()));
+        // A read memory: the figures follow the share and the totals.
+        let m = MemorySample { total: 16 << 30, available: 4 << 30, cached: 2 << 30, used_pct: Some(75.0), ..Default::default() };
+        assert_eq!((m.in_use().value(), m.available_bytes().value(), m.cached_bytes().value()), (Some(12 << 30), Some(4 << 30), Some(2 << 30)));
+    }
+
+    /// Rule 44: a held temperature stays marked through the thermal rows to the hottest reading,
+    /// and only a GPU whose figures are all held makes the utilisation held, never a live one.
+    #[test]
+    fn a_held_reading_is_marked_only_on_what_is_held() {
+        let temp = |c| vec![GpuTemp { kind: GpuTempKind::Gpu, c, source: "WDDM" }];
+        let a = |id: &str, u: f32, c: f32, read| GpuAdapter { id: id.into(), name: id.into(), utilization_pct: Some(u), temps: temp(c), read, ..Default::default() };
+        let rows = common::gpu_thermal(&[a("i", 20.0, 40.0, GpuRead::Now), a("d", 0.0, 50.0, GpuRead::HeldTemps)]);
+        assert_eq!(rows.iter().map(|r| r.held).collect::<Vec<_>>(), [false, true]);
+        let t = ThermalSample { gpu: rows, ..Default::default() };
+        assert!(t.hottest().is_some_and(|h| h.c == 50.0 && h.held), "the hottest is the held one");
+        let mut g = GpuSample { adapters: vec![a("i", 20.0, 40.0, GpuRead::Now), a("d", 0.0, 50.0, GpuRead::HeldTemps)], utilization_pct: Some(20.0), ..Default::default() };
+        assert!(!g.utilization_held(), "a held temperature leaves the utilisation live");
+        g.adapters[1].read = GpuRead::Held;
+        assert!(!g.utilization_held(), "the figure shown is the live GPU's");
+        g.adapters[1].utilization_pct = Some(30.0);
+        g.utilization_pct = Some(30.0);
+        assert!(g.utilization_held(), "the figure shown is the held GPU's");
+        assert_eq!(g.not_read_now(), Some(GpuRead::Held));
+        assert!(GpuRead::HeldTemps.temps_held() && GpuRead::Held.temps_held() && !GpuRead::Now.temps_held() && !GpuRead::Asleep.temps_held());
     }
 
     #[test]
@@ -1811,7 +1923,7 @@ mod tests {
         assert!(snap.memory.total > 0 && snap.memory.available > 0);
         assert!(snap.cpu.logical_count > 0);
         assert!(snap.cpu.total_pct.is_some_and(|c| c > 0.0 && c <= 100.0), "cpu {:?}", snap.cpu.total_pct);
-        assert!(snap.uptime > Duration::ZERO);
+        assert!(snap.uptime > Some(Duration::ZERO));
         if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert_eq!(snap.cpu.per_core_pct.len(), snap.cpu.logical_count);
         }
@@ -1828,7 +1940,7 @@ mod tests {
             assert_eq!(snap.cpu.current_mhz, None, "macOS reports no live clock");
         }
         if cfg!(target_os = "linux") {
-            assert!(snap.process_count > 0 && snap.thread_count >= snap.process_count);
+            assert!(snap.process_count > Some(0) && snap.thread_count >= snap.process_count);
             assert!(snap.errors.is_empty(), "{:?}", snap.errors);
         }
         assert!(procs.iter().any(|p| p.pid == std::process::id()), "own process not enumerated");

@@ -232,12 +232,13 @@ impl Monitor {
             let value = match m {
                 // No CPU share in this sample: no input (#243), not 0 %.
                 Metric::Cpu => snap.cpu.total().value(),
-                Metric::Memory => Some(snap.memory.used_pct),
-                Metric::Temperature => snap.thermal.max_c(),
+                Metric::Memory => snap.memory.used().value(),
+                // Only readings taken this sample: a held GPU temperature is no new input (rule 44).
+                Metric::Temperature => snap.thermal.hottest_now().map(|h| h.c),
             };
             let rule = cfg.rule(m);
             if self.trackers[m.index()].step(rule, now, value) == Some(Event::Fire) {
-                let hottest = if m == Metric::Temperature { snap.thermal.hottest() } else { None };
+                let hottest = if m == Metric::Temperature { snap.thermal.hottest_now() } else { None };
                 out.push(Notice { metric: m, title: m.title().into(), body: body(m, rule, cfg.fahrenheit, rows, hottest.as_ref()) });
             }
         }
@@ -685,7 +686,7 @@ mod tests {
     fn snap(cpu: f32, mem: f32, temp: Option<f32>) -> Snapshot {
         Snapshot {
             cpu: CpuSample { total_pct: Some(cpu), ..Default::default() },
-            memory: MemorySample { used_pct: mem, ..Default::default() },
+            memory: MemorySample { used_pct: Some(mem), ..Default::default() },
             thermal: ThermalSample { zones: temp.map(|t| vec![("TZ".into(), t)]).unwrap_or_default(), ..Default::default() },
             ..Default::default()
         }
@@ -771,7 +772,7 @@ mod tests {
         let rule = Rule { enabled: true, limit: 90.0, hold: s(30), margin: MARGIN_C };
         assert_eq!(body(Metric::Temperature, &rule, false, &[], None), "Above 90\u{b0}C for 30 s.");
         assert_eq!(body(Metric::Temperature, &rule, true, &[], None), "Above 194\u{b0}F for 30 s.");
-        let gpu = Hottest { what: "GPU".into(), c: 92.0, source: "WDDM".into() };
+        let gpu = Hottest { what: "GPU".into(), c: 92.0, source: "WDDM".into(), held: false };
         assert_eq!(body(Metric::Temperature, &rule, false, &[], Some(&gpu)), "Above 90\u{b0}C for 30 s. Hottest: GPU 92\u{b0}C (WDDM)");
         assert_eq!(body(Metric::Temperature, &rule, true, &[], Some(&gpu)), "Above 194\u{b0}F for 30 s. Hottest: GPU 198\u{b0}F (WDDM)");
     }
@@ -783,7 +784,7 @@ mod tests {
         use crate::metrics::{GpuTempKind, GpuThermal};
         let a = Alerts { temperature_enabled: true, temperature_seconds: 1, ..Default::default() };
         let cfg = Config::from_settings(&a, false);
-        let g = |kind, c| GpuThermal { label: String::new(), kind, c, source: "HWiNFO" };
+        let g = |kind, c| GpuThermal { label: String::new(), kind, c, source: "HWiNFO", held: false };
         let mut warm = snap(0.0, 0.0, Some(50.0));
         warm.thermal.gpu = vec![g(GpuTempKind::Gpu, 70.0), g(GpuTempKind::MemoryJunction, 98.0), g(GpuTempKind::HotSpot, 95.0)];
         let mut m = Monitor::default();
@@ -796,6 +797,25 @@ mod tests {
         let n = m.observe(s(11), &cfg, &hot, &[]);
         assert_eq!(n.len(), 1);
         assert_eq!(n[0].body, "Above 90\u{b0}C for 1 s. Hottest: GPU 93\u{b0}C (HWiNFO)");
+    }
+
+    /// A held GPU temperature (its last reading, read again only now and then while the GPU is
+    /// idle, rule 44) is no new input: repeated, it never sets the alert off or holds it up.
+    #[test]
+    fn a_held_gpu_temperature_sets_off_no_alert() {
+        use crate::metrics::{GpuTempKind, GpuThermal};
+        let a = Alerts { temperature_enabled: true, temperature_seconds: 1, ..Default::default() };
+        let cfg = Config::from_settings(&a, false);
+        let mut held = snap(0.0, 0.0, Some(50.0));
+        held.thermal.gpu = vec![GpuThermal { label: String::new(), kind: GpuTempKind::Gpu, c: 95.0, source: "WDDM", held: true }];
+        let mut m = Monitor::default();
+        for at in 0..30 {
+            assert!(m.observe(s(at), &cfg, &held, &[]).is_empty(), "a held 95 \u{b0}C at {at} s");
+        }
+        // Read now, the same figure is an input.
+        held.thermal.gpu[0].held = false;
+        assert!(m.observe(s(30), &cfg, &held, &[]).is_empty());
+        assert_eq!(m.observe(s(31), &cfg, &held, &[]).len(), 1);
     }
 
     #[test]

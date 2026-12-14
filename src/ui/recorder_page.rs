@@ -468,7 +468,7 @@ impl App {
             }
             let r = records[n - 1 - hovered.map_or(0, |h| h.age)];
             let top = r.top.split('|').next().unwrap_or("");
-            let mut text = format!("{} \u{b7} CPU {} \u{b7} RAM {:.0}% \u{b7} Disk {}", fmt.row_text(&r.time), r.cpu_reading().text(pct0), r.mem_pct, r.disk_reading().text(pct0));
+            let mut text = format!("{} \u{b7} CPU {} \u{b7} RAM {} \u{b7} Disk {}", fmt.row_text(&r.time), r.cpu_reading().text(pct0), r.mem_reading().text(pct0), r.disk_reading().text(pct0));
             if any_gpu {
                 text.push_str(&format!(" \u{b7} GPU {}", r.gpu_reading().text(pct0)));
             }
@@ -596,7 +596,7 @@ impl Timeline {
         let wall_secs: Vec<Option<i64>> = records.iter().map(|r| stamp_secs(&r.time)).collect();
         Timeline {
             cpu: series(&|r| r.cpu_reading().graph()),
-            mem: series(&|r| r.mem_pct),
+            mem: series(&|r| r.mem_reading().graph()),
             disk: series(&|r| r.disk_reading().graph()),
             gpu: series(&|r| r.gpu_reading().graph()),
             any_gpu: records.iter().any(|r| r.gpu_reading().value().is_some()),

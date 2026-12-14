@@ -50,7 +50,7 @@ pub(super) fn count_text(v: f32) -> String {
 pub(super) fn rate_text(v: Option<f32>) -> String {
     match v.filter(|v| v.is_finite()) {
         Some(v) => format!("{}/s", count_text(v)),
-        None => "\u{2014}".to_string(),
+        None => crate::metrics::reading::NONE_TEXT.to_string(),
     }
 }
 

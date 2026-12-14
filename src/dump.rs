@@ -6,7 +6,7 @@
 //! `n/a` (#110), never 0 and never Rust syntax.
 
 use crate::metrics::drive_temp::DriveTemp;
-use crate::metrics::reading::Reading;
+use crate::metrics::reading::{Reading, NONE_PLAIN};
 use crate::metrics::{GpuAdapter, GpuRead, Snapshot, Sources};
 use crate::platform::Os;
 use crate::pro::power::PowerInfo;
@@ -15,13 +15,13 @@ use std::io::{self, Write};
 
 /// A value that may be absent: the bare value, or `n/a`.
 pub fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
-    v.map_or_else(|| crate::metrics::reading::NONE_PLAIN.to_string(), |v| v.to_string())
+    v.map_or_else(|| NONE_PLAIN.to_string(), |v| v.to_string())
 }
 
 /// `(name, number)` pairs as `name 1.5<unit>, name 2.0<unit>`; `n/a` for none.
 fn pairs(v: &[(String, f32)], unit: &str) -> String {
     if v.is_empty() {
-        return "n/a".to_string();
+        return NONE_PLAIN.to_string();
     }
     v.iter().map(|(k, n)| format!("{k} {n:.1}{unit}")).collect::<Vec<_>>().join(", ")
 }
@@ -30,7 +30,7 @@ fn pairs(v: &[(String, f32)], unit: &str) -> String {
 /// (Apple Silicon) is printed as such, not as dedicated or shared (rule 43); a held reading or a
 /// GPU asleep says so at the end (rule 44).
 fn adapter_text(a: &GpuAdapter) -> String {
-    let temps = if a.temps.is_empty() { "n/a".to_string() } else { a.temps.iter().map(|t| format!("{} {:.1} C ({})", t.kind.label(), t.c, t.source)).collect::<Vec<_>>().join(", ") };
+    let temps = if a.temps.is_empty() { NONE_PLAIN.to_string() } else { a.temps.iter().map(|t| format!("{} {:.1} C ({})", t.kind.label(), t.c, t.source)).collect::<Vec<_>>().join(", ") };
     let memory = if a.unified {
         format!("unified {} bytes", opt(a.shared_used))
     } else {
@@ -38,6 +38,7 @@ fn adapter_text(a: &GpuAdapter) -> String {
     };
     let read = match a.read {
         GpuRead::Now => "",
+        GpuRead::HeldTemps => "  read held temps",
         GpuRead::Held => "  read held",
         GpuRead::Asleep => "  read asleep",
     };
@@ -54,7 +55,7 @@ fn adapter_text(a: &GpuAdapter) -> String {
 
 /// A drive's temperature with its other sensors and its own limits; `n/a` for none.
 fn drive_temp_text(t: Option<&DriveTemp>) -> String {
-    let Some(t) = t else { return "n/a".to_string() };
+    let Some(t) = t else { return NONE_PLAIN.to_string() };
     let sensors = if t.sensors.is_empty() { String::new() } else { format!("  sensors {}", t.sensors.iter().map(|c| format!("{c:.1} C")).collect::<Vec<_>>().join(", ")) };
     format!("{:.1} C{sensors}  warning {}  critical {}  level {:?} ({})", t.c, opt(t.warning_c.map(|c| format!("{c:.0} C"))), opt(t.critical_c.map(|c| format!("{c:.0} C"))), t.level(), t.source)
 }
@@ -75,7 +76,7 @@ fn rate(r: Reading<f64>, unit: &str) -> String {
 pub fn battery_line(power: &Result<PowerInfo, String>) -> String {
     let info = match power {
         Ok(info) => info,
-        Err(e) => return format!("Battery  n/a ({e})"),
+        Err(e) => return format!("Battery  {NONE_PLAIN} ({e})"),
     };
     let ac = opt(info.ac_online.map(|a| if a { "yes" } else { "no" }));
     let Some(b) = &info.battery else { return format!("Battery  none  ac {ac}") };
@@ -120,7 +121,7 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
             let packages: String = p.packages.iter().map(|(n, w)| format!("  package {n} {w:.1} W")).collect();
             writeln!(out, "Power    {package} {:.1} W{packages}  [{}]", p.watts, p.source)?;
         }
-        None => writeln!(out, "Power    {package} not reported")?,
+        None => writeln!(out, "Power    {package} {NONE_PLAIN}")?,
     }
     if package_w.is_some() {
         // The "Power (est.)" column (#226): the biggest estimates and what no process was given.
@@ -132,7 +133,7 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
         writeln!(out, "Power    est. per process (no idle level yet): attributed {given:.2} W, not attributed {:.2} W; top: {}", unattributed.unwrap_or(0.0), top.join(", "))?;
     }
     writeln!(out, "{}", battery_line(power))?;
-    writeln!(out, "Memory   {:5.1}%  {} / {} bytes", s.memory.used_pct, s.memory.total.saturating_sub(s.memory.available), s.memory.total)?;
+    writeln!(out, "Memory   {}  {} / {} bytes", share(s.memory.used(), 6), s.memory.in_use().plain(|b| b.to_string()), s.memory.total_bytes().plain(|b| b.to_string()))?;
     if os != Os::Windows {
         writeln!(out, "Swap     {} / {} bytes  commit {} / {}", opt(s.memory.swap_used), opt(s.memory.swap_total), opt(s.memory.commit_used), opt(s.memory.commit_limit))?;
     }
@@ -160,7 +161,7 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
     let hottest = s.thermal.hottest().map(|h| format!("{} {:.1} C ({})", h.what, h.c, h.source));
     writeln!(out, "Thermal  {}  cpu {}  gpu {}  hottest {}  [{}]", pairs(&s.thermal.zones, " C"), opt(cpu_temp), pairs(&gpu_temps, " C"), opt(hottest), s.thermal.sources)?;
     let handles = s.handle_count.map(|h| format!(", {h} {}", sources.handles.to_lowercase())).unwrap_or_default();
-    writeln!(out, "Procs    {} processes, {} threads{handles}", s.process_count, s.thread_count)?;
+    writeln!(out, "Procs    {} processes, {} threads{handles}", opt(s.process_count), opt(s.thread_count))?;
     // The largest first; a process whose memory could not be read after every one that was
     // (rule 48), its figure n/a (rule 46).
     let mut top: Vec<_> = procs.iter().collect();
@@ -250,7 +251,7 @@ mod tests {
         s.cpu.power = Some(CpuPower { watts: 20.0, packages: vec![(0, 20.0)], source: "RAPL" });
         s.memory.total = 16 << 30;
         s.memory.available = 12 << 30;
-        s.memory.used_pct = 25.0;
+        s.memory.used_pct = Some(25.0);
         s.memory.swap_total = Some(1 << 30);
         s.memory.pages_read = Some(2.5);
         s.disk.active_pct = Some(3.25);
@@ -267,10 +268,10 @@ mod tests {
         s.gpu.adapters = vec![GpuAdapter { id: "g0".into(), name: "Card".into(), utilization_pct: Some(7.0), engines: vec![("3D".into(), 7.0)], dedicated_used: Some(1 << 20), temperature_c: Some(45.0), temps: vec![temp], ..Default::default() }];
         s.thermal.cpu = Some(("Package".into(), 55.0));
         s.thermal.cpu_source = Some("PawnIO".into());
-        s.thermal.gpu = vec![GpuThermal { label: "Card \u{b7} GPU (WDDM)".into(), kind: GpuTempKind::Gpu, c: 45.0, source: "WDDM" }];
+        s.thermal.gpu = vec![GpuThermal { label: "Card \u{b7} GPU (WDDM)".into(), kind: GpuTempKind::Gpu, c: 45.0, source: "WDDM", held: false }];
         s.thermal.sources = "PawnIO".into();
-        s.process_count = 3;
-        s.thread_count = 40;
+        s.process_count = Some(3);
+        s.thread_count = Some(40);
         s.handle_count = Some(900);
         s
     }
@@ -367,7 +368,7 @@ Groups   3 by app, largest: System (4) 1, busy.exe (1200) 1, idle.exe (1300) 1
         let want = "\
 CPU        n/a  kernel   n/a  cores 2  clock 3400 MHz
 Clock    base 3000 MHz  max 4000  boost n/a  live true  scaling 1.5
-Power    CPU package (est.) not reported
+Power    CPU package (est.) n/a
 Battery  64%  not charging  rate -9.2 W  energy 32000 / 49420 mWh  left 12600 s (est.)  health 87% (est.)  cycles 245  ac no
 Memory    25.0%  4294967296 / 17179869184 bytes
 Swap     n/a / 1073741824 bytes  commit n/a / n/a
@@ -536,6 +537,9 @@ GPU      0 processes
         (d.utilization_pct, d.dedicated_used, d.temperature_c, d.read) = (Some(0.0), Some(1 << 20), Some(38.0), GpuRead::Held);
         d.temps = vec![GpuTemp { kind: GpuTempKind::Gpu, c: 38.0, source: "NVML" }];
         assert!(text(&s, os, &src).contains("\nGPU 1    id d  name dGPU  utilization 0.0%  engines n/a  dedicated 1048576 / 8589934592 bytes  shared n/a / n/a bytes  temps GPU 38.0 C (NVML)  power n/a W  clock n/a MHz  read held\n"));
+        // Only its temperature held (Windows WDDM on battery): said apart (rule 44).
+        s.gpu.adapters[1].read = GpuRead::HeldTemps;
+        assert!(text(&s, os, &src).contains("clock n/a MHz  read held temps\n"));
 
         // Apple Silicon: the memory is unified, neither dedicated nor shared.
         let mut s = full();

@@ -415,7 +415,7 @@ impl App {
                     widgets::text_fit(p, pos2(left, r.top() + 38.0), Align2::LEFT_CENTER, &detail, theme::ui(12.0), pal.text_dim, text_w);
                     let rx = r.right() - 34.0;
                     if locked {
-                        widgets::text_fit(p, pos2(rx, r.top() + 18.0), Align2::RIGHT_CENTER, "\u{2014}", theme::mono_medium(13.0), dim, right_w);
+                        widgets::text_fit(p, pos2(rx, r.top() + 18.0), Align2::RIGHT_CENTER, crate::metrics::reading::NONE_TEXT, theme::mono_medium(13.0), dim, right_w);
                         widgets::text_fit(p, pos2(rx, r.top() + 38.0), Align2::RIGHT_CENTER, "needs administrator", theme::ui(12.0), st.warn, right_w);
                     } else {
                         widgets::text_fit(p, pos2(rx, r.top() + 28.0), Align2::RIGHT_CENTER, &format_bytes(h.size as f64), theme::mono_medium(13.0), dim, right_w);
@@ -472,7 +472,7 @@ impl App {
                             (format_bytes(m.bytes as f64), sub, col)
                         }
                     } else if locked {
-                        ("\u{2014}".to_string(), needs.clone(), st.warn)
+                        (crate::metrics::reading::NONE_TEXT.to_string(), needs.clone(), st.warn)
                     } else {
                         ("Measuring\u{2026}".to_string(), String::new(), pal.text_dim)
                     };

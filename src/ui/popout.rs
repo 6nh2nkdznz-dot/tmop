@@ -9,7 +9,7 @@ use super::summary::proc_icon;
 use super::theme::{self, dim, lighten, mix, with_alpha, MetricColors, Palette};
 use super::widgets::{self, draw_graph, draw_icon, ellipse_points, fill_vertical_gradient, polygon_points, rounded_rect_points, GraphLine, Icon, LedStyle};
 use super::FrameData;
-use crate::metrics::reading::pct0;
+use crate::metrics::reading::{pct0, NONE_TEXT};
 use crate::metrics::Series;
 use crate::platform::transparency::Corners;
 use crate::process::format_rate;
@@ -56,25 +56,26 @@ pub fn reading(q: Quadrant, fd: &FrameData<'_>, fahrenheit: bool) -> Reading {
         Quadrant::Cpu => Reading { quadrant: q, fraction: sm.cpu.and_then(pct), text: s.cpu.total().text(pct0), aux: super::speed_text(s.cpu.clock(), s.cpu.base_mhz).unwrap_or_default() },
         Quadrant::Memory => Reading {
             quadrant: q,
-            fraction: pct(sm.memory),
-            text: format!("{:.0}%", s.memory.used_pct),
-            aux: format!("{:.1}/{:.1} GB", (s.memory.total - s.memory.available) as f64 / 1073741824.0, s.memory.total as f64 / 1073741824.0),
+            // No memory reading (the placeholder, a failed read): "\u{2014}" and no line under it,
+            // never "0%" and "0.0/0.0 GB" (#243, rules 50 and 51).
+            fraction: sm.memory.and_then(pct),
+            text: s.memory.used().text(pct0),
+            aux: s.memory.in_use().value().map(|u| format!("{:.1}/{:.1} GB", u as f64 / 1073741824.0, s.memory.total as f64 / 1073741824.0)).unwrap_or_default(),
         },
         Quadrant::Gpu => Reading {
             quadrant: q,
             fraction: sm.gpu.and_then(pct),
             // Separated GPUs share the tile, so a skin's layout never changes: "85% / 12%". A GPU
-            // without a reading (asleep, no counters) is a dash; a machine without a GPU says N/A
-            // as the other tiles without a source do (#243, rule 42).
+            // without a reading (asleep, no counters) and a machine without a GPU are a dash, as
+            // every tile without a reading is (#243, rules 42 and 50).
             text: if !fd.gpu_shown() {
-                "N/A".into()
+                NONE_TEXT.into()
             } else if fd.gpus_separated {
                 s.gpu.adapters.iter().map(|a| a.utilization().text(pct0)).collect::<Vec<_>>().join(" / ")
             } else {
                 s.gpu.utilization().text(pct0)
             },
-            // The memory in use where reported, never "0.0 GB"; unified memory says so (rule 43).
-            aux: if s.gpu.unified() { s.gpu.shared_used.map(|u| format!("{:.1} GB unified", u as f64 / 1073741824.0)) } else { s.gpu.dedicated_used.map(|u| format!("{:.1} GB", u as f64 / 1073741824.0)) }.unwrap_or_default(),
+            aux: gpu_aux(s, fd.gpus_separated),
         },
         // No reading (the first sample, counters that could not be read) is a dash with no meter
         // and no rates under it (#243, rule 39). Separated disks share the tile like separated
@@ -98,20 +99,38 @@ pub fn reading(q: Quadrant, fd: &FrameData<'_>, fahrenheit: bool) -> Reading {
                 text: if fahrenheit { format!("{:.0}\u{b0}F", super::to_fahrenheit(h.c)) } else { format!("{:.0}\u{b0}C", h.c) },
                 aux: thermal_caption(&h),
             },
-            None => Reading { quadrant: q, fraction: None, text: "N/A".into(), aux: "no sensor".into() },
+            None => Reading { quadrant: q, fraction: None, text: NONE_TEXT.into(), aux: String::new() },
         },
-        Quadrant::Power => Reading { quadrant: q, fraction: None, text: "N/A".into(), aux: String::new() },
+        // No skin reading for power yet: a tile a skin places here shows the dash (rule 50).
+        Quadrant::Power => Reading { quadrant: q, fraction: None, text: NONE_TEXT.into(), aux: String::new() },
     }
 }
 
 /// What the TEMP tile's reading is and where it comes from: "CPU · PawnIO", "GPU · WDDM"; a zone
 /// by its source alone ("ACPI zone"), as zone names are long.
+/// A held GPU temperature (its last reading) says so: "GPU · WDDM · held" (#243, rule 44).
 fn thermal_caption(h: &crate::metrics::Hottest) -> String {
-    if h.what == "CPU" || h.what == "GPU" {
-        format!("{} \u{b7} {}", h.what, h.source)
+    let caption = if h.what == "CPU" || h.what == "GPU" { format!("{} \u{b7} {}", h.what, h.source) } else { h.source.clone() };
+    if h.held {
+        format!("{caption} \u{b7} held")
     } else {
-        h.source.clone()
+        caption
     }
+}
+
+/// The GPU tile's second line: the memory in use where reported, never "0.0 GB"; unified memory
+/// says so (rule 43). When the utilisation above is a GPU's last reading it says "held" instead;
+/// separated GPUs name the one that is held ("GPU 2 held"), so a live figure is never marked
+/// (#243, rule 44).
+fn gpu_aux(s: &crate::metrics::Snapshot, separated: bool) -> String {
+    if separated {
+        if let Some(i) = s.gpu.adapters.iter().position(|a| a.read == crate::metrics::GpuRead::Held && a.utilization_pct.is_some()) {
+            return format!("GPU {} held", i + 1);
+        }
+    } else if s.gpu.utilization_held() {
+        return "held".into();
+    }
+    if s.gpu.unified() { s.gpu.shared_used.map(|u| format!("{:.1} GB unified", u as f64 / 1073741824.0)) } else { s.gpu.dedicated_used.map(|u| format!("{:.1} GB", u as f64 / 1073741824.0)) }.unwrap_or_default()
 }
 
 fn series_for<'a>(fd: &'a FrameData<'_>, q: Quadrant, scratch: &'a mut Series) -> (&'a Series, f32) {
@@ -825,6 +844,8 @@ fn draw_classic(ui: &mut egui::Ui, rect: Rect, skin: &Skin, fd: &FrameData<'_>, 
     // Health line: a ring in the verdict's colour and the busiest app.
     let verdict = super::health::health(fd.snap, fd.rows, None, fd.lasting);
     let (word, level_color) = match verdict.level {
+        // Taking the first readings, or nothing could be read: no word for the health (rule 50).
+        super::health::Level::Good if verdict.emphasis.is_empty() => (NONE_TEXT, p.secondary),
         super::health::Level::Good => ("good", st.ok),
         super::health::Level::Elevated => ("elevated", st.warn),
         super::health::Level::Critical => ("critical", st.danger),
@@ -971,11 +992,18 @@ fn draw_gauge(skin: &Skin, painter: &egui::Painter, cell: Rect, r: &Reading, acc
         let d = vec2(a.cos(), a.sin());
         painter.line_segment([center + d * (radius - 10.0), center + d * (radius - 7.0)], Stroke::new(1.0_f32, col("majorTick", p.secondary)));
     }
-    let a = (start + sweep * frac).to_radians();
-    painter.line_segment([center, center + vec2(a.cos(), a.sin()) * (radius - 9.0)], Stroke::new(2.0_f32, col("needle", p.primary)));
+    // No reading: no needle, which at the start of the scale would read as 0 (#243, rule 50).
+    if let Some(a) = needle_angle(r, start, sweep) {
+        painter.line_segment([center, center + vec2(a.cos(), a.sin()) * (radius - 9.0)], Stroke::new(2.0_f32, col("needle", p.primary)));
+    }
     painter.circle_filled(center, 3.0, col("cap", p.primary));
     painter.text(inner.center_top(), Align2::CENTER_TOP, r.quadrant.label(), label_f.clone(), p.secondary);
     painter.text(inner.center_bottom(), Align2::CENTER_BOTTOM, &r.text, value_f.clone(), col("text", p.primary));
+}
+
+/// The gauge needle's angle (radians) for a reading; none without a reading.
+fn needle_angle(r: &Reading, start: f32, sweep: f32) -> Option<f32> {
+    r.fraction.map(|f| (start + sweep * f).to_radians())
 }
 
 fn skin_color(c: Color32) -> Color {
@@ -1050,10 +1078,40 @@ mod tests {
 
     #[test]
     fn the_temp_tile_names_its_sensor_and_source() {
-        let h = |what: &str, source: &str| crate::metrics::Hottest { what: what.into(), c: 60.0, source: source.into() };
+        let h = |what: &str, source: &str| crate::metrics::Hottest { what: what.into(), c: 60.0, source: source.into(), held: false };
         assert_eq!(thermal_caption(&h("GPU", "WDDM")), "GPU \u{b7} WDDM");
         assert_eq!(thermal_caption(&h("CPU", "PawnIO")), "CPU \u{b7} PawnIO");
         assert_eq!(thermal_caption(&h("\\_TZ.TZ00", "ACPI zone")), "ACPI zone");
+        let held = crate::metrics::Hottest { held: true, ..h("GPU", "WDDM") };
+        assert_eq!(thermal_caption(&held), "GPU \u{b7} WDDM \u{b7} held", "a held temperature says so (rule 44)");
+    }
+
+    /// A gauge tile without a reading has no needle (it would point at 0); one at 0 % has.
+    #[test]
+    fn a_gauge_without_a_reading_has_no_needle() {
+        let r = |fraction| Reading { quadrant: Quadrant::Gpu, fraction, text: String::new(), aux: String::new() };
+        assert_eq!(needle_angle(&r(None), 135.0, 270.0), None);
+        assert_eq!(needle_angle(&r(Some(0.0)), 135.0, 270.0), Some(135f32.to_radians()));
+    }
+
+    /// Only a held utilisation is marked: a GPU whose temperature alone is held, or a live GPU
+    /// beside a held one, is not (rule 44).
+    #[test]
+    fn the_gpu_tile_marks_only_a_held_utilisation() {
+        use crate::metrics::{GpuAdapter, GpuRead, Snapshot};
+        let a = |id: &str, u: f32, read| GpuAdapter { id: id.into(), utilization_pct: Some(u), dedicated_used: Some(1 << 30), read, ..Default::default() };
+        let mut s = Snapshot::default();
+        s.gpu.dedicated_used = Some(2 << 30);
+        for (adapters, grouped, separated) in [
+            (vec![a("i", 5.0, GpuRead::Now), a("d", 0.0, GpuRead::Held)], "2.0 GB", "GPU 2 held"),
+            (vec![a("i", 0.0, GpuRead::Now), a("d", 3.0, GpuRead::Held)], "held", "GPU 2 held"),
+            (vec![a("i", 3.0, GpuRead::Now), a("d", 3.0, GpuRead::Held)], "2.0 GB", "GPU 2 held"),
+            (vec![a("d", 3.0, GpuRead::HeldTemps)], "2.0 GB", "2.0 GB"),
+        ] {
+            s.gpu.utilization_pct = adapters.iter().filter_map(|a| a.utilization_pct).reduce(f32::max);
+            s.gpu.adapters = adapters;
+            assert_eq!((gpu_aux(&s, false), gpu_aux(&s, true)), (grouped.to_string(), separated.to_string()));
+        }
     }
 
     #[test]

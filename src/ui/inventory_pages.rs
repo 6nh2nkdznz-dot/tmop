@@ -9,7 +9,7 @@ use super::table::{self, cmp_str, Cell, Col, TableState};
 use super::theme;
 use super::widgets::{self, Button, Icon};
 use super::{App, FrameData, Page};
-use crate::metrics::reading::Total;
+use crate::metrics::reading::{Total, NONE_TEXT};
 use crate::metrics::{History, SampleStamps, Series};
 use crate::pro::drivers::control::{self, Action, Done, Offer};
 use crate::pro::inventory::{keys, Sections, Service, StartupApp};
@@ -126,7 +126,7 @@ pub struct HistoryEntry {
 
 /// How an account is named in the process list.
 fn user_label(r: &ProcessRow) -> String {
-    r.user.clone().unwrap_or_else(|| "(unavailable)".into())
+    r.user.clone().unwrap_or_else(|| NONE_TEXT.into())
 }
 
 /// The account without its domain.
@@ -441,9 +441,10 @@ impl App {
         let installed = get(keys::CPU_MEM, keys::INSTALLED_MEM);
         let tiles = [
             StatTile::new(os, os_value, subtitle_free(&[os_moved, format!("{build_word} {}", get(keys::OS, keys::BUILD))])),
-            StatTile::new("Processor", format!("{} threads", s.cpu.logical_count), if s.cpu.name.is_empty() { get(keys::CPU_MEM, keys::PROCESSOR) } else { s.cpu.name.clone() }).bar(fd.smooth.cpu_share().bar() / 100.0, pal.accent),
-            StatTile::new("Memory", format_bytes(s.memory.total as f64), if installed.is_empty() { String::new() } else { format!("{installed} installed") }).bar(fd.smooth.memory / 100.0, theme::darken_for(&pal, theme::INDIGO)),
-            StatTile::new("Up time", super::fmt_hms(s.uptime), subtitle(&[computer, format!("last boot {}", boot_label(crate::platform::local_time(), s.uptime))])),
+            // The placeholder before the first sample has no counts: "—", never "0 threads" (#243, rule 51).
+            StatTile::new("Processor", if s.cpu.logical_count > 0 { format!("{} threads", s.cpu.logical_count) } else { NONE_TEXT.to_string() }, if s.cpu.name.is_empty() { get(keys::CPU_MEM, keys::PROCESSOR) } else { s.cpu.name.clone() }).bar(fd.smooth.cpu_share().bar() / 100.0, pal.accent),
+            StatTile::new("Memory", s.memory.total_bytes().text(|b| format_bytes(b as f64)), if installed.is_empty() { String::new() } else { format!("{installed} installed") }).bar(fd.smooth.memory_share().bar() / 100.0, theme::darken_for(&pal, theme::INDIGO)),
+            StatTile::new("Up time", s.uptime.map_or_else(|| NONE_TEXT.to_string(), super::fmt_hms), subtitle(&[computer, s.uptime.map(|u| format!("last boot {}", boot_label(crate::platform::local_time(), u))).unwrap_or_default()])),
         ];
 
         // Cards flow into as many columns as fit, each below the shortest so far.
@@ -594,7 +595,7 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         let count = inv.startup.ok().map(|l| format!("{} entries", l.len())).unwrap_or_default();
-        let boot = format!("last boot {}", boot_label(crate::platform::local_time(), fd.snap.uptime));
+        let boot = fd.snap.uptime.map(|u| format!("last boot {}", boot_label(crate::platform::local_time(), u))).unwrap_or_default();
         let note = inv.startup_note.clone().unwrap_or_default();
         let privileged = crate::platform::is_elevated();
         let selected: Option<StartupApp> = inv.startup.ok().and_then(|l| l.iter().find(|a| Some(startup_key(a)) == inv.startup_table.selected).cloned());
@@ -720,7 +721,11 @@ impl App {
         // Without sign-in sessions (Linux, macOS) every row is one account.
         let sessions = self.caps.proc.session;
         let rows_word = if sessions { "sessions" } else { "accounts" };
-        let body = self.page_title(ui, &pal, "Users", &subtitle(&[format!("{} {rows_word}", list.len()), Page::Users.shortcut().into()]));
+        // No process list yet (the placeholder before the first sample): no counts, never 0 (#243, rule 51).
+        let read = fd.snap.seq > 0;
+        let n = |v: usize| if read { v.to_string() } else { NONE_TEXT.to_string() };
+        let listed = if read { format!("{} {rows_word}", list.len()) } else { super::processes::FIRST_LIST.to_string() };
+        let body = self.page_title(ui, &pal, "Users", &subtitle(&[listed, Page::Users.shortcut().into()]));
         let mut refresh = false;
         let (tools, area) = page_layout(body, 110.0);
         toolbar(ui, tools, |ui| refresh = widgets::button(ui, "Refresh", &pal, Some(Icon::Refresh)).clicked());
@@ -731,10 +736,10 @@ impl App {
         let interactive = list.iter().filter(|u| u.is_active()).count();
         let top = list.iter().filter(|u| u.cpu.value().is_some()).max_by(|a, b| a.cpu.key().total_cmp(&b.cpu.key()));
         let tiles = [
-            StatTile::new("Accounts", list.len().to_string(), if sessions { "Distinct account / session pairs" } else { "Accounts with processes" }),
-            StatTile::new("Signed in", interactive.to_string(), if sessions { "Sessions with app windows" } else { "Accounts with app windows" }),
+            StatTile::new("Accounts", n(list.len()), if sessions { "Distinct account / session pairs" } else { "Accounts with processes" }),
+            StatTile::new("Signed in", n(interactive), if sessions { "Sessions with app windows" } else { "Accounts with app windows" }),
             StatTile::new("Busiest", top.map(|t| t.cpu.text(|c| format!("{c:.1}%"))).unwrap_or_default(), top.map(|t| short_account(&t.user).to_string()).unwrap_or_default()).bar(top.map(|t| t.cpu.bar() / 100.0).unwrap_or(0.0), st.danger),
-            StatTile::new("Processes", fd.rows.len().to_string(), format!("{} with windows", fd.rows.iter().filter(|r| r.has_window).count())),
+            StatTile::new("Processes", n(fd.rows.len()), if read { format!("{} with windows", fd.rows.iter().filter(|r| r.has_window).count()) } else { String::new() }),
         ];
         let used = kit::stat_grid(&p, area, &pal, &tiles, 190.0);
 
@@ -1141,6 +1146,9 @@ mod tests {
         assert_eq!((e.cpu_time.value(), e.cpu_time.complete()), (Some(530.0), true));
         assert_eq!(e.running, 1);
         assert!((e.io_bytes.value().unwrap() - 400.0).abs() < 1e-6);
+        // The peak memory is the largest reading seen, exact: never "≥" because several processes
+        // or samples had memory (the GPU's lower bound of rule 47 is not a peak's).
+        assert_eq!((e.peak_memory.value(), e.peak_memory.partial(), e.peak_memory.text(|b| format!("{b} B"))), (Some(10.0), false, "10 B".to_string()));
         // A process of another account TMOP cannot read: the app's figures are lower bounds.
         h.update(&[row(11, "A.exe", 2, 90), ProcessRow { pid: 12, name: "a.exe".into(), create_time: 3, ..Default::default() }], 1.0);
         let e = &h.apps["a.exe"];

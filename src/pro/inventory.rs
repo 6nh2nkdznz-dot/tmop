@@ -122,10 +122,12 @@ pub fn system_info() -> Result<Sections, String> {
         match fw.0 {
             1 => "Legacy BIOS",
             2 => "UEFI",
+            // The system's own answer (FirmwareTypeUnknown), a word (#243, rule 50).
             _ => "Unknown",
         }
     } else {
-        "Unknown"
+        // Not read: no reading.
+        crate::metrics::reading::NONE_TEXT
     };
     let secure_boot = hklm(r"SYSTEM\CurrentControlSet\Control\SecureBoot\State").and_then(|k| k.u32("UEFISecureBootEnabled"));
     out.push((

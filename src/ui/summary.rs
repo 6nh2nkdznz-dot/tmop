@@ -119,7 +119,7 @@ impl App {
         let levels = [
             // No CPU share in this sample: nothing to say about the CPU (#243).
             s.cpu.total().value().map_or(Level::Good, |c| health::settled(level_of(c, CPU_LEVELS), fd.lasting.cpu)),
-            level_of(s.memory.used_pct, MEMORY_LEVELS),
+            s.memory.used().value().map_or(Level::Good, |m| level_of(m, MEMORY_LEVELS)),
             s.disk.active().value().map_or(Level::Good, |d| health::settled(level_of(d, DISK_LEVELS), fd.lasting.disk)),
             s.gpu.utilization().value().map_or(Level::Good, |g| level_of(g, GPU_LEVELS)),
         ];
@@ -226,7 +226,7 @@ impl App {
         let gpu = fd.gpu_shown();
         let mut items = vec![
             (format!("CPU {}", fd.smooth.cpu_share().text(pct0)), cpu_c, v.levels[0]),
-            (format!("Memory {:.0}%", fd.smooth.memory), mem_c, v.levels[1]),
+            (format!("Memory {}", fd.smooth.memory_share().text(pct0)), mem_c, v.levels[1]),
             (format!("Disk {}", fd.smooth.disk_share().text(pct0)), disk_c, v.levels[2]),
         ];
         // No GPU at all: no GPU item and no ring, rather than a dash (#243, rule 42).
@@ -254,7 +254,7 @@ impl App {
         let cy = rect.top() + pad_y + main_h / 2.0;
         let k = ring / 120.0;
         let frac = |f: f32| (f / 100.0).clamp(0.0, 1.0);
-        let fracs = [(frac(fd.smooth.cpu_share().bar()), cpu_c), (frac(fd.smooth.memory), mem_c), (frac(fd.smooth.disk_share().bar()), disk_c), (frac(fd.smooth.gpu_share().bar()), gpu_c)];
+        let fracs = [(frac(fd.smooth.cpu_share().bar()), cpu_c), (frac(fd.smooth.memory_share().bar()), mem_c), (frac(fd.smooth.disk_share().bar()), disk_c), (frac(fd.smooth.gpu_share().bar()), gpu_c)];
         let fracs = &fracs[..if gpu { 4 } else { 3 }];
         widgets::rings(&p, pos2(cx, cy), &[52.0 * k, 44.0 * k, 36.0 * k, 28.0 * k], 5.0 * k, fracs, with_alpha(pal.text, 0.07));
         let (glyph, glyph_c, glyph_s) = match h.level {
@@ -323,15 +323,17 @@ impl App {
             (Some(g), Some(t)) => format!("{g} \u{b7} {t}"),
             (Some(g), None) => g,
             (None, Some(t)) => t,
-            (None, None) => "\u{2014}".to_string(),
+            (None, None) => crate::metrics::reading::NONE_TEXT.to_string(),
         };
         // The memory where it is reported, never "0 B"; else what the card has no reading of (#243).
         let one_name = (s.gpu.adapters.len() == 1).then(|| s.gpu.adapters[0].name.clone());
         let gpu_footer = gpu_memory_footer(s.gpu.dedicated_used, s.gpu.dedicated_total, s.gpu.shared_used, s.gpu.unified()).unwrap_or_else(|| match (s.gpu.known(), s.gpu.not_read_now()) {
             (false, Some(GpuRead::Asleep)) => "Asleep".to_string(),
-            (false, _) => "No reading".to_string(),
-            (true, _) => one_name.unwrap_or_else(|| "\u{2014}".to_string()),
+            (false, _) => crate::metrics::reading::NONE_CAPTION.to_string(),
+            (true, _) => one_name.unwrap_or_else(|| crate::metrics::reading::NONE_TEXT.to_string()),
         });
+        // The utilisation is a GPU's last reading, not one of now (#243, rule 44).
+        let gpu_footer = if s.gpu.utilization_held() { format!("Held \u{b7} {gpu_footer}") } else { gpu_footer };
         // No reading: a dash and no unit (#243, rule 39).
         let (net_value, net_unit) = split_unit(&s.network.total().text(format_rate));
         let disk_value = fd.smooth.disk_share().text_unit(|v| format!("{v:.0}"), "%");
@@ -425,12 +427,12 @@ impl App {
             Res {
                 label: "Memory".into(),
                 device: Device::Memory,
-                frac: frac(fd.smooth.memory),
+                frac: frac(fd.smooth.memory_share().bar()),
                 color: lc(fd.metric("memory"), v.levels[1]),
-                value: (format!("{:.0}", fd.smooth.memory), "%".into()),
+                value: fd.smooth.memory_share().text_unit(|v| format!("{v:.0}"), "%"),
                 hardware: Hardware::Memory,
                 lines: vec![(&fd.hist.memory, lc(fd.metric("memory"), v.levels[1]), (0.0, 100.0))],
-                footer: format!("{} / {}", format_bytes(s.memory.total.saturating_sub(s.memory.available) as f64), format_bytes(s.memory.total as f64)),
+                footer: format!("{} / {}", s.memory.in_use().text(|b| format_bytes(b as f64)), s.memory.total_bytes().text(|b| format_bytes(b as f64))),
                 one: None,
             },
             Res {
@@ -566,7 +568,7 @@ impl App {
             tracked_header(&p, pos2(e - 12.0, c.top() + 16.0), &title.to_uppercase(), Align2::RIGHT_CENTER, &pal);
         }
         if order.is_empty() {
-            kit::empty_state(&p, Rect::from_min_max(pos2(c.left(), c.top() + 32.0), c.max), &pal, "No processes");
+            kit::empty_state(&p, Rect::from_min_max(pos2(c.left(), c.top() + 32.0), c.max), &pal, if fd.snap.seq == 0 { super::processes::FIRST_LIST } else { "No processes" });
             return;
         }
         // The whole CPU's share, the scale of the bars; no bars in a sample without one (#243).
@@ -597,7 +599,7 @@ impl App {
                     "Memory" => (g.memory.text(format_bytes), g.memory.value().is_none()),
                     "Disk" if g.io_bps.bar() >= 1.0 => (g.io_bps.text(format_rate), false),
                     "GPU" if g.gpu.bar() >= 0.05 => (g.gpu.text(|v| format!("{v:.0}%")), false),
-                    _ => ("\u{2014}".to_string(), true),
+                    _ => (crate::metrics::reading::NONE_TEXT.to_string(), true),
                 };
                 let color = if dim { pal.text_faint } else { pal.text_table() };
                 let tr = p.text(pos2(e - 12.0, cy), Align2::RIGHT_CENTER, text, theme::mono(12.0), color);
@@ -692,7 +694,9 @@ impl App {
         let big = rich(&p, &parts, text_w, 31.0);
         let second = match v.health.bottleneck {
             Some(Bottleneck::Memory) if v.levels[2] != Level::Good => Some(format!("Disk activity is also high ({}); with memory this full, {} may be {}.", fd.smooth.disk_share().text(pct0), crate::platform::os_subject(), crate::platform::paging_word())),
-            None => Some("No resource is under pressure.".to_string()),
+            // Only of the inputs it has (#243, rule 41): "The disk has no reading." when one is
+            // missing, the first readings before the second sample.
+            None => Some(doing_note(fd.snap)),
             _ => None,
         };
         let para = second.as_deref().map(|t| rich(&p, &[(t, theme::ui(15.0), pal.text_dim)], text_w.min(820.0), 22.5));
@@ -798,7 +802,7 @@ impl App {
         let tw = (tiles_w - GAP_X) / 2.0;
         let mut tiles = vec![
             ("CPU", Device::Cpu, fd.smooth.cpu_share().text(|v| format!("{v:.0}")), 0usize, String::new()),
-            ("Memory", Device::Memory, format!("{:.0}", fd.smooth.memory), 1, format!("{} free", format_bytes(s.memory.available as f64))),
+            ("Memory", Device::Memory, fd.smooth.memory_share().text(|v| format!("{v:.0}")), 1, s.memory.available_bytes().value().map(|a| format!("{} free", format_bytes(a as f64))).unwrap_or_default()),
             ("Disk", Device::Disk, fd.smooth.disk_share().text(|v| format!("{v:.0}")), 2, String::new()),
         ];
         // No GPU at all: no GPU tile; the disk tile then takes the whole row (#243, rule 42).
@@ -836,13 +840,13 @@ impl App {
             }
             widgets::tracked_text(&p, pos2(r.left() + 18.0, r.top() + 18.0), Align2::LEFT_TOP, &label.to_uppercase(), theme::ui(11.0), pal.text_faint, 0.14);
             let nr = p.text(pos2(r.left() + 18.0, r.top() + 18.0 + 13.0 + 8.0), Align2::LEFT_TOP, value, theme::light(28.0), pal.text);
-            if value != "\u{2014}" {
+            if value != crate::metrics::reading::NONE_TEXT {
                 p.text(pos2(nr.right() + 3.0, nr.bottom() - 6.0), Align2::LEFT_BOTTOM, "%", theme::ui(15.0), pal.text_faint);
             }
             let (line, color, bold) = match level {
                 Level::Good if *li == 3 && !s.gpu.known() && s.gpu.not_read_now() == Some(GpuRead::Asleep) => ("Asleep".to_string(), pal.text_faint, false),
                 // Nothing read this sample is not "Normal" (#243, rule 41).
-                Level::Good if value == "\u{2014}" => ("No reading".to_string(), pal.text_faint, false),
+                Level::Good if value == crate::metrics::reading::NONE_TEXT => (crate::metrics::reading::NONE_CAPTION.to_string(), pal.text_faint, false),
                 Level::Good => ("Normal".to_string(), pal.text_faint, false),
                 Level::Elevated => (format!("Elevated \u{b7} {}", age(self.summary.levels[*li].1)), st.warn, false),
                 Level::Critical if !free_text.is_empty() => (format!("Critical \u{b7} {free_text}"), st.danger_text, true),
@@ -883,15 +887,23 @@ struct Res<'a> {
     one: Option<String>,
 }
 
-/// The start of a separate GPU card's footer for a GPU asleep (#243, rule 44), whose figures are
-/// all "\u{2014}". A held reading is not marked here: it can be the temperature alone (Windows asks
-/// an idle laptop GPU for it only now and then), which this card does not show; the GPU page
-/// says what is held.
+/// The start of a separate GPU card's footer: "Asleep" for a GPU asleep (#243, rule 44), whose
+/// figures are all "—"; "Held" for one whose figures are all its last reading. A held temperature
+/// alone (Windows asks an idle laptop GPU for it only now and then) is not marked here: this card
+/// shows no temperature, and its utilisation and memory are live.
 fn read_mark(read: GpuRead) -> &'static str {
     match read {
         GpuRead::Asleep => "Asleep \u{b7} ",
-        GpuRead::Now | GpuRead::Held => "",
+        GpuRead::Held => "Held \u{b7} ",
+        GpuRead::Now | GpuRead::HeldTemps => "",
     }
+}
+
+/// The "What is my PC doing?" card's closing sentence when nothing is under pressure: the same
+/// as the verdict's, so it speaks only of the readings it has (#243, rule 41): "No resource is
+/// under pressure." with CPU and disk read, "The disk has no reading." without the disk.
+fn doing_note(s: &crate::metrics::Snapshot) -> String {
+    super::health::good_verdict(s.memory.used().value().is_some(), s.cpu.total().value().is_some(), s.disk.active().value().is_some(), s.seq <= 1).2
 }
 
 /// A GPU card's memory footer: "VRAM 2.0 / 12.0 GB", "VRAM 12.0 GB total", "Unified 3.2 GB" (Apple
@@ -1030,6 +1042,23 @@ pub fn proc_icon(p: &egui::Painter, r: Rect, app: bool) {
 mod tests {
     use super::*;
 
+    /// "What is my PC doing?" says nothing is under pressure only with every input it judges,
+    /// and names the one missing otherwise (#243, rule 41).
+    #[test]
+    fn the_doing_card_speaks_only_of_its_inputs() {
+        let mut s = crate::metrics::Snapshot { seq: 5, ..Default::default() };
+        s.cpu.total_pct = Some(10.0);
+        s.memory.used_pct = Some(30.0);
+        s.disk.active_pct = Some(2.0);
+        assert_eq!(doing_note(&s), "No resource is under pressure.");
+        s.disk.active_pct = None;
+        assert_eq!(doing_note(&s), "The disk has no reading.");
+        s.cpu.total_pct = None;
+        assert_eq!(doing_note(&s), "The CPU and the disk have no reading.");
+        s.seq = 1;
+        assert_eq!(doing_note(&s), "The CPU and the disk are measured from the next sample on.");
+    }
+
     /// A GPU card's footer (#243): the memory where reported, never "0 B"; unified memory as such,
     /// never "VRAM" (rule 43); a GPU asleep says so first (rule 44).
     #[test]
@@ -1039,7 +1068,7 @@ mod tests {
         assert_eq!(gpu_memory_footer(Some(1 << 30), Some(8 << 30), None, false).as_deref(), Some(format!("VRAM {}", super::super::performance::bytes_pair(1 << 30, 8 << 30)).as_str()));
         assert_eq!(gpu_memory_footer(None, None, Some(3 << 30), true).as_deref(), Some("Unified 3.0 GB"));
         assert_eq!(gpu_memory_footer(Some(1), Some(2), None, true), None, "unified: no dedicated figure");
-        assert_eq!([GpuRead::Now, GpuRead::Held, GpuRead::Asleep].map(read_mark), ["", "", "Asleep \u{b7} "]);
+        assert_eq!([GpuRead::Now, GpuRead::HeldTemps, GpuRead::Held, GpuRead::Asleep].map(read_mark), ["", "", "Held \u{b7} ", "Asleep \u{b7} "]);
     }
 
     /// Whether the pages show a GPU (#243, rule 42): before the first sample, and from a sample

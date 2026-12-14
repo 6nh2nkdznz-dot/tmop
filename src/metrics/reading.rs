@@ -63,7 +63,7 @@
 //!     n/a in `--dump`, an empty CSV cell, a gap in a graph. A GPU without engine counters, one
 //!     asleep and one that is gone have no utilisation; a GPU read that no process uses is 0. A
 //!     machine on which no GPU is listed and none was ever read shows no GPU panel, ring, tile,
-//!     card, column or trace; a popout skin keeps its GPU tile ("N/A") so its layout never
+//!     card, column or trace; a popout skin keeps its GPU tile ("—", rule 50) so its layout never
 //!     changes. Whether a GPU is shown is decided by the session, not by one sample
 //!     ([`crate::metrics::History::gpu_shown`]): shown before the first sample, and for the rest
 //!     of the session once a sample lists or reads one. Checked in [`crate::metrics`],
@@ -74,8 +74,18 @@
 //!     [`crate::metrics::mac_parse`] and [`crate::dump`].
 //! 44. A GPU's figures that are its last reading (an idle GPU that may power down, read only now
 //!     and then) are marked as held, and a GPU asleep is marked as asleep and has no figures:
-//!     a note on its card, "read held" / "read asleep" in `--dump`. Checked in
-//!     [`crate::metrics::procfs`] and [`crate::dump`].
+//!     a note on its card, "read held" / "read asleep" in `--dump`. What is held is told apart:
+//!     the temperature alone (Windows asks an idle laptop GPU for it only now and then; Linux
+//!     reads a sleepy GPU's hwmon chip seldom: [`crate::metrics::GpuRead::HeldTemps`], "read
+//!     held temps") or every figure (Linux reads a sleepy GPU seldom: `Held`). Each place marks
+//!     exactly the figures it shows that are held, and never a live one: the temperature in
+//!     Thermals ("· held" after it, and after the hottest reading's source), the popout's TEMP
+//!     tile and its GPU tile ("held" under a held utilisation), the header readout (drawn faint,
+//!     with a hover), the Summary GPU card ("Held ·" when its utilisation is held). A held
+//!     temperature is no input to the temperature alert, which takes the readings of this sample
+//!     only ([`crate::metrics::ThermalSample::hottest_now`]): repeated, a GPU's last reading would
+//!     set the alert off or hold it up while the idle GPU cools. Checked in [`crate::metrics`],
+//!     [`crate::metrics::procfs`], [`crate::ui`] (popout), [`crate::alerts`] and [`crate::dump`].
 //! 45. The estimate mark goes in a label (a card title, a tile label, a column header: "CPU
 //!     package power (est.)", "Power (est.)") or after the value in running text ("1 h 30 min
 //!     left (est.)"), never in a unit slot or a narrow cell: [`Reading::text_unit`] never marks,
@@ -95,11 +105,23 @@
 //!     last reading has its rates from its counters alone: they started at 0 with it, inside the
 //!     interval, so they are exact. Checked in [`crate::process`] and [`crate::dump`].
 //! 47. A figure of several processes (a group row, a user, an app, the Summary's consumers) is the
-//!     figure of the members with a reading: their sum ([`Total::sum`]; the busiest one's for
-//!     GPU use, [`Total::max`]). When some member has no reading it is a lower bound and marked
-//!     so ([`LOWER_BOUND_MARK`]: "≥ 1.2 GB"); when no member has one it is no reading. It never
-//!     exceeds what its known members give, and it is unmarked only when every member has a
-//!     reading. Checked below and in [`crate::ui`] (processes).
+//!     figure of the members with a reading: their sum ([`Total::sum`]). When some member has no
+//!     reading it is a lower bound and marked so ([`LOWER_BOUND_MARK`]: "≥ 1.2 GB"); when no
+//!     member has one it is no reading. GPU use is not a sum: a process's figure is the share of
+//!     its busiest engine type on its busiest GPU (Windows and Linux alike; Task Manager also
+//!     takes the busiest engine across all GPUs, but does not add up engines of one type on a
+//!     GPU as TMOP does); two members on one engine add up, two on different engines (3D and
+//!     video decode) do not, and a member's figure does not say which engine it is. So the
+//!     group's figure is the busiest member's ([`Total::busiest`]), which the group certainly
+//!     uses (their sum, capped at 100 %, could overstate it). It is a lower bound, marked as
+//!     such, when the other members together used [`BUSIEST_SLACK`] (0.05 points) or more: less
+//!     cannot change the figure as the finest column shows it (0.1 %), and a Chromium-style app
+//!     whose GPU process does the work stays unmarked when the others show only traces. Every
+//!     surface takes it this way: group rows, apps on the Summary and "What is my PC doing?". A
+//!     peak ([`Total::max`]: App history's peak memory) is exact and never marked for having
+//!     several members or samples. A figure never exceeds what its known members give, and it is
+//!     unmarked only when it is exact to within the step shown. Checked below, in
+//!     [`crate::metrics::common`] and in [`crate::ui`] (processes, health, App history).
 //! 48. Sorting by a figure puts no reading after every value, whichever the direction (a list
 //!     sorted to find the smallest does not open on a screen of dashes); a group sorts by what
 //!     its row shows (a lower bound by its known part). The order is total, and equal figures
@@ -118,11 +140,37 @@
 //!     low-power mode's "on battery" takes no battery figure: it follows the power source alone,
 //!     and an unknown source counts as mains, so a missing reading never switches it on. Checked
 //!     in [`crate::pro::power`] and [`crate::dump`].
+//! 50. One wording for no reading. A value slot (a card's or tile's figure, a table cell, a fact,
+//!     a hover readout, a popout tile, the header readout) shows [`NONE_TEXT`] ("—") and no unit;
+//!     a caption under a figure or a status line says [`NONE_CAPTION`] ("No reading"), or, before
+//!     the second sample, that the first readings are being taken; running text says what has no
+//!     reading ("The disk has no reading."). A figure this system can never give is hidden
+//!     (CONTRIBUTING: hidden, not zeros), with at most one sentence per card saying why. Machine
+//!     output writes [`NONE_PLAIN`] (`--dump`, a diagnostics log line) or an empty cell (CSV,
+//!     the Flight Recorder; a table exported as CSV turns a "—" cell into an empty one). Words
+//!     stay words only where they are the system's own answer or a reason, not a reading: a
+//!     state or type the system reports as unknown or that TMOP has no name for (a service's
+//!     "Unknown" state, a TCP state, a firmware type), "Access denied" for a path, a list of
+//!     sources that is empty ("GPU: none"). Never "N/A", "no sensor", "not reported",
+//!     "(unavailable)" or 0 for no reading. Popout skins get the same text as the app ("—" in a
+//!     tile without a reading, also the GPU tile of a machine without a GPU), so a skin's layout
+//!     never changes. Checked below (every format, and a scan of the source for the spellings it
+//!     replaced, with the exceptions listed and counted per file) and in [`crate::dump`].
+//! 51. The placeholder before the first sample (`Snapshot::default()`, sample 0) carries no
+//!     readings, and every page shows it so: no "RAM 0%", "0 B", "0 processes" or "Up time
+//!     00:00:00", but "—", no unit and an empty bar; the Processes page and the Summary's app
+//!     list say the processes are being read; the verdict says the first readings are being
+//!     taken. Memory in use, the up time and the process and thread counts are each `None`
+//!     without a reading (also a read that failed later), like every other figure; physical
+//!     memory is 0 only when it was not read. Checked in [`crate::metrics`] (the placeholder's
+//!     readings), [`crate::ui`] (health, summary) and by renders of every page at sample 0.
 
 /// The text for no reading.
 pub const NONE_TEXT: &str = "\u{2014}";
 /// The same in plain text (`--dump`).
 pub const NONE_PLAIN: &str = "n/a";
+/// A caption or status line for no reading (rule 50): the tile's figure above it is [`NONE_TEXT`].
+pub const NONE_CAPTION: &str = "No reading";
 /// What follows an estimate in text, as in the "Power (est.)" column's title.
 pub const ESTIMATE_MARK: &str = " (est.)";
 
@@ -244,6 +292,12 @@ impl<T: Value> Reading<T> {
 /// figure of the others, a lower bound (rule 47).
 pub const LOWER_BOUND_MARK: &str = "\u{2265} ";
 
+/// How much the members other than the busiest must have used together before a busiest-member
+/// figure ([`Total::busiest`]: GPU use, in percentage points) is a lower bound: half the 0.1 %
+/// step of the finest GPU column. Less cannot change the figure as shown, so a group whose one GPU
+/// process does the work (a browser, a Chromium app) shows a plain figure (rule 47).
+pub const BUSIEST_SLACK: f64 = 0.05;
+
 /// A figure of several processes (a group, a user, an app), some of which may have no reading
 /// (rule 47): the sum (or maximum) of the members with one, whether any has one, and whether any
 /// has none. Copy and allocation free, so a table of hundreds of rows can build one per row.
@@ -253,14 +307,17 @@ pub struct Total {
     value: f64,
     known: bool,
     missing: bool,
+    /// [`Total::busiest`]: what the members other than the busiest used, added up. When it could
+    /// change the figure shown ([`BUSIEST_SLACK`] or more) the figure is a lower bound as well.
+    spare: f64,
 }
 
 impl Total {
     /// One member's figure: `None` or a value that is not finite is a member without a reading.
     pub fn of(v: Option<f64>) -> Self {
         match v.filter(|v| v.is_finite()) {
-            Some(value) => Self { value, known: true, missing: false },
-            None => Self { value: 0.0, known: false, missing: true },
+            Some(value) => Self { value, known: true, missing: false, spare: 0.0 },
+            None => Self { value: 0.0, known: false, missing: true, spare: 0.0 },
         }
     }
 
@@ -283,10 +340,11 @@ impl Total {
     /// Both together, added up.
     #[must_use]
     pub fn sum(self, o: Self) -> Self {
-        Self { value: self.value + o.value, known: self.known || o.known, missing: self.missing || o.missing }
+        Self { value: self.value + o.value, known: self.known || o.known, missing: self.missing || o.missing, spare: self.spare + o.spare }
     }
 
-    /// Both together, the larger figure (GPU use: the busiest member's).
+    /// Both together, the larger figure, exact: a peak (the largest reading seen), never marked
+    /// for having several members.
     #[must_use]
     pub fn max(self, o: Self) -> Self {
         let value = match (self.known, o.known) {
@@ -294,7 +352,22 @@ impl Total {
             (true, false) => self.value,
             _ => o.value,
         };
-        Self { value, known: self.known || o.known, missing: self.missing || o.missing }
+        Self { value, known: self.known || o.known, missing: self.missing || o.missing, spare: 0.0 }
+    }
+
+    /// Both together, the busiest member's figure (GPU use, rule 47). Two members' figures may add
+    /// up (on one engine) or not (on two), which the figures do not say, so what the others used
+    /// is kept: when it could raise the figure by [`BUSIEST_SLACK`] or more (within 100 %), the
+    /// figure is a lower bound.
+    #[must_use]
+    pub fn busiest(self, o: Self) -> Self {
+        let smaller = if self.known && o.known { self.value.min(o.value).max(0.0) } else { 0.0 };
+        Self { spare: self.spare + o.spare + smaller, ..self.max(o) }
+    }
+
+    /// The busiest member's figure could be higher by at least [`BUSIEST_SLACK`].
+    fn bound(self) -> bool {
+        (self.value + self.spare).min(100.0) - self.value >= BUSIEST_SLACK
     }
 
     /// The figure of the members with a reading; `None` when none has one.
@@ -302,9 +375,10 @@ impl Total {
         self.known.then_some(self.value)
     }
 
-    /// Some members have a reading and some do not: the value is a lower bound.
+    /// The value is a lower bound: some members have no reading, or it is the busiest of
+    /// members whose others used enough to raise it ([`Total::busiest`]).
     pub fn partial(self) -> bool {
-        self.known && self.missing
+        self.known && (self.missing || self.bound())
     }
 
     /// Every member has a reading (or there are none).
@@ -323,7 +397,7 @@ impl Total {
     pub fn words(self, fmt: impl FnOnce(f64) -> String) -> String {
         match self.value() {
             None => NONE_TEXT.to_string(),
-            Some(v) if self.missing => format!("at least {}", fmt(v)),
+            Some(v) if self.missing || self.bound() => format!("at least {}", fmt(v)),
             Some(v) => fmt(v),
         }
     }
@@ -332,7 +406,7 @@ impl Total {
     pub fn plain(self, fmt: impl FnOnce(f64) -> String) -> String {
         match self.value() {
             None => NONE_PLAIN.to_string(),
-            Some(v) if self.missing => format!(">={}", fmt(v)),
+            Some(v) if self.missing || self.bound() => format!(">={}", fmt(v)),
             Some(v) => fmt(v),
         }
     }
@@ -362,7 +436,7 @@ impl Total {
     fn with(self, none: &str, fmt: impl FnOnce(f64) -> String) -> String {
         match self.value() {
             None => none.to_string(),
-            Some(v) if self.missing => format!("{LOWER_BOUND_MARK}{}", fmt(v)),
+            Some(v) if self.missing || self.bound() => format!("{LOWER_BOUND_MARK}{}", fmt(v)),
             Some(v) => fmt(v),
         }
     }
@@ -541,21 +615,28 @@ mod props {
             let missing = members.len() - known.len();
             let sum: Total = members.iter().map(|m| Total::of(*m)).sum();
             let max = members.iter().map(|m| Total::of(*m)).fold(Total::default(), Total::max);
+            let busiest = members.iter().map(|m| Total::of(*m)).fold(Total::default(), Total::busiest);
             let fmt = |v: f64| format!("{v:.1} B");
-            for (t, want) in [(sum, known.iter().sum::<f64>()), (max, known.iter().copied().fold(0.0, f64::max))] {
-                match (known.is_empty(), missing) {
+            // The busiest member is a lower bound too when the others could raise it by
+            // BUSIEST_SLACK or more (within 100); a peak (`max`) never is.
+            let top = known.iter().copied().fold(0.0, f64::max);
+            let others = known.iter().sum::<f64>() - top;
+            let raised = (top + others).min(100.0) - top >= BUSIEST_SLACK;
+            for (t, want, bound) in [(sum, known.iter().sum::<f64>(), false), (max, top, false), (busiest, top, raised)] {
+                match (known.is_empty(), missing > 0 || bound) {
                     (true, _) => {
                         prop_assert_eq!(t.value(), None);
                         prop_assert_eq!(t.text(fmt), NONE_TEXT);
                         prop_assert_eq!(t.plain(fmt), NONE_PLAIN);
                         prop_assert_eq!(t.key(), f64::NEG_INFINITY, "rule 48: below every value");
                     }
-                    (false, 0) => {
+                    (false, false) => {
                         prop_assert!(t.complete() && !t.partial());
-                        prop_assert_eq!(t.text(fmt), fmt(want), "every member known: no mark");
+                        prop_assert_eq!(t.text(fmt), fmt(want), "exact: no mark");
                     }
-                    (false, _) => {
+                    (false, true) => {
                         prop_assert!(t.partial());
+                        prop_assert_eq!(t.complete(), missing == 0);
                         prop_assert_eq!(t.text(fmt), format!("{LOWER_BOUND_MARK}{}", fmt(want)));
                     }
                 }
@@ -570,6 +651,113 @@ mod props {
             let true_max = truth.iter().copied().fold(0.0, f64::max);
             prop_assert!(sum.value().unwrap_or(0.0) <= true_sum * (1.0 + 1e-9), "never more than the members justify");
             prop_assert!(max.value().unwrap_or(0.0) <= true_max);
+        }
+    }
+}
+
+/// Rule 50 over the source: the spellings the one wording replaced do not come back. Every string
+/// literal outside the tests is checked; an exception is listed here with its reason, so a new one
+/// is a decision and not an accident.
+#[cfg(test)]
+mod wording {
+    use super::*;
+
+    /// (spelling, why it is banned). A quoted spelling is matched as that whole literal, exactly;
+    /// a bare one anywhere in the code, in any case (inside a longer literal, a `format!`).
+    const BANNED: [(&str, &str); 8] = [
+        ("n/a", "a value slot shows NONE_TEXT, machine output NONE_PLAIN"),
+        ("\"\\u{2014}\"", "write NONE_TEXT, the one constant"),
+        ("\"\u{2014}\"", "write NONE_TEXT, the one constant"),
+        ("(unavailable)", "a value slot shows NONE_TEXT"),
+        ("\"no reading\"", "a value slot shows NONE_TEXT, a caption NONE_CAPTION"),
+        ("\"Unknown\"", "a reading TMOP could not take is NONE_TEXT; only the system's own answer is a word"),
+        ("no sensor", "a value slot shows NONE_TEXT; an empty list of sources says \"none\""),
+        ("not reported", "a value slot shows NONE_TEXT, a caption NONE_CAPTION"),
+    ];
+
+    /// (file, spelling, how many times, why it stays). The count makes an exception cover the
+    /// occurrences it was written for, not every later one in the same file.
+    const ALLOWED: [(&str, &str, usize, &str); 11] = [
+        ("src/metrics/reading.rs", "\"\\u{2014}\"", 1, "the definition of NONE_TEXT"),
+        ("src/metrics/reading.rs", "n/a", 1, "the definition of NONE_PLAIN"),
+        ("src/ui/performance.rs", "n/a", 3, "the Docker panel's host and engine, reworded with #269"),
+        ("src/pro/drivers.rs", "\"Unknown\"", 3, "a service state or start type Windows reports that has no name"),
+        ("src/pro/drivers/linux.rs", "\"Unknown\"", 2, "a unit state systemd reports that has no name"),
+        ("src/pro/drivers/macos.rs", "\"Unknown\"", 1, "launchd does not show the state: the state shown, and the key control.rs matches"),
+        ("src/pro/drivers/control.rs", "\"Unknown\"", 2, "matches the state above"),
+        ("src/pro/connections.rs", "\"Unknown\"", 1, "a TCP state code without a name"),
+        ("src/pro/inventory.rs", "\"Unknown\"", 1, "the firmware type Windows reports as unknown"),
+        ("src/pro/power.rs", "\"Unknown\"", 1, "a boost policy value without a name"),
+        ("src/ui/power_page.rs", "not reported", 2, "the one sentence of a card whose figures this system never gives"),
+    ];
+
+    fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    /// The code of a file without its test module and comments.
+    fn code(text: &str) -> String {
+        let mut out = String::new();
+        let mut lines = text.lines().peekable();
+        while let Some(l) = lines.next() {
+            if l == "#[cfg(test)]" && lines.peek().is_some_and(|n| n.starts_with("mod ")) {
+                break;
+            }
+            if !l.trim_start().starts_with("//") {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn no_banned_spelling_for_no_reading() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        sources(&root.join("src"), &mut files);
+        assert!(files.len() > 100, "the sources were found");
+        let mut found = Vec::new();
+        let mut seen = vec![0; ALLOWED.len()];
+        for f in &files {
+            let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy().replace('\\', "/");
+            let text = code(&std::fs::read_to_string(f).unwrap_or_default());
+            let lower = text.to_lowercase();
+            for (spelling, why) in BANNED {
+                let hits = if spelling.starts_with('"') { text.matches(spelling).count() } else { lower.matches(spelling).count() };
+                if hits == 0 {
+                    continue;
+                }
+                match ALLOWED.iter().position(|(file, s, _, _)| *file == rel && *s == spelling) {
+                    Some(i) => seen[i] = hits,
+                    None => found.push(format!("{rel}: {spelling} ({why})")),
+                }
+            }
+        }
+        assert!(found.is_empty(), "rule 50:\n{}", found.join("\n"));
+        let off: Vec<_> = ALLOWED.iter().zip(&seen).filter(|(a, n)| a.2 != **n).map(|(a, n)| format!("{}: {} found {n} times, listed {}", a.0, a.1, a.2)).collect();
+        assert!(off.is_empty(), "rule 50: an exception covers exactly the occurrences listed (remove one no longer needed, never raise a count to pass): {off:#?}");
+    }
+
+    /// Every format the UI, `--dump` and a CSV cell use for no reading, and the caption.
+    #[test]
+    fn the_formats_of_no_reading() {
+        let none = Reading::<f32>::measured(None);
+        assert_eq!((none.text(pct0), none.plain(pct0), none.cell(pct0)), (NONE_TEXT.to_string(), NONE_PLAIN.to_string(), String::new()));
+        assert_eq!(none.text_unit(pct0, "%"), (NONE_TEXT.to_string(), String::new()));
+        let t = Total::default();
+        assert_eq!((t.text(|v| v.to_string()), t.words(|v| v.to_string()), t.plain(|v| v.to_string())), (NONE_TEXT.to_string(), NONE_TEXT.to_string(), NONE_PLAIN.to_string()));
+        for s in [NONE_TEXT, NONE_PLAIN, NONE_CAPTION] {
+            for bad in ["N/A", "no sensor", "not reported", "unavailable", "0"] {
+                assert!(!s.contains(bad), "{s}");
+            }
         }
     }
 }

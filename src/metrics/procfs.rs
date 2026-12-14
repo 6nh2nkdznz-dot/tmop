@@ -51,7 +51,7 @@ pub fn parse_meminfo(text: &str) -> Option<MemorySample> {
     Some(MemorySample {
         total,
         available,
-        used_pct: if total > 0 { ((total - available) as f64 / total as f64 * 100.0) as f32 } else { 0.0 },
+        used_pct: (total > 0).then(|| ((total - available) as f64 / total as f64 * 100.0) as f32),
         commit_used: get("Committed_AS"),
         commit_limit: get("CommitLimit"),
         cached: cached + buffers + get("SReclaimable").unwrap_or(0),
@@ -320,7 +320,7 @@ pub fn fold_thermal(chips: &[HwmonChip], zones: Vec<(String, f32)>) -> ThermalSa
     }
     let mut names: Vec<&str> = chips.iter().filter(|c| !c.temps.is_empty()).map(|c| c.name.as_str()).collect();
     names.dedup();
-    let hw = if names.is_empty() { "no sensors".to_string() } else { names.join(", ") };
+    let hw = if names.is_empty() { "none".to_string() } else { names.join(", ") };
     t.sources = format!("hwmon: {hw} \u{b7} thermal zones: {}", if zone_count == 0 { "none".to_string() } else { zone_count.to_string() });
     t
 }
@@ -624,7 +624,7 @@ HugePages_Total:       0
         assert_eq!(m.cached, (3570440 + 101236 + 211848) * 1024);
         assert_eq!((m.swap_total, m.swap_used), (Some(4194304 * 1024), Some(100000 * 1024)));
         assert_eq!((m.commit_used, m.commit_limit), (Some(3866784 * 1024), Some(12346092 * 1024)));
-        assert!((m.used_pct - 17.12).abs() < 0.01, "{}", m.used_pct);
+        assert!(m.used_pct.is_some_and(|u| (u - 17.12).abs() < 0.01), "{:?}", m.used_pct);
         // Pre-3.14 kernel: no MemAvailable, no swap lines.
         let m = parse_meminfo("MemTotal: 1000 kB\nMemFree: 200 kB\nBuffers: 100 kB\nCached: 300 kB\n").unwrap();
         assert_eq!(m.available, 600 * 1024);
@@ -794,7 +794,7 @@ HugePages_Total:       0
         assert!(t.zones.is_empty());
         let t = fold_thermal(&[], vec![]);
         assert_eq!((t.max_c(), t.cpu), (None, None));
-        assert_eq!(t.sources, "hwmon: no sensors \u{b7} thermal zones: none");
+        assert_eq!(t.sources, "hwmon: none \u{b7} thermal zones: none");
     }
 
     #[test]

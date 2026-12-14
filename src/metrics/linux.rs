@@ -227,7 +227,7 @@ impl Collector {
     pub fn collect(&mut self) -> (Snapshot, Vec<ProcessRow>) {
         self.seq += 1;
         let mut snap = Snapshot { seq: self.seq, ..Default::default() };
-        snap.uptime = read("/proc/uptime").and_then(|u| procfs::parse_uptime(&u)).unwrap_or_default();
+        snap.uptime = read("/proc/uptime").and_then(|u| procfs::parse_uptime(&u));
         self.cpu(&mut snap);
         self.cpu_power(&mut snap);
         match read("/proc/meminfo").and_then(|m| procfs::parse_meminfo(&m)) {
@@ -250,7 +250,7 @@ impl Collector {
         // A GPU whose temperatures are the last reading of its sleepy hwmon chip (#243, rule 44).
         for (a, dev) in snap.gpu.adapters.iter_mut().zip(&card_devs) {
             if a.read == GpuRead::Now && dev.as_ref().is_some_and(|d| held.contains(d)) && !a.temps.is_empty() {
-                a.read = GpuRead::Held;
+                a.read = GpuRead::HeldTemps;
             }
         }
         snap.thermal = thermal_fold(&chips);
@@ -264,8 +264,8 @@ impl Collector {
         }
         snap.thermal.sources.push_str(&format!(" \u{b7} {}", gpu_sources(&snap.gpu.adapters)));
         snap.handle_count = read("/proc/sys/fs/file-nr").and_then(|f| procfs::parse_file_nr(&f));
-        snap.thread_count = read("/proc/loadavg").and_then(|l| procfs::parse_loadavg_threads(&l)).unwrap_or(0);
-        snap.process_count = fs::read_dir("/proc").map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit())).count()).unwrap_or(0);
+        snap.thread_count = read("/proc/loadavg").and_then(|l| procfs::parse_loadavg_threads(&l));
+        snap.process_count = fs::read_dir("/proc").map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit())).count()).ok();
         // The GPU column: Intel and amdgpu clients (NVML gives no per-process figure here).
         let rows = match self.procs.collect(snap.cpu.logical_count.max(1), Some(&drm.by_pid)) {
             Ok((rows, _)) => rows,
@@ -659,7 +659,7 @@ mod tests {
         assert!(nvme_stand_in(&cpu, std::slice::from_ref(&h)).is_empty());
         let zone = procfs::fold_thermal(&[], vec![("acpitz".into(), 30.0)]);
         assert!(nvme_stand_in(&zone, std::slice::from_ref(&h)).is_empty());
-        let gpu = super::super::ThermalSample { gpu: vec![super::super::GpuThermal { label: "GPU".into(), kind: super::super::GpuTempKind::Gpu, c: 40.0, source: "x" }], ..Default::default() };
+        let gpu = super::super::ThermalSample { gpu: vec![super::super::GpuThermal { label: "GPU".into(), kind: super::super::GpuTempKind::Gpu, c: 40.0, source: "x", held: false }], ..Default::default() };
         assert!(nvme_stand_in(&gpu, std::slice::from_ref(&h)).is_empty());
         let _ = fs::remove_dir_all(&root);
     }

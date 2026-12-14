@@ -54,6 +54,9 @@ const POWER_HOT: f32 = 15.0;
 /// Width of the "Columns" button at the right end of the filter tabs.
 const COLUMNS_W: f32 = 140.0;
 /// The filter tabs; the fourth holds the OS's own processes ("Windows", else "System").
+/// What the Processes page and the Summary's app list say before the first sample has a process list.
+pub(super) const FIRST_LIST: &str = "Reading the processes\u{2026}";
+
 const VIEWS: [&str; 6] = ["All", "Apps", "Background", process::os_group(), "Services", "Suspended"];
 
 /// Column display order; the first entries are the ones shown by default.
@@ -168,7 +171,7 @@ struct Agg {
     write: Total,
     /// Network send + receive.
     net: Total,
-    /// GPU use (%): the busiest member's, as one engine's share is not added to another's.
+    /// GPU use (%): the busiest member's, a lower bound when several used the GPU (rule 47).
     gpu: Total,
     /// Estimated watts (#226).
     power: Total,
@@ -190,7 +193,7 @@ impl Agg {
 
     /// Both together: the sums, and the busiest member's GPU use.
     fn add(self, b: Self) -> Self {
-        Self { cpu: self.cpu.sum(b.cpu), mem: self.mem.sum(b.mem), read: self.read.sum(b.read), write: self.write.sum(b.write), net: self.net.sum(b.net), gpu: self.gpu.max(b.gpu), power: self.power.sum(b.power) }
+        Self { cpu: self.cpu.sum(b.cpu), mem: self.mem.sum(b.mem), read: self.read.sum(b.read), write: self.write.sum(b.write), net: self.net.sum(b.net), gpu: self.gpu.busiest(b.gpu), power: self.power.sum(b.power) }
     }
 
     /// Read plus write.
@@ -613,6 +616,9 @@ fn build_model(rows: &[ProcessRow], k: &ModelKey) -> Model {
     let tctx = TreeCtx { rows, children: &groups.children, expanded: &k.expanded, show_all: &k.show_all, live: live_n };
     match view {
         _ if tree_view => built.entries = tree_entries(&tree_rows, filtering),
+        // No process list yet (the placeholder before the first sample): no "Apps \u{b7} 0" headers,
+        // the empty table says the processes are being read (#243, rule 51).
+        0 if rows.is_empty() => {}
         0 => {
             built.entries.push(Entry::Group("Apps", live_apps));
             for i in &groups.apps {
@@ -845,7 +851,6 @@ fn cpu_strip_value(snap: &crate::metrics::Snapshot) -> (String, String) {
 fn history_strip(p: &egui::Painter, rect: Rect, fd: &FrameData<'_>, pal: &Palette, iv: Option<Duration>) {
     let tiles = kit::tile_strip(p, rect, pal, 4);
     let h = fd.hist;
-    let used = fd.snap.memory.total.saturating_sub(fd.snap.memory.available) as f64;
     let cpu = tail(&h.cpu, SPARK_LEN);
     let mem = tail(&h.memory_bytes, SPARK_LEN);
     let disk = sum_tail(&h.disk_read, &h.disk_write, SPARK_LEN);
@@ -857,7 +862,8 @@ fn history_strip(p: &egui::Painter, rect: Rect, fd: &FrameData<'_>, pal: &Palett
     let net_rate = fd.snap.network.total().text(format_rate);
     let spaced = |u: &str| if u.is_empty() { String::new() } else { format!(" {u}") };
     let (first, first_unit) = cpu_strip_value(fd.snap);
-    let second = format!("{:.1}", used / (1u64 << 30) as f64);
+    // No memory reading (the placeholder, a failed read): a dash and no unit (#243, rule 51).
+    let (second, second_unit) = fd.snap.memory.in_use().text_unit(|u| format!("{:.1}", u as f64 / (1u64 << 30) as f64), " GB");
     let (disk_v, disk_u) = split_unit(&disk_rate);
     let (net_v, net_u) = split_unit(&net_rate);
     let n = SPARK_LEN;
@@ -870,7 +876,7 @@ fn history_strip(p: &egui::Painter, rect: Rect, fd: &FrameData<'_>, pal: &Palett
     };
     let cells = [
         StripTile { label: "CPU", value: &first, unit: first_unit, lines: vec![(&cpu, fd.metric("cpu"), (0.0, 100.0))], net: false },
-        StripTile { label: "Memory", value: &second, unit: " GB".into(), lines: vec![(&mem, fd.metric("memory"), auto_range(&mem, fd.snap.memory.total as f32 * 0.02))], net: false },
+        StripTile { label: "Memory", value: &second, unit: second_unit, lines: vec![(&mem, fd.metric("memory"), auto_range(&mem, fd.snap.memory.total as f32 * 0.02))], net: false },
         StripTile { label: "Disk", value: disk_v, unit: spaced(disk_u), lines: vec![(&disk, fd.metric("disk"), (0.0, disk.max().max(1024.0 * 1024.0)))], net: false },
         StripTile { label: "Network", value: net_v, unit: spaced(net_u), lines: vec![(&rx, fd.metric("network"), (0.0, net_hi)), (&tx, fd.metric("network"), (0.0, net_hi))], net: true },
     ];
@@ -1014,7 +1020,10 @@ impl App {
 
         // ---- header
         let title_area = ui.max_rect();
-        let subtitle = format!("  {} \u{b7} {} apps \u{b7} {} processes \u{b7} sorted by {}", if iv.is_some() { format!("live \u{b7} {}", interval_text(iv)) } else { "paused".to_string() }, all.apps.iter().filter(live).count(), live_apps + live_bg, col.title());
+        // The placeholder before the first sample has no process list yet: it says so, never
+        // "0 apps \u{b7} 0 processes" (#243, rule 51).
+        let heading = if fd.snap.seq == 0 { FIRST_LIST.to_string() } else { format!("{} apps \u{b7} {} processes", all.apps.iter().filter(live).count(), live_apps + live_bg) };
+        let subtitle = format!("  {} \u{b7} {heading} \u{b7} sorted by {}", if iv.is_some() { format!("live \u{b7} {}", interval_text(iv)) } else { "paused".to_string() }, col.title());
         let body = self.page_title(ui, &pal, "Processes", &subtitle);
         let st = theme::status(&pal);
         {
@@ -1079,7 +1088,7 @@ impl App {
             history_strip(ui.painter(), strip, fd, &pal, iv);
         }
         let tabs_rect = Rect::from_min_size(pos2(area.left(), strip.bottom() + if strip_h > 0.0 { 14.0 } else { 0.0 }), vec2(area.width(), 36.0));
-        let tab_items: Vec<(&str, Option<usize>)> = VIEWS.iter().zip(counts).map(|(l, c)| (*l, c)).collect();
+        let tab_items: Vec<(&str, Option<usize>)> = VIEWS.iter().zip(counts).map(|(l, c)| (*l, c.filter(|_| fd.snap.seq > 0))).collect();
         // The tabs stop short of the Columns button; the hairline carries on under it.
         let tabs_only = Rect::from_min_max(tabs_rect.min, pos2(tabs_rect.right() - COLUMNS_W - 8.0, tabs_rect.bottom()));
         ui.painter().line_segment([pos2(tabs_only.right(), tabs_rect.bottom() - 0.5), pos2(tabs_rect.right(), tabs_rect.bottom() - 0.5)], Stroke::new(1.0_f32, pal.sidebar_rule));
@@ -1415,7 +1424,7 @@ impl App {
             });
         });
         if built.entries.is_empty() {
-            kit::empty_state(&p, table_rect.shrink2(vec2(0.0, 40.0)), &pal, "No matching processes");
+            kit::empty_state(&p, table_rect.shrink2(vec2(0.0, 40.0)), &pal, if fd.snap.seq == 0 { FIRST_LIST } else { "No matching processes" });
         }
         p.rect_stroke(table_rect, 8.0, Stroke::new(1.0_f32, pal.grid), egui::StrokeKind::Outside);
         if let Some(export) = reorder.csv_request() {
@@ -1645,8 +1654,8 @@ impl App {
                 let res_h = 156.0;
                 let shown_conns = conns.len().min(6);
                 let net_h = 18.0 + 22.0 + 30.0 + shown_conns.max(1) as f32 * 34.0 + 16.0;
-                let path_text = r.path.clone().unwrap_or_else(|| if r.pid <= 4 { "\u{2014}".into() } else { "Access denied".into() });
-                let cmd_text = r.command_line.clone().unwrap_or_else(|| if r.pid <= 4 { "\u{2014}".into() } else { "Access denied".into() });
+                let path_text = r.path.clone().unwrap_or_else(|| if r.pid <= 4 { NONE_TEXT.into() } else { "Access denied".into() });
+                let cmd_text = r.command_line.clone().unwrap_or_else(|| if r.pid <= 4 { NONE_TEXT.into() } else { "Access denied".into() });
                 let code_h = |t: &str| 20.0 + (p.layout(t.to_string(), theme::mono(12.0), pal.text_code(), (aside_w - 44.0 - 52.0).max(20.0)).size().y + 20.0).clamp(40.0, 150.0);
                 let (path_h, cmd_h) = (code_h(&path_text), code_h(&cmd_text));
                 let kv_h = facts.len() as f32 * 28.0;
@@ -1766,7 +1775,7 @@ impl App {
 
     /// Rows of "About this process": label, text, mono, colour.
     fn facts(&self, r: &ProcessRow, group: &str, group_n: usize, parent: Option<&str>, logical: usize, st: &theme::Status) -> Vec<(&'static str, String, bool, Option<Color32>)> {
-        let dash = || "\u{2014}".to_string();
+        let dash = || NONE_TEXT.to_string();
         let started = started_text(r.create_time, SystemTime::now());
         let kind = if r.has_window { "App" } else { "Background" };
         let ty = match r.user.as_deref() {
@@ -1949,7 +1958,7 @@ fn ago_text(secs: u64) -> String {
 
 /// "Today 09:14 \u{b7} 5 h 02 m ago" from a creation FILETIME (a dash when unknown).
 fn started_text(create_time: i64, now: SystemTime) -> String {
-    let dash = || "\u{2014}".to_string();
+    let dash = || NONE_TEXT.to_string();
     let Some(ticks) = create_time.checked_sub(FILETIME_UNIX).filter(|t| *t > 0) else { return dash() };
     let Some(started) = UNIX_EPOCH.checked_add(Duration::from_nanos((ticks as u64).saturating_mul(100))) else { return dash() };
     let stamp = crate::pro::diskspace::local_stamp(started);
@@ -2902,6 +2911,19 @@ mod tests {
         assert_eq!(flat.bg, vec![1, 2, 0]);
     }
 
+    /// Network per process (#243): on Windows the column is offered whether or not TMOP runs
+    /// elevated, so a chosen column is never hidden; without elevation every cell is "—" and the
+    /// header's hover says why once. Where the system has no per-process network it is not offered.
+    #[test]
+    fn the_network_column_stays_and_says_why() {
+        assert!(column_offered(Column::Network, &crate::platform::Caps::WINDOWS.proc, false));
+        assert!(!column_offered(Column::Network, &crate::platform::Caps::LINUX.proc, false));
+        assert_eq!(process::netio::State::NeedsAdmin.reason().as_deref(), Some("Network use per process needs TMOP running as administrator"));
+        let r = row(10, 1, 5, "app.exe");
+        let cx = CellCtx { max_mem: 1.0, max_io: 1.0, selected: false, depth: 0, kids: 0, open: false, size: 1, agg: None, logical: 4, per_core: false, trend: None, clock: None, mem_color: Color32::TRANSPARENT, st: theme::status(&theme::DARK), net_off: true, tree: false, dim: false, mark: None, exited: false };
+        assert_eq!(cell_text(&r, Column::Network, &cx), NONE_TEXT);
+    }
+
     /// "Power (est.)" (#226): offered only once the CPU package power was read, off by default, its
     /// group rows add up their members, a missing reading is a dash (never 0), and the CSV follows.
     #[test]
@@ -3637,6 +3659,29 @@ mod props {
             for w in a[..known].windows(2) {
                 let (x, y) = (key(w[0]), key(w[1]));
                 prop_assert!(if desc { x >= y } else { x <= y }, "{} then {}", x, y);
+            }
+        }
+
+        /// Rule 47 for GPU use: a group row (Processes) and an app (Summary, "What is my PC
+        /// doing?") give the same figure: the busiest member's, a lower bound when one has no
+        /// reading or the others together used enough to raise it (`BUSIEST_SLACK`), never for
+        /// traces (a Chromium app's renderers beside its GPU process).
+        #[test]
+        fn a_group_gpu_figure_is_the_same_everywhere(gpus in proptest::collection::vec(prop_oneof![1 => Just(None), 2 => Just(Some(0.0f32)), 2 => (0.0..0.02f32).prop_map(Some), 3 => (0.0..100.0f32).prop_map(Some)], 1..8)) {
+            let rows: Vec<ProcessRow> = gpus.iter().enumerate().map(|(i, g)| ProcessRow { pid: 100 + i as u32, parent_pid: if i == 0 { 1 } else { 100 }, name: "app.exe".into(), gpu_pct: *g, cpu_pct: Some(1.0), ..Default::default() }).collect();
+            let row = rows.iter().map(Agg::own).fold(Agg::default(), Agg::add).gpu;
+            let groups = crate::ui::health::app_groups(&rows, true);
+            prop_assert_eq!(groups.len(), 1);
+            let app = groups[0].gpu;
+            prop_assert_eq!(row.value(), app.value());
+            prop_assert_eq!(row.partial(), app.partial());
+            let known: Vec<f32> = gpus.iter().flatten().copied().collect();
+            let top = known.iter().map(|g| *g as f64).fold(0.0, f64::max);
+            let others = known.iter().map(|g| *g as f64).sum::<f64>() - top;
+            let raised = (top + others).min(100.0) - top >= crate::metrics::reading::BUSIEST_SLACK;
+            if let Some(v) = row.value() {
+                prop_assert_eq!(v as f32, known.iter().copied().fold(0.0, f32::max), "the busiest member's");
+                prop_assert_eq!(row.partial(), raised || known.len() < gpus.len());
             }
         }
 

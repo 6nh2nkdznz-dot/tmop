@@ -183,7 +183,7 @@ pub fn app_groups(rows: &[ProcessRow], show_self: bool) -> Vec<AppGroup> {
         e.cpu = e.cpu.sum(Total::of_reading(r.cpu()));
         e.memory = e.memory.sum(Total::of_reading(r.memory()));
         e.io_bps = e.io_bps.sum(Total::of_reading(r.disk()));
-        e.gpu = e.gpu.max(Total::of_reading(r.gpu()));
+        e.gpu = e.gpu.busiest(Total::of_reading(r.gpu()));
         e.has_window |= r.has_window;
         if e.icon.is_none() && r.path.is_some() {
             e.icon = Some(i);
@@ -313,8 +313,9 @@ pub fn busiest_app(rows: &[ProcessRow]) -> Option<(String, Total)> {
 
 /// The headline and closing sentence of a good verdict, which speaks only of the readings it has
 /// (#243, rule 41): with CPU and disk "Everything looks good."; without one of them the resources
-/// it did judge, and which has no reading. Memory is always read. (The GPU only marks its card and
-/// is never part of the verdict.)
+/// it did judge, and which has no reading. Memory is read every sample, so it has no reading only
+/// in the placeholder before the first sample or when its read failed (rule 51). (The GPU only
+/// marks its card and is never part of the verdict.)
 ///
 /// `first`: the placeholder or the first sample, which cannot have a CPU share or a disk rate yet.
 /// A reading missing there is not yet measured, not unmeasurable: the headline says the first
@@ -322,21 +323,31 @@ pub fn busiest_app(rows: &[ProcessRow]) -> Option<(String, Total)> {
 /// to "Everything looks good." with the second at every start.
 ///
 /// Returns the headline, the part of it to highlight and the closing sentence.
-pub fn good_verdict(cpu: bool, disk: bool, first: bool) -> (String, &'static str, &'static str) {
-    if first && !(cpu && disk) {
-        let note = match (cpu, disk) {
-            (true, _) => "The disk is measured from the next sample on.",
-            (false, true) => "The CPU is measured from the next sample on.",
-            (false, false) => "The CPU and the disk are measured from the next sample on.",
-        };
+pub fn good_verdict(memory: bool, cpu: bool, disk: bool, first: bool) -> (String, &'static str, String) {
+    let parts = [("Memory", "the memory", memory), ("CPU", "the CPU", cpu), ("disk", "the disk", disk)];
+    let missing: Vec<&str> = parts.iter().filter(|p| !p.2).map(|p| p.1).collect();
+    let (one, many) = if first { ("is measured from the next sample on.", "are measured from the next sample on.") } else { ("has no reading.", "have no reading.") };
+    let note = match missing.as_slice() {
+        [] => "No resource is under pressure.".to_string(),
+        [m] => upper_first(&format!("{m} {one}")),
+        [rest @ .., last] => upper_first(&format!("{} and {last} {many}", rest.join(", "))),
+    };
+    if first && !missing.is_empty() {
         return ("Taking the first readings.".into(), "", note);
     }
-    match (cpu, disk) {
-        (true, true) => ("Everything looks good.".into(), "good", "No resource is under pressure."),
-        (true, false) => ("Memory and CPU look good.".into(), "good", "The disk has no reading."),
-        (false, true) => ("Memory and disk look good.".into(), "good", "The CPU has no reading."),
-        (false, false) => ("Memory looks good.".into(), "good", "The CPU and the disk have no reading."),
-    }
+    let good: Vec<&str> = parts.iter().filter(|p| p.2).map(|p| p.0).collect();
+    let headline = match good.as_slice() {
+        [] => return ("Nothing could be read.".into(), "", note),
+        [_, _, _, ..] => "Everything looks good.".to_string(),
+        [g] => format!("{g} looks good."),
+        [a, b] => upper_first(&format!("{a} and {b} look good.")),
+    };
+    (headline, "good", note)
+}
+
+fn upper_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 fn lasted(since: Option<Instant>) -> String {
@@ -356,28 +367,29 @@ pub fn health(snap: &Snapshot, rows: &[ProcessRow], since: Option<Instant>, last
 
 /// [`health`] with the busiest app (name, CPU %) given by the caller, e.g. smoothed over several samples.
 pub fn health_with(snap: &Snapshot, busiest: Option<(String, Total)>, since: Option<Instant>, lasting: Lasting) -> Health {
-    let mem = snap.memory.used_pct;
+    // No memory reading (the placeholder, a failed read) says nothing about the memory (rule 51).
+    let mem = snap.memory.used().value();
     // A sample without a CPU share or disk reading says nothing about the CPU or the disk (#243):
     // neither is under pressure, and a good verdict says what it covers (rule 41).
     let cpu_level = snap.cpu.total().value().map_or(Level::Good, |c| settled(level_of(c, CPU_LEVELS), lasting.cpu));
     let disk_level = snap.disk.active().value().map_or(Level::Good, |d| settled(level_of(d, DISK_LEVELS), lasting.disk));
     let cpu = snap.cpu.total().text(pct0);
     let disk = snap.disk.active().text(pct0);
-    let levels = [(level_of(mem, MEMORY_LEVELS), 0), (cpu_level, 1), (disk_level, 2)];
+    let levels = [(mem.map_or(Level::Good, |m| level_of(m, MEMORY_LEVELS)), 0), (cpu_level, 1), (disk_level, 2)];
     // The worst resource decides; on a tie memory beats CPU beats disk.
     let (level, which) = levels.iter().rev().fold((Level::Good, 0), |best, &(l, i)| if l >= best.0 && l != Level::Good { (l, i) } else { best });
     // "at least" where some of its processes have no reading (rule 47).
     let busy = busiest.as_ref().map(|(n, c)| format!("{n} is the busiest app right now ({} CPU).", c.words(|v| format!("{v:.0}%"))));
     let (headline, emphasis, detail) = match (level, which) {
         (Level::Good, _) => {
-            let (headline, emphasis, note) = good_verdict(snap.cpu.total().value().is_some(), snap.disk.active().value().is_some(), snap.seq <= 1);
+            let (headline, emphasis, note) = good_verdict(snap.memory.used().value().is_some(), snap.cpu.total().value().is_some(), snap.disk.active().value().is_some(), snap.seq <= 1);
             (headline, emphasis, format!("{} {note}", busy.unwrap_or_default()).trim().to_string())
         }
-        (Level::Elevated, 0) => ("Memory is getting full.".into(), "getting full", format!("{mem:.0}% of memory is in use. {}", busy.unwrap_or_default()).trim().to_string()),
+        (Level::Elevated, 0) => ("Memory is getting full.".into(), "getting full", format!("{} of memory is in use. {}", snap.memory.used().text(pct0), busy.unwrap_or_default()).trim().to_string()),
         (Level::Critical, 0) => (
             "Memory is almost full.".into(),
             "almost full",
-            format!("{mem:.0}% of memory is in use, so {} moves data to disk to free some, which makes apps feel slow.{}", crate::platform::os_subject(), lasted(since)),
+            format!("{} of memory is in use, so {} moves data to disk to free some, which makes apps feel slow.{}", snap.memory.used().text(pct0), crate::platform::os_subject(), lasted(since)),
         ),
         (Level::Elevated, 1) => ("CPU is busy.".into(), "busy", format!("The processor is at {cpu}. {}", busy.unwrap_or_default()).trim().to_string()),
         (Level::Critical, 1) => ("CPU is under heavy load.".into(), "under heavy load", format!("The processor is at {cpu}. {}{}", busy.unwrap_or_default(), lasted(since)).trim().to_string()),
@@ -411,7 +423,7 @@ mod tests {
     fn snap(mem: f32, cpu: f32, disk: f32) -> Snapshot {
         // A sample after the first: one taken after start could have every reading.
         let mut s = Snapshot { seq: 5, ..Default::default() };
-        s.memory.used_pct = mem;
+        s.memory.used_pct = Some(mem);
         s.cpu.total_pct = Some(cpu);
         s.disk.active_pct = Some(disk);
         s
@@ -598,9 +610,22 @@ mod tests {
         s.cpu.total_pct = None;
         assert_eq!(health(&s, &[], None, LONG).headline, "Memory and disk look good.");
         // Memory still decides when it is under pressure.
-        s.memory.used_pct = 95.0;
+        s.memory.used_pct = Some(95.0);
         s.disk.active_pct = None;
         assert_eq!(health(&s, &[], None, LONG).headline, "Memory is almost full.");
+        // No memory reading (a failed read, rule 51): nothing is said of the memory either.
+        let mut s = snap(40.0, 20.0, 5.0);
+        s.memory.used_pct = None;
+        let h = health(&s, &[], None, LONG);
+        assert_eq!((h.level, h.headline.as_str(), h.detail.as_str()), (Level::Good, "CPU and disk look good.", "The memory has no reading."));
+        s.disk.active_pct = None;
+        assert_eq!(health(&s, &[], None, LONG).detail, "The memory and the disk have no reading.");
+        s.cpu.total_pct = None;
+        let h = health(&s, &[], None, LONG);
+        assert_eq!((h.headline.as_str(), h.detail.as_str()), ("Nothing could be read.", "The memory, the CPU and the disk have no reading."));
+        // The placeholder: nothing read yet.
+        let h = health(&crate::metrics::Snapshot::default(), &[], None, LONG);
+        assert_eq!((h.headline.as_str(), h.detail.as_str()), ("Taking the first readings.", "The memory, the CPU and the disk are measured from the next sample on."));
         // A missing disk reading inside a critical stretch neither ends nor restarts it.
         let t0 = Instant::now();
         let mut t = Tracker::default();
@@ -632,10 +657,10 @@ mod tests {
         // A first sample with every reading, or memory under pressure, gives the verdict at once.
         s.cpu.total_pct = Some(20.0);
         assert_eq!(health(&s, &[], None, LONG).headline, "Everything looks good.");
-        (s.cpu.total_pct, s.memory.used_pct) = (None, 95.0);
+        (s.cpu.total_pct, s.memory.used_pct) = (None, Some(95.0));
         assert_eq!(health(&s, &[], None, LONG).headline, "Memory is almost full.");
         // From the second sample on a missing reading cannot be measured: rule 41's wording.
-        (s.seq, s.memory.used_pct) = (2, 40.0);
+        (s.seq, s.memory.used_pct) = (2, Some(40.0));
         assert_eq!(health(&s, &[], None, LONG).headline, "Memory and disk look good.");
     }
 

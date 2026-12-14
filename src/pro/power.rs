@@ -222,8 +222,8 @@ pub fn read() -> Result<PowerInfo, String> {
             if ok_ac || ok_dc {
                 info.policy.push(PolicyRow {
                     name,
-                    ac: if ok_ac { describe(kind, ac) } else { "\u{2014}".into() },
-                    dc: if ok_dc { describe(kind, dc) } else { "\u{2014}".into() },
+                    ac: if ok_ac { describe(kind, ac) } else { crate::metrics::reading::NONE_TEXT.into() },
+                    dc: if ok_dc { describe(kind, dc) } else { crate::metrics::reading::NONE_TEXT.into() },
                 });
             }
         }

@@ -325,10 +325,15 @@ impl Enumerator {
             let upid = pid as u32;
             let all = pidinfo::<libc::proc_taskallinfo>(pid, libc::PROC_PIDTASKALLINFO);
             let kp = if all.is_none() { kinfo(pid) } else { None };
+            // The priority (nice) and start time come from the task info, else from `kinfo`, which
+            // needs no rights. Neither means the process ended between the calls: it is left out
+            // like one gone since the listing, never shown with a made-up priority 0 and no start
+            // time (#243, rule 46). (The session is not a macOS figure: its column and detail row
+            // are hidden there, `caps().session`.)
             let (start, nice) = match (&all, &kp) {
                 (Some(a), _) => ((a.pbsd.pbi_start_tvsec, a.pbsd.pbi_start_tvusec), a.pbsd.pbi_nice),
                 (None, Some(k)) => (k.start, k.nice),
-                (None, None) => ((0, 0), 0),
+                (None, None) => continue,
             };
             let create_time = if start.0 > 0 { filetime(start.0, start.1) } else { 0 };
             let ri = all.as_ref().and_then(|_| rusage(pid));
