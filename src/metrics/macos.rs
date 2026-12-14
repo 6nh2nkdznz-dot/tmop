@@ -488,8 +488,8 @@ impl Collector {
             snap.process_count = l.task_count.max(0) as usize;
             snap.thread_count = l.thread_count.max(0) as usize;
         }
-        // No per-process GPU source, so the GPU column stays 0.
-        let rows = match self.procs.collect(snap.cpu.logical_count.max(1), &HashMap::new()) {
+        // No per-process GPU source: no reading for any process (#243), and no GPU column.
+        let rows = match self.procs.collect(snap.cpu.logical_count.max(1), None) {
             Ok((rows, _)) => rows,
             Err(e) => {
                 snap.errors.push(e);
@@ -652,7 +652,8 @@ impl Collector {
                 stats.push(AccelStats { utilization: p.dict_i64(&k.utilization), vram_used: p.dict_i64(&k.vram), system_used: p.dict_i64(&k.system_mem) });
             }
         });
-        snap.gpu = fold_accel(&stats);
+        // Apple Silicon has unified memory; an Intel Mac a discrete or integrated GPU (#243).
+        snap.gpu = fold_accel(&stats, cfg!(target_arch = "aarch64"));
     }
 
     /// Task and thread counts of the default processor set (what `top` shows).

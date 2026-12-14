@@ -283,7 +283,12 @@ impl App {
             }
             (None, None) => vec!["Flight recorder".to_string()],
         };
-        let mut legend: Vec<(&str, Swatch)> = vec![("CPU", Swatch::Line(fd.metric("cpu"))), ("Memory", Swatch::Line(fd.metric("memory"))), ("Disk", Swatch::Line(fd.metric("disk"))), ("GPU", Swatch::Line(fd.metric("gpu")))];
+        let mut legend: Vec<(&str, Swatch)> = vec![("CPU", Swatch::Line(fd.metric("cpu"))), ("Memory", Swatch::Line(fd.metric("memory"))), ("Disk", Swatch::Line(fd.metric("disk")))];
+        // No GPU in the legend of a recording without a single GPU reading (#243, rule 42).
+        let any_gpu = records.iter().any(|r| r.gpu_reading().value().is_some());
+        if any_gpu {
+            legend.push(("GPU", Swatch::Line(fd.metric("gpu"))));
+        }
         if !playing {
             legend.push(("Process event", Swatch::Tick(st.warn)));
         }
@@ -338,7 +343,7 @@ impl App {
                 }
                 s
             };
-            let (cpu, mem, disk, gpu) = (series(&|r| r.cpu_reading().graph()), series(&|r| r.mem_pct), series(&|r| r.disk_reading().graph()), series(&|r| r.gpu));
+            let (cpu, mem, disk, gpu) = (series(&|r| r.cpu_reading().graph()), series(&|r| r.mem_pct), series(&|r| r.disk_reading().graph()), series(&|r| r.gpu_reading().graph()));
             let smooth = self.settings.graphs.smooth_curves;
             // TODO(#242): the records are placed one step apart. The ring and the recorded files
             // keep a wall-clock time to the second only, so samples taken faster than once a second
@@ -382,7 +387,10 @@ impl App {
             }
             let r = records[hovered.map(|h| h.1).unwrap_or(n - 1)];
             let top = r.top.split('|').next().unwrap_or("");
-            let mut text = format!("{} \u{b7} CPU {} \u{b7} RAM {:.0}% \u{b7} Disk {} \u{b7} GPU {:.0}%", clock_of(&r.time), r.cpu_reading().text(pct0), r.mem_pct, r.disk_reading().text(pct0), r.gpu);
+            let mut text = format!("{} \u{b7} CPU {} \u{b7} RAM {:.0}% \u{b7} Disk {}", clock_of(&r.time), r.cpu_reading().text(pct0), r.mem_pct, r.disk_reading().text(pct0));
+            if any_gpu {
+                text.push_str(&format!(" \u{b7} GPU {}", r.gpu_reading().text(pct0)));
+            }
             if !top.is_empty() {
                 text.push_str(&format!(" \u{b7} {top}"));
             }

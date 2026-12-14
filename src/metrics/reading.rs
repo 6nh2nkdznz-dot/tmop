@@ -26,11 +26,13 @@
 //!     a graph, which never draws it (rule 26).
 //! 34. A reading with a value shows that value: the text is the format of it, the graph value is
 //!     the value.
-//! 35. An estimate always carries [`ESTIMATE_MARK`] in text; a measurement never does.
+//! 35. An estimate is always marked with [`ESTIMATE_MARK`], by its label or right after its value;
+//!     a measurement never is.
 //! 36. A CSV cell reads back as written: no reading stays none, a value comes back within the
 //!     rounding of its format; a Flight Recorder row keeps whether each CPU share, the current
-//!     clock and each disk and network figure was there, and rows written before #243 (always a
-//!     number) still load, a clock of 0 in them as no reading (no running CPU reads 0 MHz).
+//!     clock, each disk and network figure and the GPU utilisation was there, and rows written
+//!     before #243 (always a number) still load, a clock of 0 in them as no reading (no running
+//!     CPU reads 0 MHz); a GPU of 0 in them stays 0 (it cannot be told from an idle GPU).
 //! 37. An alert takes no input from no reading: such samples alone never fire or re-arm it, and
 //!     leaving up to [`crate::alerts::MAX_MISSING`] of them in a row out of any sequence changes
 //!     none of its events. More in a row break a stretch above the limit, so an alert fires only
@@ -55,8 +57,33 @@
 //!     reading is missing. Before the second sample a missing CPU or disk reading is not yet
 //!     measured: the headline says the first readings are being taken. Checked in
 //!     [`crate::ui::health`].
-
-use std::fmt;
+//! 42. A GPU figure the system does not report (utilisation of the whole, of a GPU or of an
+//!     engine; memory in use or its size; temperature, power, fan, clock; a process's GPU use
+//!     where it cannot be read) is no reading, never 0 or "0 B": "—" in a card that is shown,
+//!     n/a in `--dump`, an empty CSV cell, a gap in a graph. A GPU without engine counters, one
+//!     asleep and one that is gone have no utilisation; a GPU read that no process uses is 0. A
+//!     machine on which no GPU is listed and none was ever read shows no GPU panel, ring, tile,
+//!     card, column or trace; a popout skin keeps its GPU tile ("N/A") so its layout never
+//!     changes. Whether a GPU is shown is decided by the session, not by one sample
+//!     ([`crate::metrics::History::gpu_shown`]): shown before the first sample, and for the rest
+//!     of the session once a sample lists or reads one. Checked in [`crate::metrics`],
+//!     [`crate::metrics::common`], [`crate::metrics::procfs`], [`crate::pro::recorder`] and
+//!     [`crate::dump`].
+//! 43. Memory a GPU shares with the system as its only memory (Apple Silicon) is "Unified
+//!     memory", never dedicated memory and never next to a "Shared" figure. Checked in
+//!     [`crate::metrics::mac_parse`] and [`crate::dump`].
+//! 44. A GPU's figures that are its last reading (an idle GPU that may power down, read only now
+//!     and then) are marked as held, and a GPU asleep is marked as asleep and has no figures:
+//!     a note on its card, "read held" / "read asleep" in `--dump`. Checked in
+//!     [`crate::metrics::procfs`] and [`crate::dump`].
+//! 45. The estimate mark goes in a label (a card title, a tile label, a column header: "CPU
+//!     package power (est.)", "Power (est.)") or after the value in running text ("1 h 30 min
+//!     left (est.)"), never in a unit slot or a narrow cell: [`Reading::text_unit`] never marks,
+//!     [`Reading::label`] does. Estimates: the CPU package power (RAPL, the processor's own
+//!     model), the per-process power split, a battery's time left and time to full, and its
+//!     health (the fuel gauge's learned full-charge capacity). Not estimates: network
+//!     utilisation (two readings divided) and per-process GPU and network use (counted by the
+//!     OS). Checked below and in [`crate::dump`].
 
 /// The text for no reading.
 pub const NONE_TEXT: &str = "\u{2014}";
@@ -72,6 +99,16 @@ pub enum Kind {
     Measured,
     /// A model's figure: shown with [`ESTIMATE_MARK`].
     Estimated,
+}
+
+impl Kind {
+    /// A label for a field of this kind: an estimate's carries [`ESTIMATE_MARK`] (rule 45).
+    pub fn label(self, base: &str) -> String {
+        match self {
+            Kind::Measured => base.to_string(),
+            Kind::Estimated => format!("{base}{ESTIMATE_MARK}"),
+        }
+    }
 }
 
 /// A number a reading can hold.
@@ -116,10 +153,6 @@ impl<T: Value> Reading<T> {
         self.value
     }
 
-    pub fn kind(self) -> Kind {
-        self.kind
-    }
-
     /// Text for the UI: `fmt` of the value (marked when an estimate), or [`NONE_TEXT`].
     pub fn text(self, fmt: impl FnOnce(T) -> String) -> String {
         self.with(NONE_TEXT, fmt)
@@ -137,13 +170,20 @@ impl<T: Value> Reading<T> {
     }
 
     /// A number and its unit for a readout that sets them apart ("42" "%"): for no reading
-    /// [`NONE_TEXT`] and no unit, for an estimate the unit followed by [`ESTIMATE_MARK`].
+    /// [`NONE_TEXT`] and no unit. Neither carries the estimate mark, a unit slot has no room for
+    /// it (rule 45): such a readout is under a label, and for an estimate that label is
+    /// [`Reading::label`] ("CPU package power (est.)").
     pub fn text_unit(self, fmt: impl FnOnce(T) -> String, unit: &str) -> (String, String) {
-        match (self.value, self.kind) {
-            (None, _) => (NONE_TEXT.to_string(), String::new()),
-            (Some(v), Kind::Measured) => (fmt(v), unit.to_string()),
-            (Some(v), Kind::Estimated) => (fmt(v), format!("{unit}{ESTIMATE_MARK}")),
+        match self.value {
+            None => (NONE_TEXT.to_string(), String::new()),
+            Some(v) => (fmt(v), unit.to_string()),
         }
+    }
+
+    /// The label of this field: `base`, followed by [`ESTIMATE_MARK`] for an estimate ("Power
+    /// (est.)"). By the field's kind, so it does not change with the value (no layout jump).
+    pub fn label(self, base: &str) -> String {
+        self.kind.label(base)
     }
 
     /// The length of a bar, ring or meter beside the text: the value, 0 (empty) for no reading,
@@ -176,13 +216,6 @@ pub fn ghz(mhz: u32) -> String {
     format!("{:.2} GHz", mhz as f32 / 1000.0)
 }
 
-impl<T: Value + fmt::Display> fmt::Display for Reading<T> {
-    /// The value as `Display` writes it, through [`Reading::text`].
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.text(|v| v.to_string()))
-    }
-}
-
 /// A CSV cell back to a reading's value: an empty cell is no reading (`Some(None)`), a number is
 /// that value (one that is not finite, as "NaN", no reading), anything else does not parse (`None`).
 pub fn parse_cell<T: std::str::FromStr + Value>(cell: &str) -> Option<Option<T>> {
@@ -206,7 +239,6 @@ mod tests {
         assert_eq!(Reading::<f32>::measured(None).plain(pct0), "n/a");
         assert_eq!(Reading::measured(Some(f32::NAN)).text(pct0), "\u{2014}", "NaN is no reading");
         assert_eq!(Reading::measured(Some(f32::INFINITY)).graph().to_bits(), f32::NAN.to_bits());
-        assert_eq!(Reading::measured(Some(7u32)).to_string(), "7");
     }
 
     #[test]
@@ -283,18 +315,23 @@ mod props {
             }
         }
 
-        /// Rule 35.
+        /// Rules 35 and 45: an estimate is marked after its value in text and in its label,
+        /// whatever the value; a readout's number and unit slot never carry the mark.
         #[test]
-        fn an_estimate_carries_its_mark_and_a_measurement_does_not(v in value()) {
+        fn an_estimate_carries_its_mark_and_a_measurement_does_not(v in value(), base in "[A-Za-z ]{1,24}") {
             let (est, meas) = (Reading::estimated(v), Reading::measured(v));
+            prop_assert_eq!(est.label(&base), format!("{base}{ESTIMATE_MARK}"));
+            prop_assert_eq!(meas.label(&base), base.clone());
             for fmt in formats() {
                 if est.value().is_some() {
                     prop_assert!(est.text(fmt).ends_with(ESTIMATE_MARK));
                     prop_assert!(est.plain(fmt).ends_with(ESTIMATE_MARK));
-                    prop_assert!(est.text_unit(fmt, "W").1.ends_with(ESTIMATE_MARK));
+                }
+                for r in [est, meas] {
+                    let (value, unit) = r.text_unit(fmt, "W");
+                    prop_assert!(!value.contains(ESTIMATE_MARK.trim()) && !unit.contains(ESTIMATE_MARK.trim()), "rule 45: {value} {unit}");
                 }
                 prop_assert!(!meas.text(fmt).contains(ESTIMATE_MARK.trim()));
-                prop_assert!(!meas.text_unit(fmt, "W").1.contains(ESTIMATE_MARK.trim()));
             }
         }
 

@@ -296,7 +296,8 @@ pub fn disk_firmware(raw: &str) -> String {
 pub type EngineUse = (u32, String, String, f64);
 
 /// System GPU % = busiest (adapter, engine type) summed over processes; per-process GPU % = that
-/// process's busiest engine type. The engines listed are the busiest adapter's.
+/// process's busiest engine type. The engines listed are the busiest adapter's. No engine
+/// reading at all is no utilisation (`None`), never 0 (#243, rule 42).
 pub fn fold_gpu(items: impl IntoIterator<Item = EngineUse>) -> (GpuSample, HashMap<u32, f32>) {
     let mut by_engine: HashMap<(String, String), f64> = HashMap::new();
     let mut by_pid: HashMap<u32, HashMap<String, f64>> = HashMap::new();
@@ -304,12 +305,12 @@ pub fn fold_gpu(items: impl IntoIterator<Item = EngineUse>) -> (GpuSample, HashM
         *by_engine.entry((adapter, eng.clone())).or_default() += v;
         *by_pid.entry(pid).or_default().entry(eng).or_default() += v;
     }
-    let mut gpu = GpuSample { available: true, ..Default::default() };
+    let mut gpu = GpuSample::default();
     let busiest = by_engine.iter().max_by(|a, b| a.1.total_cmp(b.1)).map(|((l, _), _)| l.clone());
     if let Some(adapter) = busiest {
         let mut engines: Vec<(String, f32)> = by_engine.iter().filter(|((l, _), _)| *l == adapter).map(|((_, e), v)| (e.clone(), v.min(100.0) as f32)).collect();
         engines.sort_by(|a, b| a.0.cmp(&b.0));
-        gpu.utilization_pct = engines.iter().map(|e| e.1).fold(0.0, f32::max);
+        gpu.utilization_pct = Some(engines.iter().map(|e| e.1).fold(0.0, f32::max));
         gpu.engines = engines;
     }
     let per_pid = by_pid.into_iter().map(|(pid, e)| (pid, e.values().copied().fold(0.0, f64::max).min(100.0) as f32)).collect();
@@ -330,10 +331,12 @@ pub fn physical_vram(name: &str, dxgi: u64, drivers: &[(String, u64)]) -> Option
     (sizes.all(|s| s == first) && first >= dxgi).then_some(first)
 }
 
-/// The grouped memory figures from each GPU's: dedicated sizes and shared use add up; the shared
-/// limit is the largest GPU's, since every GPU draws on the same system RAM.
+/// The grouped memory figures from each GPU's: dedicated use and size and shared use add up; the
+/// shared limit is the largest GPU's, since every GPU draws on the same system RAM. A figure no
+/// GPU reports stays `None`, never 0 (#243, rule 42).
 pub fn group_memory(g: &mut GpuSample) {
     let sum = |v: Vec<u64>| (!v.is_empty()).then(|| v.iter().sum());
+    g.dedicated_used = sum(g.adapters.iter().filter_map(|a| a.dedicated_used).collect());
     g.dedicated_total = sum(g.adapters.iter().filter_map(|a| a.dedicated_total).filter(|t| *t > 0).collect());
     g.shared_used = sum(g.adapters.iter().filter_map(|a| a.shared_used).collect());
     g.shared_total = g.adapters.iter().filter_map(|a| a.shared_total).filter(|t| *t > 0).max();
@@ -351,6 +354,8 @@ pub struct GpuMemory {
 /// Each known GPU with its engines and memory, and each process on each GPU. Same arithmetic as
 /// [`fold_gpu`], one adapter at a time. Readings of adapters not in `known`, of pid 0 and of
 /// processes that use nothing are left out; `with_processes` false leaves all processes out.
+/// Without any engine reading no adapter has a utilisation (`None`, as the grouped one); with
+/// some, an adapter no process uses is a measured 0 (#243, rule 42).
 pub fn fold_adapters(known: &[KnownAdapter], engines: &[EngineUse], mem: &GpuMemory, with_processes: bool) -> (Vec<GpuAdapter>, Vec<GpuProcessUsage>) {
     // One card can be listed twice (an indirect display's second LUID); only its real LUID has
     // counters. Without any counters there is nothing to tell them apart by, so all stay.
@@ -363,6 +368,7 @@ pub fn fold_adapters(known: &[KnownAdapter], engines: &[EngineUse], mem: &GpuMem
         v
     };
     let busiest = |e: &[(String, f32)]| e.iter().map(|e| e.1).fold(0.0, f32::max);
+    let read = !engines.is_empty();
     let adapters = known
         .iter()
         .map(|(id, name, total, shared_total)| {
@@ -374,7 +380,7 @@ pub fn fold_adapters(known: &[KnownAdapter], engines: &[EngineUse], mem: &GpuMem
             GpuAdapter {
                 id: id.clone(),
                 name: name.clone(),
-                utilization_pct: busiest(&engines),
+                utilization_pct: read.then(|| busiest(&engines)),
                 engines,
                 dedicated_used: mem.adapter_dedicated.get(id).copied(),
                 dedicated_total: total.filter(|t| *t > 0),
@@ -752,9 +758,9 @@ mod tests {
             process: Some([((1, "a".to_string()), (5, 2)), ((4, "b".to_string()), (8, 0)), ((5, "b".to_string()), (0, 0))].into()),
         };
         let (adapters, mut procs) = fold_adapters(&known, &uses, &mem, true);
-        assert_eq!(adapters[0].utilization_pct, 100.0, "summed over processes, capped");
+        assert_eq!(adapters[0].utilization_pct, Some(100.0), "summed over processes, capped");
         assert_eq!((adapters[0].dedicated_used, adapters[0].dedicated_total, adapters[0].shared_used), (Some(7), Some(24), None));
-        assert_eq!((adapters[1].utilization_pct, adapters[1].dedicated_used), (30.0, None));
+        assert_eq!((adapters[1].utilization_pct, adapters[1].dedicated_used), (Some(30.0), None));
         assert_eq!((adapters[0].shared_total, adapters[1].shared_total), (Some(32), None));
         procs.sort_by_key(|p| (p.pid, p.gpu_id.clone()));
         let got: Vec<(u32, &str, f32)> = procs.iter().map(|p| (p.pid, p.gpu_id.as_str(), p.utilization_pct)).collect();
@@ -775,6 +781,12 @@ mod tests {
         let ids = |a: Vec<GpuAdapter>| a.into_iter().map(|a| a.id).collect::<Vec<_>>();
         assert_eq!(ids(fold_adapters(&known, &uses, &mem, false).0), ["real", "idle"]);
         assert_eq!(ids(fold_adapters(&known, &[], &GpuMemory::default(), false).0), ["real", "idle", "ghost"], "no counters at all");
+        // An adapter no process uses while the counters are read is a measured 0; without any
+        // engine counter no adapter has a reading, as the grouped figure has none (#243, rule 42).
+        let util = |a: Vec<GpuAdapter>| a.into_iter().map(|a| a.utilization_pct).collect::<Vec<_>>();
+        assert_eq!(util(fold_adapters(&known, &uses, &mem, false).0), [Some(5.0), Some(0.0)]);
+        assert_eq!(util(fold_adapters(&known, &[], &GpuMemory::default(), false).0), [None, None, None]);
+        assert_eq!(fold_gpu([]).0.utilization_pct, None);
     }
 
     #[test]
@@ -799,7 +811,15 @@ mod tests {
         // Nothing known stays unknown rather than 0.
         let mut g = GpuSample { adapters: vec![a(None, None, None)], ..Default::default() };
         group_memory(&mut g);
-        assert_eq!((g.dedicated_total, g.shared_used, g.shared_total), (None, None, None));
+        assert_eq!((g.dedicated_used, g.dedicated_total, g.shared_used, g.shared_total), (None, None, None, None));
+        // Dedicated use adds up over the GPUs that report it; none reporting is none, not 0 B.
+        let u = |used: Option<u64>| GpuAdapter { dedicated_used: used, ..Default::default() };
+        let mut g = GpuSample { adapters: vec![u(Some(5)), u(None), u(Some(0))], ..Default::default() };
+        group_memory(&mut g);
+        assert_eq!(g.dedicated_used, Some(5));
+        let mut g = GpuSample { adapters: vec![u(None)], ..Default::default() };
+        group_memory(&mut g);
+        assert_eq!(g.dedicated_used, None);
     }
 
     #[test]
@@ -905,14 +925,16 @@ mod tests {
     fn gpu_fold_picks_the_busiest_adapter() {
         let e = |pid, a: &str, eng: &str, v| (pid, a.to_string(), eng.to_string(), v);
         let (g, per) = fold_gpu([e(1, "A", "3D", 25.0), e(2, "A", "3D", 30.0), e(1, "A", "Video", 40.0), e(3, "B", "3D", 50.0)]);
-        assert!(g.available);
+        assert!(g.known());
         assert_eq!(g.engines, vec![("3D".to_string(), 55.0), ("Video".to_string(), 40.0)]);
-        assert_eq!(g.utilization_pct, 55.0);
+        assert_eq!(g.utilization_pct, Some(55.0));
         assert_eq!((per[&1], per[&2], per[&3]), (40.0, 30.0, 50.0));
         let (g, per) = fold_gpu([e(1, "A", "3D", 250.0)]);
-        assert_eq!((g.utilization_pct, per[&1]), (100.0, 100.0));
+        assert_eq!((g.utilization_pct, per[&1]), (Some(100.0), 100.0));
+        let (g, per) = fold_gpu([e(1, "A", "3D", 0.0)]);
+        assert_eq!((g.utilization_pct, per[&1]), (Some(0.0), 0.0), "an idle engine is a measured 0");
         let (g, per) = fold_gpu([]);
-        assert!(g.available && g.engines.is_empty() && per.is_empty());
+        assert!(!g.known() && g.engines.is_empty() && per.is_empty(), "no engine reading: no utilisation");
     }
 
     #[test]

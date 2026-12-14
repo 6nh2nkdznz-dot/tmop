@@ -16,7 +16,7 @@ impl Enumerator {
         Self
     }
 
-    pub fn collect(&mut self, _logical_cpus: usize, _gpu_by_pid: &HashMap<u32, f32>) -> Result<(Vec<ProcessRow>, Totals), String> {
+    pub fn collect(&mut self, _logical_cpus: usize, _gpu_by_pid: Option<&HashMap<u32, f32>>) -> Result<(Vec<ProcessRow>, Totals), String> {
         Err(unsupported())
     }
 }

@@ -62,16 +62,19 @@ pub fn reading(q: Quadrant, fd: &FrameData<'_>, fahrenheit: bool) -> Reading {
         },
         Quadrant::Gpu => Reading {
             quadrant: q,
-            fraction: if s.gpu.available { pct(sm.gpu) } else { None },
-            // Separated GPUs share the tile, so a skin's layout never changes: "85% / 12%".
-            text: if !s.gpu.available {
+            fraction: sm.gpu.and_then(pct),
+            // Separated GPUs share the tile, so a skin's layout never changes: "85% / 12%". A GPU
+            // without a reading (asleep, no counters) is a dash; a machine without a GPU says N/A
+            // as the other tiles without a source do (#243, rule 42).
+            text: if !fd.gpu_shown() {
                 "N/A".into()
             } else if fd.gpus_separated {
-                s.gpu.adapters.iter().map(|a| format!("{:.0}%", a.utilization_pct)).collect::<Vec<_>>().join(" / ")
+                s.gpu.adapters.iter().map(|a| a.utilization().text(pct0)).collect::<Vec<_>>().join(" / ")
             } else {
-                format!("{:.0}%", s.gpu.utilization_pct)
+                s.gpu.utilization().text(pct0)
             },
-            aux: if s.gpu.dedicated_used > 0 { format!("{:.1} GB", s.gpu.dedicated_used as f64 / 1073741824.0) } else { String::new() },
+            // The memory in use where reported, never "0.0 GB"; unified memory says so (rule 43).
+            aux: if s.gpu.unified() { s.gpu.shared_used.map(|u| format!("{:.1} GB unified", u as f64 / 1073741824.0)) } else { s.gpu.dedicated_used.map(|u| format!("{:.1} GB", u as f64 / 1073741824.0)) }.unwrap_or_default(),
         },
         // No reading (the first sample, counters that could not be read) is a dash with no meter
         // and no rates under it (#243, rule 39). Separated disks share the tile like separated

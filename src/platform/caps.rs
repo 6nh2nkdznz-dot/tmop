@@ -25,8 +25,11 @@ pub struct ProcCaps {
     pub session: bool,
     /// An Architecture column.
     pub arch: bool,
-    /// Per-process GPU use.
+    /// A GPU column: per-process GPU use for every process (Windows).
     pub gpu: bool,
+    /// Per-process GPU use in a process's details: Windows, and Linux for the DRM clients TMOP can
+    /// read (too few for a column). Not on macOS, which has no per-process source (#243).
+    pub gpu_details: bool,
     /// Which process owns a top-level window (the Apps grouping).
     pub window_owner: bool,
     /// A Network column (sent and received per process; see [`crate::process::netio`]).
@@ -107,7 +110,7 @@ impl Caps {
         clocks: true,
         gpu_engines: true,
         commit_mem: true,
-        proc: ProcCaps { efficiency: true, realtime: true, suspend: true, not_responding: true, handles: true, session: true, arch: true, gpu: true, window_owner: true, network: true, affinity: true, properties: true, dump: true, signals: false },
+        proc: ProcCaps { efficiency: true, realtime: true, suspend: true, not_responding: true, handles: true, session: true, arch: true, gpu: true, gpu_details: true, window_owner: true, network: true, affinity: true, properties: true, dump: true, signals: false },
         trash: true,
         delete_safe: true,
         window_levels: true,
@@ -129,7 +132,7 @@ impl Caps {
         clocks: true,
         gpu_engines: true,
         commit_mem: true,
-        proc: ProcCaps { efficiency: true, realtime: false, suspend: true, not_responding: false, handles: true, session: false, arch: true, gpu: false, window_owner: true, network: false, affinity: true, properties: false, dump: false, signals: true },
+        proc: ProcCaps { efficiency: true, realtime: false, suspend: true, not_responding: false, handles: true, session: false, arch: true, gpu: false, gpu_details: true, window_owner: true, network: false, affinity: true, properties: false, dump: false, signals: true },
         trash: true,
         delete_safe: true,
         window_levels: true,
@@ -153,7 +156,7 @@ impl Caps {
         clocks: false,
         gpu_engines: false,
         commit_mem: false,
-        proc: ProcCaps { efficiency: true, realtime: false, suspend: true, not_responding: false, handles: true, session: false, arch: true, gpu: false, window_owner: true, network: false, affinity: false, properties: false, dump: false, signals: true },
+        proc: ProcCaps { efficiency: true, realtime: false, suspend: true, not_responding: false, handles: true, session: false, arch: true, gpu: false, gpu_details: false, window_owner: true, network: false, affinity: false, properties: false, dump: false, signals: true },
         trash: true,
         delete_safe: true,
         window_levels: true,
@@ -176,7 +179,7 @@ impl Caps {
         clocks: false,
         gpu_engines: false,
         commit_mem: false,
-        proc: ProcCaps { efficiency: false, realtime: false, suspend: false, not_responding: false, handles: false, session: false, arch: false, gpu: false, window_owner: false, network: false, affinity: false, properties: false, dump: false, signals: false },
+        proc: ProcCaps { efficiency: false, realtime: false, suspend: false, not_responding: false, handles: false, session: false, arch: false, gpu: false, gpu_details: false, window_owner: false, network: false, affinity: false, properties: false, dump: false, signals: false },
         trash: false,
         delete_safe: false,
         window_levels: false,

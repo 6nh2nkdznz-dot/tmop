@@ -21,7 +21,7 @@
 use super::common::{cpu_brand, disk_firmware, disk_model, gpu_sources, gpu_thermal, net_delta, split_storage, tick_delta_pct, NetMark, Storage, Ticks};
 use super::nvml::Nvml;
 use super::procfs::{self, DiskStat, DiskTotals, GpuDev, HwmonChip, NetIf};
-use super::{Probe, Snapshot, Sources};
+use super::{GpuRead, Probe, Snapshot, Sources};
 use crate::process::{Enumerator, ProcessRow};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -134,6 +134,10 @@ enum NvmlState {
     Absent,
 }
 
+/// hwmon chips with their GPU device directory, the NVMe chips' devices, and the GPU devices whose
+/// readings are held (see `Collector::hwmon_chips`).
+type HwmonChips = (Vec<(HwmonChip, Option<PathBuf>)>, Vec<PathBuf>, Vec<PathBuf>);
+
 pub struct Collector {
     seq: u64,
     prev_sys: Option<Ticks>,
@@ -241,8 +245,14 @@ impl Collector {
         snap.gpu.note = super::drm_clients::note(&gpus).map(str::to_string);
         // A GPU driver's hwmon readings go to that GPU, matched by PCI device; the rest are zones.
         let card_devs: Vec<Option<PathBuf>> = snap.gpu.adapters.iter().map(|a| fs::canonicalize(Path::new("/sys/class/drm").join(&a.id).join("device")).ok()).collect();
-        let (chips, nvme) = self.hwmon_chips();
+        let (chips, nvme, held) = self.hwmon_chips();
         let mut chips = procfs::attach_gpu_hwmon(&mut snap.gpu.adapters, &card_devs, chips);
+        // A GPU whose temperatures are the last reading of its sleepy hwmon chip (#243, rule 44).
+        for (a, dev) in snap.gpu.adapters.iter_mut().zip(&card_devs) {
+            if a.read == GpuRead::Now && dev.as_ref().is_some_and(|d| held.contains(d)) && !a.temps.is_empty() {
+                a.read = GpuRead::Held;
+            }
+        }
         snap.thermal = thermal_fold(&chips);
         snap.thermal.gpu = gpu_thermal(&snap.gpu.adapters);
         let stand_in = nvme_stand_in(&snap.thermal, &nvme);
@@ -257,7 +267,7 @@ impl Collector {
         snap.thread_count = read("/proc/loadavg").and_then(|l| procfs::parse_loadavg_threads(&l)).unwrap_or(0);
         snap.process_count = fs::read_dir("/proc").map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit())).count()).unwrap_or(0);
         // The GPU column: Intel and amdgpu clients (NVML gives no per-process figure here).
-        let rows = match self.procs.collect(snap.cpu.logical_count.max(1), &drm.by_pid) {
+        let rows = match self.procs.collect(snap.cpu.logical_count.max(1), Some(&drm.by_pid)) {
             Ok((rows, _)) => rows,
             Err(e) => {
                 snap.errors.push(e);
@@ -405,7 +415,6 @@ impl Collector {
     /// idle (each read restarts its idle timer), when NVML is not kept open for it either.
     fn gpus(&mut self) -> Vec<GpuDev> {
         let now = Instant::now();
-        let idle = |name: &str| GpuDev { engines: vec![("Graphics".into(), 0.0)], name: name.into(), ..Default::default() };
         let mut devs = Vec::new();
         let cards = entries("/sys/class/drm", "card").into_iter().filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n[4..].bytes().all(|b| b.is_ascii_digit())));
         for card in cards {
@@ -417,8 +426,8 @@ impl Collector {
             let since = self.sleepy.get(&card).map(|c| now.saturating_duration_since(c.0));
             let busy = self.sleepy.get(&card).is_some_and(|c| procfs::gpu_busy(&c.1));
             match procfs::gpu_poll(power_of(&d), since, busy) {
-                procfs::GpuPoll::Idle => devs.push(GpuDev { id: card_id(&card), ..idle("AMD GPU") }),
-                procfs::GpuPoll::Keep => devs.extend(self.sleepy.get(&card).map(|c| c.1.clone())),
+                procfs::GpuPoll::Idle => devs.push(procfs::asleep(card_id(&card), self.sleepy.get(&card).map(|c| &c.1), "AMD GPU")),
+                procfs::GpuPoll::Keep => devs.extend(self.sleepy.get(&card).map(|c| procfs::held(&c.1))),
                 procfs::GpuPoll::Read => {
                     let Some(busy) = read_u64(d.join("gpu_busy_percent")) else { continue };
                     let name = read(d.join("product_name")).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "AMD GPU".into());
@@ -438,8 +447,11 @@ impl Collector {
             let awake = procfs::GpuPower { suspended: powers.iter().all(|p| p.suspended), may_sleep: true };
             let open = std::mem::replace(&mut self.nvml, NvmlState::Untried);
             match procfs::gpu_poll(awake, since, busy) {
-                procfs::GpuPoll::Idle => devs.extend(powers.iter().enumerate().map(|(i, _)| GpuDev { id: format!("nvidia{i}"), ..idle("NVIDIA GPU") })),
-                procfs::GpuPoll::Keep => devs.extend(self.nvidia_last.iter().flat_map(|c| c.1.iter().cloned())),
+                procfs::GpuPoll::Idle => {
+                    let last = self.nvidia_last.as_ref().map(|c| c.1.as_slice()).unwrap_or_default();
+                    devs.extend(powers.iter().enumerate().map(|(i, _)| procfs::asleep(format!("nvidia{i}"), last.get(i), "NVIDIA GPU")));
+                }
+                procfs::GpuPoll::Keep => devs.extend(self.nvidia_last.iter().flat_map(|c| c.1.iter().map(procfs::held))),
                 procfs::GpuPoll::Read => {
                     let nvml = if let NvmlState::Loaded(n) = open { Some(n) } else { Nvml::load() };
                     let read = nvml.as_ref().map(|n| n.read()).unwrap_or_default();
@@ -464,11 +476,13 @@ impl Collector {
 
     /// hwmon chips, each with its (resolved) device directory when it is a GPU's. A chip of a
     /// powered-down device is not read (that would wake it); one of a GPU that may sleep is read
-    /// seldom.
-    fn hwmon_chips(&mut self) -> (Vec<(HwmonChip, Option<PathBuf>)>, Vec<PathBuf>) {
+    /// seldom. Also returns the NVMe chips' devices and the devices of the GPU chips whose
+    /// readings are the last ones, held (#243).
+    fn hwmon_chips(&mut self) -> HwmonChips {
         let now = Instant::now();
         let mut chips = Vec::new();
         let mut nvme = Vec::new();
+        let mut held = Vec::new();
         for h in entries("/sys/class/hwmon", "hwmon") {
             let Some(name) = read(h.join("name")).map(|n| n.trim().to_string()) else { continue };
             // A drive's own chip (nvme, drivetemp) is that drive's temperature on the Disk view,
@@ -486,9 +500,13 @@ impl Collector {
             // Only a GPU is read seldom; a CPU sensor's PCI function may be `auto` under TLP.
             power.may_sleep &= gpu;
             let since = self.sleepy_temps.get(&h).map(|c| now.saturating_duration_since(c.0));
+            let gpu_dev = if gpu { fs::canonicalize(&dev).ok() } else { None };
             let temps = match procfs::gpu_poll(power, since, false) {
                 procfs::GpuPoll::Idle => Vec::new(),
-                procfs::GpuPoll::Keep => self.sleepy_temps.get(&h).map(|c| c.1.clone()).unwrap_or_default(),
+                procfs::GpuPoll::Keep => {
+                    held.extend(gpu_dev.clone());
+                    self.sleepy_temps.get(&h).map(|c| c.1.clone()).unwrap_or_default()
+                }
                 procfs::GpuPoll::Read => {
                     let temps = hwmon_temps(&h);
                     if power.may_sleep {
@@ -497,10 +515,9 @@ impl Collector {
                     temps
                 }
             };
-            let gpu_dev = if gpu { fs::canonicalize(&dev).ok() } else { None };
             chips.push((HwmonChip { name, temps }, gpu_dev));
         }
-        (chips, nvme)
+        (chips, nvme, held)
     }
 }
 

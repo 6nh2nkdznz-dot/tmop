@@ -137,7 +137,11 @@ pub fn header_note(package_w: Option<f32>, unattributed_w: Option<f32>, idle_w: 
         None => format!("The idle level is not known yet (TMOP needs {IDLE_MIN_READINGS} updates): until then each program gets only its share of the CPU's capacity, which is less."),
     };
     match (valid(package_w), unattributed_w) {
-        (Some(p), Some(u)) => format!("{ABOUT}\n\nCPU package now: {} \u{b7} system idle / not attributed: {}\n{idle}", format_watts(Some(p)), format_watts(Some(u))),
+        (Some(p), Some(u)) => {
+            // The package figure is itself an estimate (rule 45).
+            let package = crate::metrics::reading::Reading::estimated(Some(p)).text(|w| format_watts(Some(w)));
+            format!("{ABOUT}\n\nCPU package now: {package} \u{b7} system idle / not attributed: {}\n{idle}", format_watts(Some(u)))
+        }
         _ => format!("{ABOUT}\n\nNo CPU power reading in the newest sample."),
     }
 }
@@ -289,7 +293,7 @@ mod tests {
         assert_eq!(format_watts(None), "\u{2014}");
         assert_eq!(format_watts(Some(f32::NAN)), "\u{2014}");
         let note = header_note(Some(31.2), Some(29.9), Some(29.4));
-        assert!(note.starts_with(ABOUT) && note.contains("UPS") && note.contains("CPU package now: 31 W \u{b7} system idle / not attributed: 30 W\n"), "{note}");
+        assert!(note.starts_with(ABOUT) && note.contains("UPS") && note.contains("CPU package now: 31 W (est.) \u{b7} system idle / not attributed: 30 W\n"), "{note}");
         assert!(note.contains("Idle level in use: 29 W, learned while TMOP runs."), "the session-dependent level is shown: {note}");
         let note = header_note(Some(31.2), Some(30.9), None);
         assert!(note.contains("not known yet (TMOP needs 10 updates)") && note.contains("share of the CPU's capacity"), "{note}");

@@ -304,7 +304,7 @@ impl Enumerator {
         Self { prev: HashMap::new(), last: None, identities: HashMap::new(), users: HashMap::new(), fd_buf: Vec::new(), args_buf: Vec::new() }
     }
 
-    pub fn collect(&mut self, logical_cpus: usize, gpu_by_pid: &HashMap<u32, f32>) -> Result<(Vec<ProcessRow>, Totals), String> {
+    pub fn collect(&mut self, logical_cpus: usize, gpu_by_pid: Option<&HashMap<u32, f32>>) -> Result<(Vec<ProcessRow>, Totals), String> {
         let pids = list_pids()?;
         let now = Instant::now();
         let elapsed_100ns = self.last.map(|t| now.duration_since(t).as_nanos() as f64 / 100.0).unwrap_or(0.0);
@@ -396,7 +396,7 @@ impl Enumerator {
                 cpu_pct: cpu_pct.clamp(0.0, 100.0),
                 cpu_time,
                 io_bps: read_bps + write_bps,
-                gpu_pct: gpu_by_pid.get(&upid).copied().unwrap_or(0.0),
+                gpu_pct: gpu_by_pid.and_then(|m| m.get(&upid).copied()),
                 create_time,
                 efficiency: efficiency.contains(&key),
                 has_window: windowed.contains(&upid),
@@ -547,7 +547,7 @@ mod tests {
     use std::time::Duration;
 
     fn row_of(e: &mut Enumerator, pid: u32) -> Option<ProcessRow> {
-        e.collect(4, &HashMap::new()).unwrap().0.into_iter().find(|r| r.pid == pid)
+        e.collect(4, None).unwrap().0.into_iter().find(|r| r.pid == pid)
     }
 
     /// Polls until `f` holds for the row of `pid` (2 s at most).
@@ -565,7 +565,7 @@ mod tests {
     fn finds_itself() {
         let me = std::process::id();
         let mut e = Enumerator::new();
-        let (rows, totals) = e.collect(4, &HashMap::new()).unwrap();
+        let (rows, totals) = e.collect(4, None).unwrap();
         assert!(rows.len() > 10 && totals.processes == rows.len() && totals.threads > 0, "{totals:?}");
         assert!(rows.iter().any(|r| r.pid == 1 && r.name == "launchd"), "launchd");
         // Some CPU time to measure.
@@ -613,7 +613,7 @@ mod tests {
         assert_eq!(r.parent_pid, std::process::id());
         assert_eq!(r.name, "sleep");
         assert_eq!(r.command_line.as_deref(), Some("sleep 30"));
-        assert!(super::super::tree_of(&e.collect(4, &HashMap::new()).unwrap().0, std::process::id()).contains(&pid));
+        assert!(super::super::tree_of(&e.collect(4, None).unwrap().0, std::process::id()).contains(&pid));
 
         let start = r.create_time;
         assert!(start > 0);

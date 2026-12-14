@@ -3,7 +3,7 @@
 //! every host.
 
 use super::common::{pick_cpu_temp, Ticks, HWMON_CPU_LABELS};
-use super::{DiskDrive, DiskSample, GpuAdapter, GpuSample, GpuTempKind, MemorySample, ThermalSample};
+use super::{DiskDrive, DiskSample, GpuAdapter, GpuRead, GpuSample, GpuTempKind, MemorySample, ThermalSample};
 use crate::pro::mounts::Mount;
 use std::time::Duration;
 
@@ -389,16 +389,38 @@ pub struct GpuDev {
     pub clock_mhz: Option<u32>,
     /// Its figures cover only the processes TMOP could read (Intel fdinfo without root).
     pub partial: bool,
+    /// Read now, held or asleep ([`asleep`], [`held`]).
+    pub read: GpuRead,
 }
 
-/// Utilisation and engines of the busiest device; dedicated memory summed over all (as Windows
-/// sums its adapters). Unavailable without any utilisation reading.
+/// A GPU that is powered down and not woken to be read (#243, rule 44): no engine, memory in use,
+/// temperature, power or clock, which is no reading and never 0. Its name and memory sizes are
+/// those of its last reading (`last`), else `name`.
+pub fn asleep(id: String, last: Option<&GpuDev>, name: &str) -> GpuDev {
+    GpuDev {
+        id,
+        name: last.map_or_else(|| name.to_string(), |l| l.name.clone()),
+        vram_total: last.and_then(|l| l.vram_total),
+        shared_total: last.and_then(|l| l.shared_total),
+        read: GpuRead::Asleep,
+        ..Default::default()
+    }
+}
+
+/// The last reading of a GPU read seldom while idle, shown again until the next: marked as held
+/// (#243, rule 44).
+pub fn held(last: &GpuDev) -> GpuDev {
+    GpuDev { read: GpuRead::Held, ..last.clone() }
+}
+
+/// Utilisation and engines of the busiest device; dedicated memory summed over all that report it
+/// (as Windows sums its adapters). No utilisation without any utilisation reading, and no
+/// dedicated memory where none reports it: `None`, never 0 (#243, rule 42).
 pub fn fold_gpus(devs: &[GpuDev]) -> GpuSample {
     let busy = |d: &GpuDev| d.engines.iter().map(|e| e.1).fold(0.0, f32::max);
-    let mut g = GpuSample { dedicated_used: devs.iter().filter_map(|d| d.vram_used).sum(), ..Default::default() };
+    let mut g = GpuSample::default();
     if let Some(d) = devs.iter().filter(|d| !d.engines.is_empty()).max_by(|a, b| busy(a).total_cmp(&busy(b))) {
-        g.available = true;
-        g.utilization_pct = busy(d).clamp(0.0, 100.0);
+        g.utilization_pct = Some(busy(d).clamp(0.0, 100.0));
         g.engines = d.engines.iter().map(|(e, v)| (e.clone(), v.clamp(0.0, 100.0))).collect();
     }
     g.adapters = devs
@@ -407,7 +429,7 @@ pub fn fold_gpus(devs: &[GpuDev]) -> GpuSample {
         .map(|(i, d)| GpuAdapter {
             id: if d.id.is_empty() { format!("gpu{i}") } else { d.id.clone() },
             name: d.name.clone(),
-            utilization_pct: busy(d).clamp(0.0, 100.0),
+            utilization_pct: (!d.engines.is_empty()).then(|| busy(d).clamp(0.0, 100.0)),
             engines: d.engines.iter().map(|(e, v)| (e.clone(), v.clamp(0.0, 100.0))).collect(),
             dedicated_used: d.vram_used,
             dedicated_total: d.vram_total,
@@ -416,6 +438,7 @@ pub fn fold_gpus(devs: &[GpuDev]) -> GpuSample {
             power_w: d.power_w,
             clock_mhz: d.clock_mhz,
             partial: d.partial,
+            read: d.read,
             ..Default::default()
         })
         .collect();
@@ -464,7 +487,7 @@ pub fn gpu_busy(d: &GpuDev) -> bool {
 pub enum GpuPoll {
     /// Read it now.
     Read,
-    /// It is powered down: report it idle without touching it.
+    /// It is powered down: report it asleep ([`asleep`], no reading) without touching it.
     Idle,
     /// Reuse the last reading.
     Keep,
@@ -809,17 +832,41 @@ HugePages_Total:       0
         let amd = GpuDev { engines: vec![("Graphics".into(), 30.0)], vram_used: Some(512 << 20), name: "AMD".into(), ..Default::default() };
         let nv = GpuDev { engines: vec![("Graphics".into(), 70.0), ("Encode".into(), 10.0), ("Decode".into(), 120.0)], vram_used: Some(1 << 30), temperature_c: Some(60.0), ..Default::default() };
         let g = fold_gpus(&[amd.clone(), nv]);
-        assert_eq!(g.adapters.iter().map(|a| (a.id.as_str(), a.utilization_pct)).collect::<Vec<_>>(), [("gpu0", 30.0), ("gpu1", 100.0)]);
+        assert_eq!(g.adapters.iter().map(|a| (a.id.as_str(), a.utilization_pct)).collect::<Vec<_>>(), [("gpu0", Some(30.0)), ("gpu1", Some(100.0))]);
         assert_eq!((g.adapters[0].name.as_str(), g.adapters[1].temperature_c), ("AMD", Some(60.0)));
-        assert!(g.available);
-        assert_eq!(g.utilization_pct, 100.0);
+        assert!(g.known());
+        assert_eq!(g.utilization_pct, Some(100.0));
         assert_eq!(g.engines.len(), 3);
-        assert_eq!(g.dedicated_used, (512 << 20) + (1 << 30));
+        assert_eq!(g.dedicated_used, Some((512 << 20) + (1 << 30)));
         let vram_only = GpuDev { vram_used: Some(100), ..Default::default() };
         let g = fold_gpus(&[vram_only]);
-        assert!(!g.available && g.dedicated_used == 100);
-        assert_eq!(fold_gpus(&[amd]).utilization_pct, 30.0);
-        assert!(!fold_gpus(&[]).available);
+        assert!(!g.known() && g.dedicated_used == Some(100));
+        assert_eq!(g.adapters[0].utilization_pct, None, "no engine: no utilisation, not 0");
+        assert_eq!(fold_gpus(&[amd]).utilization_pct, Some(30.0));
+        assert!(!fold_gpus(&[]).known() && !fold_gpus(&[]).present());
+        // An Intel GPU from fdinfo has no VRAM: none, never "0 B" (#243, rule 42).
+        let intel = GpuDev { engines: vec![("Render/3D".into(), 4.0)], name: "Intel".into(), ..Default::default() };
+        assert_eq!(fold_gpus(&[intel]).dedicated_used, None);
+    }
+
+    /// A GPU asleep has no reading and keeps its name and sizes; a held reading keeps its values
+    /// and says so (#243, rule 44).
+    #[test]
+    fn a_gpu_asleep_or_held_is_marked() {
+        let last = GpuDev { engines: vec![("Graphics".into(), 0.0)], vram_used: Some(300), vram_total: Some(8 << 30), shared_used: Some(10), shared_total: Some(16 << 30), id: "card1".into(), name: "Radeon RX 7600M".into(), temperature_c: Some(41.0), power_w: Some(3.0), clock_mhz: Some(500), ..Default::default() };
+        let igpu = GpuDev { engines: vec![("Graphics".into(), 12.0)], id: "card0".into(), name: "Radeon 780M".into(), ..Default::default() };
+        let g = fold_gpus(&[igpu.clone(), asleep("card1".into(), Some(&last), "AMD GPU")]);
+        let a = &g.adapters[1];
+        assert_eq!((a.name.as_str(), a.read, a.utilization_pct, a.dedicated_used, a.dedicated_total), ("Radeon RX 7600M", GpuRead::Asleep, None, None, Some(8 << 30)));
+        assert!(a.temps.is_empty() && a.power_w.is_none() && a.clock_mhz.is_none() && a.shared_used.is_none());
+        assert_eq!(g.utilization_pct, Some(12.0), "the grouped figure is the GPU that was read");
+        assert_eq!(g.not_read_now(), Some(GpuRead::Asleep));
+        let g = fold_gpus(&[asleep("card1".into(), None, "AMD GPU")]);
+        assert_eq!((g.adapters[0].name.as_str(), g.utilization_pct, g.dedicated_used), ("AMD GPU", None, None));
+        assert!(g.present() && !g.known(), "listed without a reading");
+        let g = fold_gpus(&[igpu, held(&last)]);
+        assert_eq!((g.adapters[1].read, g.adapters[1].utilization_pct, g.adapters[1].dedicated_used), (GpuRead::Held, Some(0.0), Some(300)));
+        assert_eq!(g.not_read_now(), Some(GpuRead::Held));
     }
 
     #[test]

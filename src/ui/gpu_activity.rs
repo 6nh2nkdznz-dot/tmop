@@ -5,6 +5,7 @@ use super::table::{self, Cell, Col, TableState, HEADER_H, ROW_H};
 use super::widgets::{Button, ButtonSize};
 use super::{App, Device, FrameData, Page};
 use crate::metrics::{GpuAdapter, GpuProcessUsage};
+use crate::metrics::reading::pct0;
 use crate::process::format_bytes;
 use eframe::egui::{self, pos2, vec2, Rect};
 use std::collections::HashMap;
@@ -122,7 +123,8 @@ impl App {
         let index: HashMap<&str, usize> = s.adapters.iter().enumerate().map(|(i, a)| (a.id.as_str(), i)).collect();
         let mut order: Vec<usize> = (0..s.adapters.len()).collect();
         self.perf.gpu_overview_table.sort(&s.adapters, &mut order, |a, b, col| match col {
-            1 => a.utilization_pct.total_cmp(&b.utilization_pct),
+            // No reading sorts below every reading.
+            1 => a.utilization_pct.unwrap_or(-1.0).total_cmp(&b.utilization_pct.unwrap_or(-1.0)),
             2 => a.dedicated_used.cmp(&b.dedicated_used),
             3 => a.temperature_c.unwrap_or(f32::MIN).total_cmp(&b.temperature_c.unwrap_or(f32::MIN)),
             4 => a.power_w.unwrap_or(f32::MIN).total_cmp(&b.power_w.unwrap_or(f32::MIN)),
@@ -130,24 +132,29 @@ impl App {
             _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
         });
         let overview =Rect::from_min_size(c.min, vec2(c.width(), overview_h));
-        let temps: Vec<String> = s.adapters.iter().map(|a| opt(a.temperature_c, |t| self.temp(t))).collect();
+        let temps: Vec<String> = s.adapters.iter().map(|a| a.temperature().text(|t| self.temp(t))).collect();
         let cell = |i: usize, col: usize| {
             let a = &s.adapters[i];
             Cell::new(match col {
                 0 => adapter_title(i, a),
-                1 => format!("{:.0}%", a.utilization_pct),
+                1 => a.utilization().text(pct0),
+                // Unified memory (Apple Silicon) in this column is that, never dedicated (rule 43).
+                2 if a.unified => opt(a.shared_used, |u| format_bytes(u as f64)),
                 2 if narrow => opt(a.dedicated_used, |u| format_bytes(u as f64)),
                 2 => match (a.dedicated_used, a.dedicated_total) {
                     (Some(u), Some(t)) => format!("{} / {}", format_bytes(u as f64), format_bytes(t as f64)),
                     (u, _) => opt(u, |u| format_bytes(u as f64)),
                 },
                 3 => temps[i].clone(),
-                4 => opt(a.power_w, |w| format!("{w:.0} W")),
-                _ => opt(a.clock_mhz, |m| format!("{m} MHz")),
+                4 => a.power().text(|w| format!("{w:.0} W")),
+                _ => a.clock().text(|m| format!("{m} MHz")),
             })
         };
-        let (cols, id) = if narrow { (&OVERVIEW_NARROW, "gpu-overview-narrow") } else { (&OVERVIEW_COLS, "gpu-overview") };
-        table::show(ui, overview, id, &pal, cols, &order,&mut self.perf.gpu_overview_table, &|i| i.to_string(), &cell, &mut self.icons);
+        let (mut cols, id) = if narrow { (OVERVIEW_NARROW, "gpu-overview-narrow") } else { (OVERVIEW_COLS, "gpu-overview") };
+        if s.unified() {
+            cols[2] = Col::num(if narrow { "Memory" } else { "Unified memory" }, cols[2].width);
+        }
+        table::show(ui, overview, id, &pal, &cols, &order,&mut self.perf.gpu_overview_table, &|i| i.to_string(), &cell, &mut self.icons);
 
         let below = Rect::from_min_size(pos2(c.left(), overview.bottom() + 14.0), vec2(c.width(), body_h - overview_h - 14.0));
         if !supported {

@@ -129,8 +129,11 @@ mod scr {
                 let r = ui.max_rect().shrink(40.0);
                 if let Some(h) = h {
                     // Glowing traces on black.
-                    let rows = [("cpu", "CPU", &h.cpu), ("gpu", "GPU", &h.gpu), ("memory", "MEMORY", &h.memory)];
-                    let rh = r.height() / 3.0;
+                    // No GPU trace on a machine without a GPU (#243, rule 42); before the first
+                    // sample there is one, so it does not pop in.
+                    let gpu = h.gpu_shown();
+                    let rows: Vec<(&str, &str, &tmop::metrics::Series)> = [("cpu", "CPU", &h.cpu), ("gpu", "GPU", &h.gpu), ("memory", "MEMORY", &h.memory)].into_iter().filter(|r| gpu || r.0 != "gpu").collect();
+                    let rh = r.height() / rows.len() as f32;
                     for (i, (k, label, s)) in rows.iter().enumerate() {
                         let rr = egui::Rect::from_min_size(r.min + egui::vec2(0.0, i as f32 * rh + 40.0), egui::vec2(r.width(), rh - 60.0));
                         let c = self.colors.get(k);

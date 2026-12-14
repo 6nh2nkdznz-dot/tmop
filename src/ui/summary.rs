@@ -10,7 +10,7 @@ use super::theme::{self, lighten, mix, with_alpha, Status};
 use super::widgets::{self, Button, ButtonSize, Icon};
 use super::{kit, App, Device, FrameData, Page};
 use crate::metrics::reading::pct0;
-use crate::metrics::{History, Series};
+use crate::metrics::{GpuRead, History, Series};
 use crate::pro::recorder::EventKind;
 use crate::process::{format_bytes, format_rate, Action, Column};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
@@ -120,7 +120,7 @@ impl App {
             s.cpu.total().value().map_or(Level::Good, |c| health::settled(level_of(c, CPU_LEVELS), fd.lasting.cpu)),
             level_of(s.memory.used_pct, MEMORY_LEVELS),
             s.disk.active().value().map_or(Level::Good, |d| health::settled(level_of(d, DISK_LEVELS), fd.lasting.disk)),
-            if s.gpu.available { level_of(s.gpu.utilization_pct, GPU_LEVELS) } else { Level::Good },
+            s.gpu.utilization().value().map_or(Level::Good, |g| level_of(g, GPU_LEVELS)),
         ];
         let st = &mut self.summary;
         for (slot, level) in st.levels.iter_mut().zip(levels) {
@@ -222,17 +222,19 @@ impl App {
         let mem_c = ring_color(&st, fd.metric("memory"), v.levels[1]);
         let disk_c = ring_color(&st, fd.metric("disk"), v.levels[2]);
         let gpu_c = ring_color(&st, fd.metric("gpu"), v.levels[3]);
-        let s = fd.snap;
-        let gpu_text = if s.gpu.available { format!("GPU {:.0}%", fd.smooth.gpu) } else { "GPU \u{2014}".to_string() };
-        let items = [
+        let gpu = fd.gpu_shown();
+        let mut items = vec![
             (format!("CPU {}", fd.smooth.cpu_share().text(pct0)), cpu_c, v.levels[0]),
             (format!("Memory {:.0}%", fd.smooth.memory), mem_c, v.levels[1]),
             (format!("Disk {}", fd.smooth.disk_share().text(pct0)), disk_c, v.levels[2]),
-            (gpu_text, gpu_c, v.levels[3]),
         ];
+        // No GPU at all: no GPU item and no ring, rather than a dash (#243, rule 42).
+        if gpu {
+            items.push((format!("GPU {}", fd.smooth.gpu_share().text(pct0)), gpu_c, v.levels[3]));
+        }
         let font = theme::ui(12.0);
         let widths: Vec<f32> = items.iter().map(|(t, _, l)| 16.0 + widgets::text_width(&p, t, font.clone()) + if *l == Level::Good { 0.0 } else { 14.0 }).collect();
-        let legend_w = widths.iter().sum::<f32>() + 22.0 * 3.0;
+        let legend_w = widths.iter().sum::<f32>() + 22.0 * (items.len() - 1) as f32;
         let legend_rows = if legend_w <= text_w { 1 } else { 2 };
         let legend_h = legend_rows as f32 * 16.0 + (legend_rows - 1) as f32 * 6.0;
 
@@ -251,8 +253,9 @@ impl App {
         let cy = rect.top() + pad_y + main_h / 2.0;
         let k = ring / 120.0;
         let frac = |f: f32| (f / 100.0).clamp(0.0, 1.0);
-        let fracs = [(frac(fd.smooth.cpu_share().bar()), cpu_c), (frac(fd.smooth.memory), mem_c), (frac(fd.smooth.disk_share().bar()), disk_c), (frac(fd.smooth.gpu), gpu_c)];
-        widgets::rings(&p, pos2(cx, cy), &[52.0 * k, 44.0 * k, 36.0 * k, 28.0 * k], 5.0 * k, &fracs, with_alpha(pal.text, 0.07));
+        let fracs = [(frac(fd.smooth.cpu_share().bar()), cpu_c), (frac(fd.smooth.memory), mem_c), (frac(fd.smooth.disk_share().bar()), disk_c), (frac(fd.smooth.gpu_share().bar()), gpu_c)];
+        let fracs = &fracs[..if gpu { 4 } else { 3 }];
+        widgets::rings(&p, pos2(cx, cy), &[52.0 * k, 44.0 * k, 36.0 * k, 28.0 * k], 5.0 * k, fracs, with_alpha(pal.text, 0.07));
         let (glyph, glyph_c, glyph_s) = match h.level {
             Level::Good => (Icon::Check, st.ok, 26.0),
             Level::Elevated => (Icon::Alert, st.warn, 30.0),
@@ -321,31 +324,41 @@ impl App {
             (None, Some(t)) => t,
             (None, None) => "\u{2014}".to_string(),
         };
-        let gpu_footer = if s.gpu.available || s.gpu.dedicated_used > 0 { format!("VRAM {}", vram_text(s.gpu.dedicated_used, s.gpu.dedicated_total)) } else { "No GPU engine counters".to_string() };
+        // The memory where it is reported, never "0 B"; else what the card has no reading of (#243).
+        let one_name = (s.gpu.adapters.len() == 1).then(|| s.gpu.adapters[0].name.clone());
+        let gpu_footer = gpu_memory_footer(s.gpu.dedicated_used, s.gpu.dedicated_total, s.gpu.shared_used, s.gpu.unified()).unwrap_or_else(|| match (s.gpu.known(), s.gpu.not_read_now()) {
+            (false, Some(GpuRead::Asleep)) => "Asleep".to_string(),
+            (false, _) => "No reading".to_string(),
+            (true, _) => one_name.unwrap_or_else(|| "\u{2014}".to_string()),
+        });
         // No reading: a dash and no unit (#243, rule 39).
         let (net_value, net_unit) = split_unit(&s.network.total().text(format_rate));
         let disk_value = fd.smooth.disk_share().text_unit(|v| format!("{v:.0}"), "%");
-        let gpu_value = if s.gpu.available { (format!("{:.0}", fd.smooth.gpu), "%".to_string()) } else { ("\u{2014}".to_string(), String::new()) };
+        let gpu_value = fd.smooth.gpu_share().text_unit(|v| format!("{v:.0}"), "%");
         let st = theme::status(&pal);
         let lc = |base: Color32, l: Level| ring_color(&st, base, l);
-        let gpu_cards: Vec<Res<'_>> = if fd.gpus_separated {
+        // No GPU at all: no GPU card, rather than a card of dashes (#243, rule 42).
+        let gpu_cards: Vec<Res<'_>> = if !fd.gpu_shown() {
+            Vec::new()
+        } else if fd.gpus_separated {
             s.gpu
                 .adapters
                 .iter()
                 .enumerate()
                 .filter_map(|(i, a)| {
                     let series = fd.hist.gpu_adapter(&a.id)?;
-                    let color = lc(fd.metric("gpu"), level_of(a.utilization_pct, GPU_LEVELS));
-                    let vram = a.dedicated_used.map(|u| format!("VRAM {} \u{b7} ", vram_text(u, a.dedicated_total))).unwrap_or_default();
+                    let color = lc(fd.metric("gpu"), a.utilization().value().map_or(Level::Good, |u| level_of(u, GPU_LEVELS)));
+                    let memory = gpu_memory_footer(a.dedicated_used, a.dedicated_total, a.shared_used, a.unified).map(|m| format!("{m} \u{b7} ")).unwrap_or_default();
                     Some(Res {
                         label: format!("GPU {i}"),
                         device: Device::Gpu,
-                        frac: frac(a.utilization_pct),
+                        frac: frac(a.utilization().bar()),
                         color,
-                        value: (format!("{:.0}", a.utilization_pct), "%".to_string()),
+                        value: a.utilization().text_unit(|v| format!("{v:.0}"), "%"),
                         hardware: Hardware::Gpu,
                         lines: vec![(series, color, (0.0, 100.0))],
-                        footer: format!("{vram}{}", a.name),
+                        // Asleep said first, where the footer is never cut off (rule 44).
+                        footer: format!("{}{memory}{}", read_mark(a.read), a.name),
                         one: Some(a.id.clone()),
                     })
                 })
@@ -354,7 +367,7 @@ impl App {
             vec![Res {
                 label: "GPU".into(),
                 device: Device::Gpu,
-                frac: frac(fd.smooth.gpu),
+                frac: frac(fd.smooth.gpu_share().bar()),
                 color: lc(fd.metric("gpu"), v.levels[3]),
                 value: gpu_value,
                 hardware: Hardware::Gpu,
@@ -533,7 +546,10 @@ impl App {
         let mut cols: Vec<(&str, f32)> = vec![("CPU", 150.0), ("Memory", 92.0)];
         if c.width() >= 520.0 {
             cols.push(("Disk", 92.0));
-            cols.push(("GPU", 64.0));
+            // Only where the system has per-process GPU figures (#243), as on the Processes page.
+            if self.caps.proc.gpu && fd.gpu_shown() {
+                cols.push(("GPU", 64.0));
+            }
         }
         let table_w: f32 = cols.iter().map(|(_, w)| w).sum();
         let mut edges = Vec::new(); // right edge of each column
@@ -775,16 +791,20 @@ impl App {
         let (tiles_x, tiles_y, tiles_w) = if wide { (x + lw + GAP_X, y, rw) } else { (x, y + h + GAP_X, rw) };
         let th = if wide { (h - GAP_X) / 2.0 } else { tile_h };
         let tw = (tiles_w - GAP_X) / 2.0;
-        let gpu_value = if s.gpu.available { format!("{:.0}", fd.smooth.gpu) } else { "\u{2014}".to_string() };
-        let tiles = [
+        let mut tiles = vec![
             ("CPU", Device::Cpu, fd.smooth.cpu_share().text(|v| format!("{v:.0}")), 0usize, String::new()),
             ("Memory", Device::Memory, format!("{:.0}", fd.smooth.memory), 1, format!("{} free", format_bytes(s.memory.available as f64))),
             ("Disk", Device::Disk, fd.smooth.disk_share().text(|v| format!("{v:.0}")), 2, String::new()),
-            ("GPU", Device::Gpu, gpu_value, 3, String::new()),
         ];
+        // No GPU at all: no GPU tile; the disk tile then takes the whole row (#243, rule 42).
+        if fd.gpu_shown() {
+            tiles.push(("GPU", Device::Gpu, fd.smooth.gpu_share().text(|v| format!("{v:.0}")), 3, String::new()));
+        }
+        let n = tiles.len();
         for (i, (label, dev, value, li, free_text)) in tiles.iter().enumerate() {
             let (col, row) = (i % 2, i / 2);
-            let r = Rect::from_min_size(pos2(tiles_x + col as f32 * (tw + GAP_X), tiles_y + row as f32 * (th + GAP_X)), vec2(tw, th));
+            let span = if i + 1 == n && n % 2 == 1 { 2.0 * tw + GAP_X } else { tw };
+            let r = Rect::from_min_size(pos2(tiles_x + col as f32 * (tw + GAP_X), tiles_y + row as f32 * (th + GAP_X)), vec2(span, th));
             let level = v.levels[*li];
             let resp = ui.interact(r, ui.scope_id().with(("tile", *label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             if *dev == Device::Gpu {
@@ -815,7 +835,7 @@ impl App {
                 p.text(pos2(nr.right() + 3.0, nr.bottom() - 6.0), Align2::LEFT_BOTTOM, "%", theme::ui(15.0), pal.text_faint);
             }
             let (line, color, bold) = match level {
-                Level::Good if *li == 3 && !s.gpu.available => ("No GPU counters".to_string(), pal.text_faint, false),
+                Level::Good if *li == 3 && !s.gpu.known() && s.gpu.not_read_now() == Some(GpuRead::Asleep) => ("Asleep".to_string(), pal.text_faint, false),
                 // Nothing read this sample is not "Normal" (#243, rule 41).
                 Level::Good if value == "\u{2014}" => ("No reading".to_string(), pal.text_faint, false),
                 Level::Good => ("Normal".to_string(), pal.text_faint, false),
@@ -858,15 +878,27 @@ struct Res<'a> {
     one: Option<String>,
 }
 
-/// The app group most responsible for `b` (memory by bytes, disk by transfer rate, else CPU).
-/// "1.2 / 8.0 GB" when the size is known, else the use alone.
-fn vram_text(used: u64, total: Option<u64>) -> String {
-    match total {
-        Some(t) if t > 0 => super::performance::bytes_pair(used, t),
-        _ => format_bytes(used as f64),
+/// The start of a separate GPU card's footer for a GPU asleep (#243, rule 44), whose figures are
+/// all "\u{2014}". A held reading is not marked here: it can be the temperature alone (Windows asks
+/// an idle laptop GPU for it only now and then), which this card does not show; the GPU page
+/// says what is held.
+fn read_mark(read: GpuRead) -> &'static str {
+    match read {
+        GpuRead::Asleep => "Asleep \u{b7} ",
+        GpuRead::Now | GpuRead::Held => "",
     }
 }
 
+/// A GPU card's memory footer: "VRAM 2.0 / 12.0 GB", "VRAM 12.0 GB total", "Unified 3.2 GB" (Apple
+/// Silicon, never "VRAM"); `None` when none is reported, never "0 B" (#243, rules 42 and 43).
+fn gpu_memory_footer(used: Option<u64>, total: Option<u64>, shared_used: Option<u64>, unified: bool) -> Option<String> {
+    if unified {
+        return shared_used.map(|u| format!("Unified {}", format_bytes(u as f64)));
+    }
+    super::performance::gpu_memory(used, total).map(|m| format!("VRAM {m}"))
+}
+
+/// The app group most responsible for `b` (memory by bytes, disk by transfer rate, else CPU).
 fn leader(groups: &[AppGroup], b: Option<Bottleneck>) -> Option<&AppGroup> {
     match b {
         Some(Bottleneck::Memory) => groups.iter().max_by_key(|g| g.memory),
@@ -990,6 +1022,37 @@ pub fn proc_icon(p: &egui::Painter, r: Rect, app: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GPU card's footer (#243): the memory where reported, never "0 B"; unified memory as such,
+    /// never "VRAM" (rule 43); a GPU asleep says so first (rule 44).
+    #[test]
+    fn gpu_card_footers() {
+        assert_eq!(gpu_memory_footer(None, None, None, false), None);
+        assert_eq!(gpu_memory_footer(None, Some(8 << 30), None, false).as_deref(), Some("VRAM 8.0 GB total"));
+        assert_eq!(gpu_memory_footer(Some(1 << 30), Some(8 << 30), None, false).as_deref(), Some(format!("VRAM {}", super::super::performance::bytes_pair(1 << 30, 8 << 30)).as_str()));
+        assert_eq!(gpu_memory_footer(None, None, Some(3 << 30), true).as_deref(), Some("Unified 3.0 GB"));
+        assert_eq!(gpu_memory_footer(Some(1), Some(2), None, true), None, "unified: no dedicated figure");
+        assert_eq!([GpuRead::Now, GpuRead::Held, GpuRead::Asleep].map(read_mark), ["", "", "Asleep \u{b7} "]);
+    }
+
+    /// Whether the pages show a GPU (#243, rule 42): before the first sample, and from a sample
+    /// that lists one on; not on a machine whose samples list none.
+    #[test]
+    fn the_pages_show_a_gpu_from_the_start_or_not_at_all() {
+        let smooth = super::super::Smooth::default();
+        let shown = |snap: &crate::metrics::Snapshot, hist: &History| FrameData { snap, hist, rows: &[], smooth: &smooth, pal: theme::DARK, metric_colors: Default::default(), bloom: 0.0, phase: 0.0, glide: false, time: 0.0, show_self: false, lasting: Default::default(), gpus_separated: false, disks_separated: false }.gpu_shown();
+        let none = crate::metrics::Snapshot { seq: 1, ..Default::default() };
+        let mut hist = History::new(4);
+        assert!(shown(&crate::metrics::Snapshot::default(), &hist), "before the first sample");
+        hist.push(&none);
+        assert!(!shown(&none, &hist), "no GPU");
+        let mut listed = none.clone();
+        listed.gpu.adapters = vec![crate::metrics::GpuAdapter { id: "a".into(), ..Default::default() }];
+        assert!(shown(&listed, &hist));
+        hist.push(&listed);
+        hist.push(&none);
+        assert!(shown(&none, &hist), "a GPU gone for a while hides nothing");
+    }
 
     /// Wrapped multi-colour text and the level markers lay out and draw.
     #[test]
