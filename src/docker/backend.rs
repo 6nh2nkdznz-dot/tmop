@@ -38,12 +38,23 @@
 //!     for good, and one that just started has no CPU share for a second: a total that waited
 //!     for every container would be "—" for good, or at every start.) Totals are placed by when
 //!     they were summed, on TMOP's sample clock, a gap after a late poll.
+//!
+//! **Rules of #269** (what a missing value is; each is checked by the tests named):
+//! 66. A Windows container's figures are read as `docker stats` reads them, by the OS its message
+//!     names (`os_type`), else by the engine's ([`Platform::of`]); a Linux container's figures
+//!     are not touched. CPU: its time counts 100 ns, so the share is the change of the counter
+//!     over the 100 ns units between the engine's `preread` and `read` times `num_procs`
+//!     ([`windows_cpu_percent`]; no reading without a `preread`, a processor count, the counter of
+//!     the message before, or when the counter went back). Memory: the private working set, with
+//!     no limit and so no share of one. Block I/O: the storage's read and write bytes, as rates
+//!     like every counter (rule 63). Network as for Linux. PIDs: none. Fixtures:
+//!     `fixtures/stats_windows.json`; property: `docker::props`.
 
 use super::client::{self, Connection};
 use super::context::Context;
 use super::files;
 use super::model::{
-    cpu_percent, parse_engine_time, rate, stacks_from, Container, ContainerState, EngineInfo, EngineStatus, Image,
+    cpu_percent, engine_time_nanos, parse_engine_time, rate, stacks_from, Container, ContainerState, EngineInfo, EngineStatus, Image,
     Network, PortMapping, Stack, StatsSample, Totals, Volume,
 };
 use super::MAX_TRACKED;
@@ -1351,7 +1362,9 @@ fn abort_stats(stats: &Mutex<HashMap<String, JoinHandle<()>>>) {
 
 async fn stats_task(docker: Docker, id: String, gen: u64, inner: Arc<Inner>) {
     let mut stream = Box::pin(docker.stats(&id, Some(StatsOptions { stream: true, one_shot: false })));
-    let mut reader = StatsReader::default();
+    // A message without an `os_type` (an engine before Docker 29) is read as the engine's OS.
+    let engine_os = lock(&inner.shared).info.as_ref().map(|i| i.os_type.clone()).unwrap_or_default();
+    let mut reader = StatsReader::on_engine(engine_os);
     while let Some(item) = stream.next().await {
         if !is_current(&inner, gen) {
             return;
@@ -1370,9 +1383,16 @@ async fn stats_task(docker: Docker, id: String, gen: u64, inner: Arc<Inner>) {
 #[derive(Debug, Default)]
 pub struct StatsReader {
     prev: Option<PrevStats>,
+    /// The engine's OS, for a message that carries no `os_type` of its own (rule 66).
+    engine_os: String,
 }
 
 impl StatsReader {
+    /// A reader of the stats of an engine whose OS is `engine_os` ("linux", "windows").
+    pub fn on_engine(engine_os: impl Into<String>) -> Self {
+        Self { prev: None, engine_os: engine_os.into() }
+    }
+
     /// The sample of `resp`, which came at `now` (`local` seconds on the sample clock), and how it
     /// came; `None` for a message that carries no stats (the engine sends such empty messages for
     /// a container that has stopped).
@@ -1381,7 +1401,8 @@ impl StatsReader {
             return None;
         }
         let fresh = self.prev.is_none();
-        let (sample, next) = sample_from_stats(resp, self.prev.as_ref(), now);
+        let platform = Platform::of(resp.os_type.as_deref(), &self.engine_os);
+        let (sample, next) = sample_from_stats_on(resp, self.prev.as_ref(), now, platform);
         self.prev = Some(next);
         let preread = resp.preread.as_deref().and_then(parse_engine_time);
         Some((sample, Arrival { preread, fresh, local }))
@@ -1393,7 +1414,8 @@ impl StatsReader {
 fn is_empty_stats(resp: &api::ContainerStatsResponse) -> bool {
     let no_read = resp.read.as_deref().and_then(parse_engine_time).is_none();
     let no_cpu = resp.cpu_stats.as_ref().and_then(|c| c.cpu_usage.as_ref()).and_then(|u| u.total_usage).is_none_or(|u| u == 0);
-    let no_mem = resp.memory_stats.as_ref().and_then(|m| m.usage).is_none();
+    // A Windows container's message has no `usage`: its memory is the private working set.
+    let no_mem = resp.memory_stats.as_ref().is_none_or(|m| m.usage.is_none() && m.privateworkingset.is_none());
     no_read && no_cpu && no_mem
 }
 
@@ -1775,6 +1797,60 @@ pub fn sample_from_stats(
     prev: Option<&PrevStats>,
     now: Instant,
 ) -> (StatsSample, PrevStats) {
+    sample_from_stats_on(cur, prev, now, Platform::of(cur.os_type.as_deref(), ""))
+}
+
+/// The operating system a container's stats message is read as (rule 66), chosen as `docker
+/// stats` does (cli/command/container/stats_helpers.go): by the message's own `os_type` (engines
+/// from Docker 29 send it); where it has none, by the engine's. Anything but "windows" is read
+/// as a Linux container.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Platform {
+    #[default]
+    Linux,
+    Windows,
+}
+
+impl Platform {
+    /// The platform of a message with `message_os` (its `os_type`) on an engine of `engine_os`.
+    pub fn of(message_os: Option<&str>, engine_os: &str) -> Self {
+        let os = message_os.map(str::trim).filter(|o| !o.is_empty()).unwrap_or(engine_os.trim());
+        if os.eq_ignore_ascii_case("windows") {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+/// A Windows container's CPU share (rule 66), as `calculateCPUPercentWindows` of the `docker
+/// stats` CLI works it out: its CPU time is counted in 100 ns, between the engine's `preread`
+/// and `read` it could have used `num_procs` of them per 100 ns. No reading without a `preread`
+/// (the first message of a stream has the engine's "no time" there), without the processor count,
+/// without the counter of the message before, and when the counter went back.
+pub fn windows_cpu_percent(cur: &api::ContainerStatsResponse) -> Option<f32> {
+    let read = cur.read.as_deref().and_then(engine_time_nanos)?;
+    let preread = cur.preread.as_deref().and_then(engine_time_nanos)?;
+    let procs = u128::from(cur.num_procs.filter(|n| *n > 0)?);
+    let total = |c: Option<&api::ContainerCpuStats>| c.and_then(|c| c.cpu_usage.as_ref()).and_then(|u| u.total_usage);
+    let (now_used, before) = (total(cur.cpu_stats.as_ref())?, total(cur.precpu_stats.as_ref())?);
+    let possible = u128::try_from((read - preread) / 100).ok()?.checked_mul(procs)?;
+    if possible == 0 || now_used < before {
+        return None;
+    }
+    Some(((now_used - before) as f64 / possible as f64 * 100.0) as f32).filter(|p| p.is_finite())
+}
+
+/// [`sample_from_stats`] for a message of a known `platform` (rules 63 and 66). A Windows
+/// container has no memory limit (so no share of it) and no PIDs figure: its memory is the
+/// private working set; its block I/O is its storage's read and write bytes.
+pub fn sample_from_stats_on(
+    cur: &api::ContainerStatsResponse,
+    prev: Option<&PrevStats>,
+    now: Instant,
+    platform: Platform,
+) -> (StatsSample, PrevStats) {
+    let windows = platform == Platform::Windows;
     let cpu = cur.cpu_stats.as_ref();
     let precpu = cur.precpu_stats.as_ref();
     let total = |c: Option<&api::ContainerCpuStats>| c.and_then(|c| c.cpu_usage.as_ref()).and_then(|u| u.total_usage);
@@ -1790,14 +1866,14 @@ pub fn sample_from_stats(
         })
         .unwrap_or(1)
         .max(1);
-    let cpu_pct = cpu_percent(total(cpu), total(precpu), system(cpu), system(precpu), online);
+    let cpu_pct = if windows { windows_cpu_percent(cur) } else { cpu_percent(total(cpu), total(precpu), system(cpu), system(precpu), online) };
 
     let mem = cur.memory_stats.as_ref();
     // Page cache the kernel can drop is not counted as used (as `docker stats` does); a message
-    // without the figure counts all of the usage.
+    // without the figure counts all of the usage. Windows: the private working set, no limit.
     let cache = mem.and_then(|m| m.stats.as_ref()).and_then(|s| s.get("inactive_file").or_else(|| s.get("cache")).copied()).unwrap_or(0);
-    let mem_used = mem.and_then(|m| m.usage).map(|u| u.saturating_sub(cache));
-    let mem_limit = mem.and_then(|m| m.limit).filter(|l| *l > 0);
+    let mem_used = if windows { mem.and_then(|m| m.privateworkingset) } else { mem.and_then(|m| m.usage).map(|u| u.saturating_sub(cache)) };
+    let mem_limit = if windows { None } else { mem.and_then(|m| m.limit).filter(|l| *l > 0) };
     let mem_pct = mem_used.zip(mem_limit).map(|(u, l)| (u as f64 * 100.0 / l as f64) as f32);
 
     // Summed over the interfaces; no reading when the message has none (no networking) or one
@@ -1809,7 +1885,9 @@ pub fn sample_from_stats(
             entries.iter().filter(|e| e.op.as_deref().is_some_and(|op| op.eq_ignore_ascii_case(want))).map(|e| e.value).sum::<Option<u64>>()
         })
     };
-    let (blk_read, blk_write) = (blk("read"), blk("write"));
+    let storage = cur.storage_stats.as_ref();
+    let (blk_read, blk_write) =
+        if windows { (storage.and_then(|s| s.read_size_bytes), storage.and_then(|s| s.write_size_bytes)) } else { (blk("read"), blk("write")) };
 
     let read = cur.read.as_deref().and_then(parse_engine_time);
     // The interval: between the engine's stamps; between arrivals only without them.
@@ -1827,7 +1905,7 @@ pub fn sample_from_stats(
         net_tx_bps: rate(net_tx, prev_counter(|p| p.net_tx), dt),
         blk_read_bps: rate(blk_read, prev_counter(|p| p.blk_read), dt),
         blk_write_bps: rate(blk_write, prev_counter(|p| p.blk_write), dt),
-        pids: cur.pids_stats.as_ref().and_then(|p| p.current),
+        pids: if windows { None } else { cur.pids_stats.as_ref().and_then(|p| p.current) },
         read,
     };
     let next = PrevStats { net_rx, net_tx, blk_read, blk_write, read, at: Some(now) };
@@ -2136,6 +2214,93 @@ mod tests {
         let (s, p) = sample_from_stats(&m, None, t0);
         assert_eq!((p.net_rx, p.net_tx), (None, Some(5)));
         assert_eq!(s.net_tx_bps, None, "first message");
+    }
+
+    fn windows_stream() -> Vec<api::ContainerStatsResponse> {
+        serde_json::from_str(include_str!("fixtures/stats_windows.json")).expect("the fixture is a stats stream")
+    }
+
+    /// Rule 66: a Windows container's stream (the message shape of a Windows engine, see
+    /// `fixtures/stats_windows.json`), read as `docker stats` reads it: CPU in 100 ns against the
+    /// time between `preread` and `read` and `num_procs`, memory as the private working set with no
+    /// limit, block I/O as the storage's bytes, the network as before. Its first message has no
+    /// CPU share and no rates (never 0).
+    #[test]
+    fn a_windows_container_reads_as_docker_stats_reads_it() {
+        let t0 = Instant::now();
+        let mut reader = StatsReader::on_engine("windows");
+        let msgs = windows_stream();
+        let read = |reader: &mut StatsReader, i: usize| reader.read(&msgs[i], t0 + Duration::from_secs(i as u64), 0.0).expect("a sample").0;
+        let first = read(&mut reader, 0);
+        assert_eq!((first.cpu_pct, first.net_rx_bps, first.blk_read_bps, first.blk_write_bps), (None, None, None, None), "the first message: no share, no rates");
+        assert_eq!((first.mem_used, first.mem_limit, first.mem_pct, first.pids), (Some(104_857_600), None, None, None), "a private working set, no limit");
+        let second = read(&mut reader, 1);
+        // 12,000,000 x 100 ns of CPU in 1.0020337 s of 4 processors (the CLI's formula, by hand).
+        let want = 12_000_000.0 / (10_020_337.0 * 4.0) * 100.0;
+        assert!((second.cpu_pct.expect("a share") as f64 - want).abs() < 1e-4, "{:?} vs {want}", second.cpu_pct);
+        assert_eq!(second.mem_used, Some(125_829_120));
+        let dt = 1.0020337;
+        assert!((second.net_rx_bps.unwrap() - 20_000.0 / dt).abs() < 0.2, "network as for a Linux container");
+        assert!((second.blk_read_bps.unwrap() - 2_000_000.0 / dt).abs() < 20.0, "the storage's read bytes");
+        assert!((second.blk_write_bps.unwrap() - 500_000.0 / dt).abs() < 5.0);
+        let third = read(&mut reader, 2);
+        assert_eq!((third.cpu_pct, third.net_rx_bps, third.blk_read_bps), (Some(0.0), Some(0.0), Some(0.0)), "read both times, nothing moved: 0");
+        // The same stream from an engine that sends no `os_type` (before Docker 29): the engine's
+        // OS decides, as in the CLI. An engine of Linux reads the same bytes as a Linux container.
+        let bare: Vec<_> = msgs.iter().cloned().map(|m| api::ContainerStatsResponse { os_type: None, ..m }).collect();
+        let mut by_engine = StatsReader::on_engine("windows");
+        by_engine.read(&bare[0], t0, 0.0);
+        let (s, _) = by_engine.read(&bare[1], t0, 0.0).unwrap();
+        assert_eq!(s, second);
+        let mut linux = StatsReader::on_engine("linux");
+        linux.read(&bare[0], t0, 0.0);
+        let (s, _) = linux.read(&bare[1], t0, 0.0).unwrap();
+        assert_eq!((s.cpu_pct, s.mem_used, s.blk_read_bps), (None, None, None), "read as Linux, the Windows fields say nothing");
+        assert_eq!(Platform::of(Some("windows"), "linux"), Platform::Windows, "the message's own OS wins");
+        assert_eq!(Platform::of(Some("linux"), "windows"), Platform::Linux);
+        assert_eq!(Platform::of(Some(""), "Windows"), Platform::Windows);
+        assert_eq!(Platform::of(None, ""), Platform::Linux);
+    }
+
+    /// Rule 66, the cases that give no CPU share: no processor count, no `preread`, no counter
+    /// before, a counter that went back, no time between the stamps.
+    #[test]
+    fn a_windows_cpu_share_needs_everything_it_is_worked_out_from() {
+        let m = &windows_stream()[1];
+        assert!(windows_cpu_percent(m).is_some());
+        let none = |f: &dyn Fn(&mut api::ContainerStatsResponse)| {
+            let mut m = m.clone();
+            f(&mut m);
+            windows_cpu_percent(&m)
+        };
+        assert_eq!(none(&|m| m.num_procs = None), None);
+        assert_eq!(none(&|m| m.num_procs = Some(0)), None, "the CLI divides by nothing there and prints 0");
+        assert_eq!(none(&|m| m.preread = None), None);
+        assert_eq!(none(&|m| m.preread = Some("0001-01-01T00:00:00Z".into())), None, "the first message of a stream");
+        assert_eq!(none(&|m| m.read = m.preread.clone()), None, "no time between");
+        assert_eq!(none(&|m| m.precpu_stats = None), None);
+        assert_eq!(none(&|m| m.cpu_stats.as_mut().unwrap().cpu_usage.as_mut().unwrap().total_usage = Some(1)), None, "a counter that went back");
+    }
+
+    /// Rule 66: a Linux container's figures do not change with the Windows reading in the code
+    /// (the existing Linux tests above stay as they were); the Windows memory fields on a Linux
+    /// message are not looked at, and a message that is empty for Linux is empty for Windows.
+    #[test]
+    fn a_linux_message_ignores_the_windows_fields() {
+        let t0 = Instant::now();
+        let mut m = message("2026-12-14T10:00:00Z", "2026-12-14T09:59:59Z", (1500, 14_000), Some((500, 10_000)), 3000);
+        m.num_procs = Some(8);
+        m.memory_stats.as_mut().unwrap().privateworkingset = Some(7);
+        m.storage_stats = Some(api::ContainerStorageStats { read_size_bytes: Some(9), write_size_bytes: Some(9), ..Default::default() });
+        let (s, _) = sample_from_stats(&m, None, t0);
+        assert_eq!((s.mem_used, s.mem_limit, s.blk_read_bps, s.cpu_pct), (Some(1000), Some(4000), None, Some(50.0)));
+        let stopped = api::ContainerStatsResponse {
+            read: Some("0001-01-01T00:00:00Z".into()),
+            os_type: Some("windows".into()),
+            memory_stats: Some(api::ContainerMemoryStats::default()),
+            ..Default::default()
+        };
+        assert_eq!(StatsReader::on_engine("windows").read(&stopped, t0, 0.0), None, "a stopped container's message is not a sample");
     }
 
     /// Rule 64 at the named cases: steady messages are one run; a missed message, a late one, a

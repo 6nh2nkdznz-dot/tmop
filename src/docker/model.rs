@@ -415,6 +415,12 @@ pub fn rate(cur: Option<u64>, prev: Option<u64>, dt_secs: Option<f64>) -> Option
 /// else and for the engine's "no time" (`0001-01-01T00:00:00Z`, the `preread` of a stream's first
 /// message): any time before 1971.
 pub fn parse_engine_time(s: &str) -> Option<f64> {
+    engine_time_nanos(s).map(|ns| (ns / 1_000) as f64 / 1e6 + (ns % 1_000) as f64 / 1e9)
+}
+
+/// The same time in whole nanoseconds since 1970: what a Windows container's CPU share is worked
+/// out from (its stamps count 100 ns, finer than an `f64` of seconds since 1970 holds).
+pub fn engine_time_nanos(s: &str) -> Option<i128> {
     let s = s.trim();
     let b = s.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
@@ -426,13 +432,15 @@ pub fn parse_engine_time(s: &str) -> Option<f64> {
         return None;
     }
     let mut rest = &s[19..];
-    let mut frac = 0.0;
+    let mut nanos: i128 = 0;
     if let Some(r) = rest.strip_prefix('.') {
         let digits = r.bytes().take_while(u8::is_ascii_digit).count();
         if digits == 0 {
             return None;
         }
-        frac = format!("0.{}", &r[..digits]).parse::<f64>().ok()?;
+        // Up to nine digits count; the rest is below a nanosecond.
+        let kept = &r[..digits.min(9)];
+        nanos = kept.parse::<i128>().ok()? * 10i128.pow(9 - kept.len() as u32);
         rest = &r[digits..];
     }
     let offset = match rest {
@@ -451,7 +459,7 @@ pub fn parse_engine_time(s: &str) -> Option<f64> {
     let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let secs = (era * 146_097 + doe - 719_468) * 86_400 + h * 3600 + mi * 60 + sec - offset;
-    (secs >= 365 * 86_400).then_some(secs as f64 + frac)
+    (secs >= 365 * 86_400).then_some(secs as i128 * 1_000_000_000 + nanos)
 }
 
 #[cfg(test)]
