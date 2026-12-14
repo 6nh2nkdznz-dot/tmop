@@ -234,13 +234,13 @@ mod tests {
         let t0 = Instant::now();
         let mut h = Highlights::default();
         let mut first = base();
-        first[2].cpu_pct = 42.0;
+        first[2].cpu_pct = Some(42.0);
         h.observe(1, &first, t0, HOLD);
         let after: Vec<ProcessRow> = base().into_iter().filter(|r| r.pid != 20).collect();
         h.observe(2, &after, ms(t0, 1000), HOLD);
         assert_eq!(h.mark((20, 6), ms(t0, 1000), HOLD), Some(Mark::Exited(1.0)));
         assert_eq!(h.ghosts().len(), 1);
-        assert_eq!(h.ghosts()[0].row.cpu_pct, 42.0, "the last values");
+        assert_eq!(h.ghosts()[0].row.cpu_pct, Some(42.0), "the last values");
         let shown = h.shown_rows(&after);
         assert_eq!(shown.iter().map(|r| r.pid).collect::<Vec<_>>(), [1, 10, 20], "live rows first, then the ghost");
         // Still there at the next snapshot, gone after the hold.

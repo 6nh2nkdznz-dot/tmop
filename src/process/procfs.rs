@@ -61,23 +61,24 @@ pub fn parse_stat(s: &str) -> Option<Stat> {
     })
 }
 
-/// The fields of `/proc/<pid>/status` the process table uses; sizes in bytes.
+/// The fields of `/proc/<pid>/status` the process table uses; sizes in bytes, `None` where the
+/// line is missing (a kernel thread or a zombie has none of the memory lines) or unreadable.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Status {
     /// The effective uid (what `ps` shows as the user).
     pub euid: Option<u32>,
-    pub rss: u64,
-    pub peak_rss: u64,
+    pub rss: Option<u64>,
+    pub peak_rss: Option<u64>,
     /// Resident anonymous memory: private to the process (shared memory is `RssShmem`).
-    pub rss_anon: u64,
-    pub swap: u64,
+    pub rss_anon: Option<u64>,
+    pub swap: Option<u64>,
 }
 
 pub fn parse_status(s: &str) -> Status {
     let mut st = Status::default();
     for line in s.lines() {
         let Some((key, value)) = line.split_once(':') else { continue };
-        let kb = || value.split_ascii_whitespace().next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024;
+        let kb = || value.split_ascii_whitespace().next().and_then(|v| v.parse::<u64>().ok()).map(|k| k.saturating_mul(1024));
         match key {
             "Uid" => st.euid = value.split_ascii_whitespace().nth(1).and_then(|v| v.parse().ok()),
             "VmRSS" => st.rss = kb(),
@@ -382,8 +383,9 @@ mod tests {
     #[test]
     fn status_fields() {
         let s = parse_status(STATUS);
-        assert_eq!(s, Status { euid: Some(1001), rss: 102_400 * 1024, peak_rss: 204_800 * 1024, rss_anon: 81_920 * 1024, swap: 1024 * 1024 });
-        // Kernel threads have no memory lines.
+        assert_eq!(s, Status { euid: Some(1001), rss: Some(102_400 * 1024), peak_rss: Some(204_800 * 1024), rss_anon: Some(81_920 * 1024), swap: Some(1024 * 1024) });
+        // Kernel threads have no memory lines: no figure here (the backend makes that a real 0
+        // for a process without an address space, and no reading for any other).
         assert_eq!(parse_status("Name:\tkworker/0:1\nUid:\t0\t0\t0\t0\n"), Status { euid: Some(0), ..Default::default() });
     }
 

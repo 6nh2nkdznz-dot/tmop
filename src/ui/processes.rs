@@ -10,7 +10,7 @@ use super::theme::{self, with_alpha, Palette};
 use super::graph_map;
 use super::widgets::{self, Button, ButtonKind, ButtonSize, Dot, Icon};
 use super::{App, FrameData};
-use crate::metrics::reading::Reading;
+use crate::metrics::reading::{Total, NONE_TEXT};
 use crate::metrics::{Clock, History, SampleStamps, Series};
 use crate::pro::connections::{Conn, Proto};
 use crate::platform::{Os, OS};
@@ -157,36 +157,60 @@ enum Entry {
     More { key: (u32, i64), n: usize },
 }
 
-/// Activity totals of a subtree.
+/// Activity totals of a subtree: each the figure of the members with a reading, marked as a
+/// lower bound when some member has none, none when no member has one (#243, rule 47). Copy and
+/// allocation free: a table of hundreds of rows builds one per group row every frame.
 #[derive(Clone, Copy, Default)]
 struct Agg {
-    cpu: f32,
-    mem: u64,
-    read: f64,
-    write: f64,
+    cpu: Total,
+    mem: Total,
+    read: Total,
+    write: Total,
     /// Network send + receive.
-    net: f64,
-    /// GPU use (%); NaN without a reading (#243): `f32::max` keeps a number over it, so a group
-    /// shows its busiest member's figure and none only when no member has one.
-    gpu: f32,
-    /// Estimated watts (#226); NaN without a CPU package reading, so a sum of them is NaN too.
-    power: f32,
+    net: Total,
+    /// GPU use (%): the busiest member's, as one engine's share is not added to another's.
+    gpu: Total,
+    /// Estimated watts (#226).
+    power: Total,
 }
 
 impl Agg {
     /// The values of `r` alone.
     fn own(r: &ProcessRow) -> Self {
-        Self { cpu: r.cpu_pct, mem: r.private_working_set, read: r.read_bps, write: r.write_bps, net: r.net_send_bps + r.net_recv_bps, gpu: r.gpu().graph(), power: r.power_w.unwrap_or(f32::NAN) }
+        Self {
+            cpu: Total::of_reading(r.cpu()),
+            mem: Total::of_reading(r.memory()),
+            read: Total::of_reading(r.disk_read()),
+            write: Total::of_reading(r.disk_write()),
+            net: Total::of_reading(r.net()),
+            gpu: Total::of_reading(r.gpu()),
+            power: Total::of_reading(r.power()),
+        }
     }
 
-    /// GPU use, measured as [`ProcessRow::gpu`].
-    fn gpu(&self) -> Reading<f32> {
-        Reading::measured(Some(self.gpu))
+    /// Both together: the sums, and the busiest member's GPU use.
+    fn add(self, b: Self) -> Self {
+        Self { cpu: self.cpu.sum(b.cpu), mem: self.mem.sum(b.mem), read: self.read.sum(b.read), write: self.write.sum(b.write), net: self.net.sum(b.net), gpu: self.gpu.max(b.gpu), power: self.power.sum(b.power) }
     }
 
-    /// The estimated watts, `None` without a figure.
-    fn power(&self) -> Option<f32> {
-        Some(self.power).filter(|w| w.is_finite())
+    /// Read plus write.
+    fn disk(&self) -> Total {
+        self.read.sum(self.write)
+    }
+
+    /// The figure of column `col`, `None` for a column that is not a figure.
+    fn of(&self, col: Column) -> Option<Total> {
+        Some(match col {
+            Column::Cpu => self.cpu,
+            Column::Memory => self.mem,
+            Column::DiskRead => self.read,
+            Column::DiskWrite => self.write,
+            Column::Disk => self.disk(),
+            Column::Network => self.net,
+            Column::Gpu => self.gpu,
+            Column::Power => self.power,
+            _ => return None,
+        })
     }
 }
 
@@ -197,14 +221,7 @@ fn agg_of(i: usize, rows: &[ProcessRow], live: usize, children: &HashMap<usize, 
     let mut a = if i < live { Agg::own(&rows[i]) } else { Agg::default() };
     if depth < 32 {
         for c in children.get(&i).into_iter().flatten() {
-            let b = agg_of(*c, rows, live, children, depth + 1);
-            a.cpu += b.cpu;
-            a.mem += b.mem;
-            a.read += b.read;
-            a.write += b.write;
-            a.net += b.net;
-            a.gpu = a.gpu.max(b.gpu);
-            a.power += b.power;
+            a = a.add(agg_of(*c, rows, live, children, depth + 1));
         }
     }
     a
@@ -235,30 +252,19 @@ fn parent_in(rows: &[ProcessRow], by_pid: &HashMap<u32, usize>, i: usize) -> Opt
 }
 
 /// Sorts entries by `col`; an entry in `aggs` (a group) sorts by the totals it shows instead of its
-/// own process's value, so a group of busy children ranks by what its row reads.
+/// own process's value, so a group of busy children ranks by what its row reads (a lower bound by
+/// its known part). No reading sorts below every figure, and equal figures fall back to the name
+/// and PID: a total order, so the list does not shuffle between updates (rule 48).
 fn sort_entries(v: &mut [usize], rows: &[ProcessRow], aggs: &HashMap<usize, Agg>, col: Column, desc: bool) {
-    let f = |x: f64, y: f64| x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
-    let own = |i: usize| Agg::own(&rows[i]);
     v.sort_by(|a, b| {
-        let o = match col {
-            Column::Cpu | Column::Memory | Column::DiskRead | Column::DiskWrite | Column::Disk | Column::Network | Column::Gpu | Column::Power if aggs.contains_key(a) || aggs.contains_key(b) => {
-                let (x, y) = (aggs.get(a).copied().unwrap_or_else(|| own(*a)), aggs.get(b).copied().unwrap_or_else(|| own(*b)));
-                match col {
-                    Column::Cpu => f(x.cpu as f64, y.cpu as f64),
-                    Column::Memory => x.mem.cmp(&y.mem),
-                    Column::DiskRead => f(x.read, y.read),
-                    Column::DiskWrite => f(x.write, y.write),
-                    Column::Disk => f(x.read + x.write, y.read + y.write),
-                    Column::Network => f(x.net, y.net),
-                    // No figure sorts below every figure (never a NaN in the comparison).
-                    Column::Power => f(x.power().map_or(-1.0, f64::from), y.power().map_or(-1.0, f64::from)),
-                    _ => f(x.gpu().value().map_or(-1.0, f64::from), y.gpu().value().map_or(-1.0, f64::from)),
-                }
+        let o = match (aggs.get(a).and_then(|x| x.of(col)), aggs.get(b).and_then(|y| y.of(col))) {
+            (None, None) => process::compare(&rows[*a], &rows[*b], col),
+            (x, y) => {
+                let key = |t: Option<Total>, i: usize| t.map_or_else(|| process::sort_key(&rows[i], col), Total::key);
+                key(x, *a).total_cmp(&key(y, *b))
             }
-            _ => process::compare(&rows[*a], &rows[*b], col),
         };
-        // Equal values keep a fixed order (by name), so the list does not shuffle between updates.
-        let o = o.then_with(|| process::compare(&rows[*a], &rows[*b], Column::Name));
+        let o = o.then_with(|| process::compare(&rows[*a], &rows[*b], Column::Name)).then_with(|| rows[*a].pid.cmp(&rows[*b].pid));
         if desc {
             o.reverse()
         } else {
@@ -381,27 +387,27 @@ fn push_root(i: usize, t: &TreeCtx<'_>, out: &mut Built) {
     }
 }
 
-/// CPU and memory trend of a group: its members' samples added up, newest aligned.
+/// CPU and memory trend of a group: its members' samples added up, newest aligned. A moment no
+/// member has a reading of is a gap (rule 47); an exited member, or one without a reading then,
+/// adds nothing.
 fn summed_spark(rows: &[ProcessRow], members: &[usize], spark: &HashMap<(u32, i64), (Series, Series)>) -> (Series, Series) {
-    let mut cpu = [0.0f32; SPARK_LEN];
-    let mut mem = [0.0f32; SPARK_LEN];
+    let mut cpu = [f32::NAN; SPARK_LEN];
+    let mut mem = [f32::NAN; SPARK_LEN];
     let mut len = 0;
+    let add = |sum: &mut [f32; SPARK_LEN], s: &Series| {
+        let n = s.values.len().min(SPARK_LEN);
+        for (k, v) in s.values.iter().skip(s.values.len() - n).enumerate() {
+            if !v.is_nan() {
+                let at = &mut sum[SPARK_LEN - n + k];
+                *at = if at.is_nan() { *v } else { *at + v };
+            }
+        }
+        n
+    };
     for m in members {
         let Some((c, mm)) = spark.get(&(rows[*m].pid, rows[*m].create_time)) else { continue };
-        let n = c.values.len().min(SPARK_LEN);
-        len = len.max(n);
-        // An exited member adds nothing from then on (NaN) and does not break the group's trend.
-        for (k, v) in c.values.iter().skip(c.values.len() - n).enumerate() {
-            if !v.is_nan() {
-                cpu[SPARK_LEN - n + k] += v;
-            }
-        }
-        let n = mm.values.len().min(SPARK_LEN);
-        for (k, v) in mm.values.iter().skip(mm.values.len() - n).enumerate() {
-            if !v.is_nan() {
-                mem[SPARK_LEN - n + k] += v;
-            }
-        }
+        len = len.max(add(&mut cpu, c));
+        add(&mut mem, mm);
     }
     let (mut c, mut m) = (Series::new(SPARK_LEN), Series::new(SPARK_LEN));
     for k in SPARK_LEN - len..SPARK_LEN {
@@ -421,8 +427,9 @@ fn update_trends(spark: &mut HashMap<(u32, i64), (Series, Series)>, times: &mut 
     }
     for r in rows {
         let e = spark.entry((r.pid, r.create_time)).or_insert_with(|| (Series::new(SPARK_LEN), Series::new(SPARK_LEN)));
-        e.0.push(r.cpu_pct);
-        e.1.push(r.private_working_set as f32);
+        // No reading is a gap in the trend, never 0 (rule 46).
+        e.0.push(r.cpu().graph());
+        e.1.push(r.memory().graph());
     }
     // `shown` lists the live rows first, then the exited ones.
     for r in shown.get(rows.len()..).unwrap_or_default() {
@@ -462,8 +469,8 @@ fn follow_selection(proc: &mut ProcState, hist: &History, seq: u64, r: Option<&P
     if !proc.sel_times.take(hist, seq, SEL_LEN) {
         return false;
     }
-    // No GPU reading is a gap in its trend, never 0 (#243).
-    let values = [r.cpu_pct, r.private_working_set as f32, (r.read_bps + r.write_bps) as f32, r.gpu().graph()];
+    // No reading is a gap in its trend, never 0 (#243, rule 46).
+    let values = [r.cpu().graph(), r.memory().graph(), r.disk().graph(), r.gpu().graph()];
     for (s, v) in [&mut proc.sel_cpu, &mut proc.sel_mem, &mut proc.sel_disk, &mut proc.sel_gpu].into_iter().zip(values) {
         if let Some(s) = s.as_mut() {
             s.push(v);
@@ -1120,8 +1127,8 @@ impl App {
         let bar_room = if sel_row.is_some() { 64.0 } else { 0.0 };
         let table_rect = Rect::from_min_max(pos2(area.left(), tabs_rect.bottom() + 12.0), pos2(area.right(), (area.bottom() - bar_room).max(tabs_rect.bottom() + 80.0)));
 
-        let max_mem = visible.iter().map(|i| rows[*i].private_working_set).max().unwrap_or(1).max(1) as f32;
-        let max_io = visible.iter().map(|i| rows[*i].read_bps.max(rows[*i].write_bps)).fold(0.0f64, f64::max).max(1.0) as f32;
+        let max_mem = visible.iter().filter_map(|i| rows[*i].private_working_set).max().unwrap_or(1).max(1) as f32;
+        let max_io = visible.iter().flat_map(|i| [rows[*i].read_bps, rows[*i].write_bps]).flatten().fold(0.0f64, f64::max).max(1.0) as f32;
         let span = trend_span(self.proc.spark_times.clock(), iv);
         let proc_caps = self.caps.proc;
         // The pids that host a service, for "Go to services": unknown until the list is read (it is
@@ -1479,9 +1486,12 @@ impl App {
             kit::floating_bar(ui, area, "proc-selection", |ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
                 ui.label(RichText::new(format!("{} selected", r.name)).font(theme::semibold(13.0)).color(pal.text));
-                let mut info = format!("{n} process{} \u{b7} {:.1}% CPU \u{b7} {}", if n == 1 { "" } else { "es" }, self.shown_cpu(agg.cpu, logical), format_bytes(agg.mem as f64));
+                // A dash after its name for no reading, "≥" for a lower bound (rules 46, 47).
+                let cpu = if agg.cpu.value().is_some() { agg.cpu.text(|c| format!("{:.1}% CPU", self.shown_cpu(c as f32, logical))) } else { format!("CPU {NONE_TEXT}") };
+                let mem = if agg.mem.value().is_some() { agg.mem.text(format_bytes) } else { format!("memory {NONE_TEXT}") };
+                let mut info = format!("{n} process{} \u{b7} {cpu} \u{b7} {mem}", if n == 1 { "" } else { "es" });
                 if self.column_visible(Column::Power) {
-                    info.push_str(&format!(" \u{b7} {} (est.)", process::power::format_watts(agg.power())));
+                    info.push_str(&format!(" \u{b7} {} (est.)", agg.power.text(|w| process::power::format_watts(Some(w as f32)))));
                 }
                 ui.label(RichText::new(info).font(theme::mono(12.0)).color(pal.text_dim));
                 let (label, action) = if r.status == Status::Suspended { ("Resume", Action::Resume) } else { ("Suspend", Action::Suspend) };
@@ -1658,9 +1668,10 @@ impl App {
                 // GPU only where the system has per-process GPU figures (#243): not on macOS.
                 let gpu_col = self.caps.proc.gpu_details;
                 let cols = kit::hsplit(inner, if gpu_col { &[1.0; 4] } else { &[1.0; 3] }, 20.0);
-                let cpu_txt = format!("{:.1}", self.shown_cpu(r.cpu_pct, logical));
-                let mem_txt = format_bytes(r.private_working_set as f64);
-                let disk_txt = format_rate(r.read_bps + r.write_bps);
+                // A figure TMOP could not read is a dash with no unit after it, never 0 (rule 46).
+                let (cpu_txt, cpu_unit) = r.cpu().text_unit(|c| format!("{:.1}", self.shown_cpu(c, logical)), "%");
+                let mem_txt = r.memory().text(|m| format_bytes(m as f64));
+                let disk_txt = r.disk().text(format_rate);
                 // A process without a GPU reading (Linux: one TMOP could not read) is a dash, never 0.
                 let (gpu_txt, gpu_unit) = r.gpu().text_unit(|g| format!("{g:.0}"), "%");
                 let mem_range = self.proc.sel_mem.as_ref().map(|s| auto_range(s, s.max() * 0.02)).unwrap_or((0.0, 1.0));
@@ -1668,7 +1679,7 @@ impl App {
                 let disk_hi = self.proc.sel_disk.as_ref().map(|s| s.max().max(64.0 * 1024.0)).unwrap_or(1.0);
                 let gpu_hi = self.proc.sel_gpu.as_ref().map(|s| (s.max() * 1.25).max(5.0)).unwrap_or(5.0);
                 let mut cells = vec![
-                    ResColumn { label: "CPU", value: &cpu_txt, unit: "%", series: self.proc.sel_cpu.as_ref(), color: fd.metric("cpu"), range: (0.0, cpu_hi) },
+                    ResColumn { label: "CPU", value: &cpu_txt, unit: &cpu_unit, series: self.proc.sel_cpu.as_ref(), color: fd.metric("cpu"), range: (0.0, cpu_hi) },
                     ResColumn { label: "Memory", value: split_unit(&mem_txt).0, unit: split_unit(&mem_txt).1, series: self.proc.sel_mem.as_ref(), color: fd.metric("memory"), range: mem_range },
                     ResColumn { label: "Disk", value: split_unit(&disk_txt).0, unit: split_unit(&disk_txt).1, series: self.proc.sel_disk.as_ref(), color: fd.metric("disk"), range: (0.0, disk_hi) },
                 ];
@@ -1769,7 +1780,9 @@ impl App {
             (pid, None) => format!("({pid})"),
         };
         let caps = self.caps.proc;
-        let threads = if caps.handles { format!("{} \u{b7} {} {}", r.threads, r.handles, process::handles_word()) } else { r.threads.to_string() };
+        // Each figure a dash where TMOP could not read it (rule 46).
+        let num = |v: Option<u32>| v.map_or_else(dash, |v| v.to_string());
+        let threads = if caps.handles { format!("{} \u{b7} {} {}", num(r.threads), num(r.handles), process::handles_word()) } else { num(r.threads) };
         let mut facts = vec![
             ("App", format!("{group} \u{b7} {group_n} process{}", if group_n == 1 { "" } else { "es" }), false, None),
             ("Parent", parent_text, true, parent.map(|_| st.info)),
@@ -1779,10 +1792,10 @@ impl App {
             ("Threads", threads, true, None),
             ("Status", r.status.label().to_string(), false, None),
             ("Architecture", if r.arch.is_empty() { dash() } else { r.arch.to_string() }, false, None),
-            ("CPU", format!("{:.1}% \u{b7} {}", self.shown_cpu(r.cpu_pct, logical), format_cpu_time(r.cpu_time)), true, None),
-            ("Working set", format!("{} (peak {})", format_bytes(r.working_set as f64), format_bytes(r.peak_working_set as f64)), true, None),
-            ("Commit", format_bytes(r.commit as f64), true, None),
-            ("Page faults", r.page_faults.to_string(), true, None),
+            ("CPU", format!("{} \u{b7} {}", r.cpu().text(|c| format!("{:.1}%", self.shown_cpu(c, logical))), r.cpu_total().text(format_cpu_time)), true, None),
+            ("Working set", format!("{} (peak {})", r.working().text(|v| format_bytes(v as f64)), r.peak_memory().text(|v| format_bytes(v as f64))), true, None),
+            ("Commit", r.commit_size().text(|v| format_bytes(v as f64)), true, None),
+            ("Page faults", r.faults().text(|v| v.to_string()), true, None),
             ("Session", r.session_id.to_string(), true, None),
         ];
         facts.retain(|f| (f.0 != "Architecture" || caps.arch) && (f.0 != "Session" || caps.session));
@@ -2056,14 +2069,15 @@ fn cell_ui(ui: &mut egui::Ui, r: &ProcessRow, pc: PCol, pal: &Palette, cx: CellC
         0.0
     } else {
         match c {
-            Column::Cpu => (a.cpu / 8.0).clamp(0.0, 1.0),
-            Column::Memory => (a.mem as f32 / cx.max_mem).clamp(0.0, 1.0).sqrt() * 0.8,
-            Column::DiskRead => (a.read as f32 / cx.max_io).clamp(0.0, 1.0).sqrt(),
-            Column::DiskWrite => (a.write as f32 / cx.max_io).clamp(0.0, 1.0).sqrt(),
-            Column::Disk => ((a.read + a.write) as f32 / (2.0 * cx.max_io)).clamp(0.0, 1.0).sqrt(),
-            Column::Network if !cx.net_off => (a.net as f32 / NET_HOT).clamp(0.0, 1.0).sqrt(),
-            Column::Gpu => (a.gpu().bar() / 15.0).clamp(0.0, 1.0),
-            Column::Power => (a.power().unwrap_or(0.0) / POWER_HOT).clamp(0.0, 1.0).sqrt(),
+            // From the known part; no reading is no heat (rule 46).
+            Column::Cpu => (a.cpu.bar() / 8.0).clamp(0.0, 1.0),
+            Column::Memory => (a.mem.bar() / cx.max_mem).clamp(0.0, 1.0).sqrt() * 0.8,
+            Column::DiskRead => (a.read.bar() / cx.max_io).clamp(0.0, 1.0).sqrt(),
+            Column::DiskWrite => (a.write.bar() / cx.max_io).clamp(0.0, 1.0).sqrt(),
+            Column::Disk => (a.disk().bar() / (2.0 * cx.max_io)).clamp(0.0, 1.0).sqrt(),
+            Column::Network if !cx.net_off => (a.net.bar() / NET_HOT).clamp(0.0, 1.0).sqrt(),
+            Column::Gpu => (a.gpu.bar() / 15.0).clamp(0.0, 1.0),
+            Column::Power => (a.power.bar() / POWER_HOT).clamp(0.0, 1.0).sqrt(),
             _ => 0.0,
         }
     };
@@ -2116,14 +2130,14 @@ fn cell_ui(ui: &mut egui::Ui, r: &ProcessRow, pc: PCol, pal: &Palette, cx: CellC
         pal.text
     };
     let hot = match c {
-        Column::Cpu => a.cpu >= 10.0,
-        Column::Memory => a.mem >= 1 << 30,
-        Column::DiskRead => a.read >= 10.0 * 1048576.0,
-        Column::DiskWrite => a.write >= 10.0 * 1048576.0,
-        Column::Disk => a.read + a.write >= 10.0 * 1048576.0,
-        Column::Network => !cx.net_off && a.net >= NET_HOT as f64,
-        Column::Gpu => a.gpu().value().is_some_and(|g| g >= 20.0),
-        Column::Power => a.power().is_some_and(|w| w >= POWER_HOT),
+        Column::Cpu => a.cpu.bar() >= 10.0,
+        Column::Memory => a.mem.bar() >= (1u64 << 30) as f32,
+        Column::DiskRead => a.read.bar() >= 10.0 * 1048576.0,
+        Column::DiskWrite => a.write.bar() >= 10.0 * 1048576.0,
+        Column::Disk => a.disk().bar() >= 10.0 * 1048576.0,
+        Column::Network => !cx.net_off && a.net.bar() >= NET_HOT,
+        Column::Gpu => a.gpu.bar() >= 20.0,
+        Column::Power => a.power.bar() >= POWER_HOT,
         _ => false,
     };
     let color = if cx.dim {
@@ -2233,6 +2247,8 @@ fn cell_ui(ui: &mut egui::Ui, r: &ProcessRow, pc: PCol, pal: &Palette, cx: CellC
         }
         PCol::Data(c) => {
             let text = cell_text(r, c, &cx);
+            // A dash is quieter than a figure: the table reads no noisier for it.
+            let color = if text == NONE_TEXT && !cx.selected { pal.text_faint } else { color };
             let p = ui.painter();
             if pc.right() {
                 p.with_clip_rect(rect).text(pos2(rect.right() - 10.0, cy), Align2::RIGHT_CENTER, &text, font, color);
@@ -2245,24 +2261,25 @@ fn cell_ui(ui: &mut egui::Ui, r: &ProcessRow, pc: PCol, pal: &Palette, cx: CellC
 }
 
 /// The text of the cell of `r` in the column `c`, as the table shows it: the totals of a
-/// collapsed group in the activity columns, "\u{2014}" for the PID of a collapsed group and for the
-/// network figure while the counters do not run. A collapsed node of the tree view has no totals
-/// and shows its own figures and PID.
+/// collapsed group in the activity columns (after "≥ " when some member has no reading, rule 47),
+/// "\u{2014}" for a figure without a reading (rule 46), for the PID of a collapsed group and for
+/// the network figure while the counters do not run. A collapsed node of the tree view has no
+/// totals and shows its own figures and PID.
 fn cell_text(r: &ProcessRow, c: Column, cx: &CellCtx<'_>) -> String {
     let a = cx.agg.unwrap_or_else(|| Agg::own(r));
-    let cpu = if cx.per_core { a.cpu * cx.logical.max(1) as f32 } else { a.cpu };
+    let per_core = if cx.per_core { cx.logical.max(1) as f64 } else { 1.0 };
     match c {
-        Column::Pid if cx.agg.is_some() && cx.kids > 0 && !cx.open => "\u{2014}".to_string(),
-        Column::Cpu => format!("{cpu:.1}%"),
-        Column::Memory => format_bytes(a.mem as f64),
-        Column::DiskRead => format_rate(a.read),
-        Column::DiskWrite => format_rate(a.write),
-        Column::Disk => format_rate(a.read + a.write),
+        Column::Pid if cx.agg.is_some() && cx.kids > 0 && !cx.open => NONE_TEXT.to_string(),
+        Column::Cpu => a.cpu.text(|v| format!("{:.1}%", v * per_core)),
+        Column::Memory => a.mem.text(format_bytes),
+        Column::DiskRead => a.read.text(format_rate),
+        Column::DiskWrite => a.write.text(format_rate),
+        Column::Disk => a.disk().text(format_rate),
         // No figure while the counters do not run (not elevated); the header says why.
-        Column::Network if cx.net_off => "\u{2014}".to_string(),
-        Column::Network => format_rate(a.net),
-        Column::Gpu => a.gpu().text(|g| format!("{g:.1}%")),
-        Column::Power => process::power::format_watts(a.power()),
+        Column::Network if cx.net_off => NONE_TEXT.to_string(),
+        Column::Network => a.net.text(format_rate),
+        Column::Gpu => a.gpu.text(|g| format!("{g:.1}%")),
+        Column::Power => a.power.text(|w| process::power::format_watts(Some(w as f32))),
         _ => cell(r, c),
     }
 }
@@ -2283,7 +2300,8 @@ fn csv_of(rows: &[ProcessRow], live: usize, entries: &[Entry], agg: &HashMap<usi
                 continue;
             }
             let cx = CellCtx { max_mem: 1.0, max_io: 1.0, selected: false, depth: *depth, kids: *kids, open: *open, size: 1, agg: agg.get(idx).copied(), logical, per_core, trend: None, clock: None, mem_color: Color32::TRANSPARENT, st: theme::status(&theme::DARK), net_off, tree: false, dim: false, mark: None, exited: false };
-            lines.push(data.iter().map(|c| cell_text(&rows[*idx], *c, &cx)).collect());
+            // No reading is an empty cell (rule 46), as the PID of a collapsed group.
+            lines.push(data.iter().map(|c| Some(cell_text(&rows[*idx], *c, &cx)).filter(|t| t != NONE_TEXT).unwrap_or_default()).collect());
         }
     }
     super::csv::document(&header, &lines)
@@ -2305,26 +2323,27 @@ pub fn cell(r: &ProcessRow, c: Column) -> String {
         Column::Pid => r.pid.to_string(),
         Column::Status => r.status.label().into(),
         Column::User => r.user.clone().unwrap_or_else(denied),
-        Column::Cpu => format!("{:.1}%", r.cpu_pct),
-        Column::Memory => format_bytes(r.private_working_set as f64),
-        Column::DiskRead => format_rate(r.read_bps),
-        Column::DiskWrite => format_rate(r.write_bps),
-        Column::Disk => format_rate(r.io_bps),
-        Column::Network => format_rate(r.net_send_bps + r.net_recv_bps),
+        // A figure TMOP could not read is a dash (rule 46).
+        Column::Cpu => r.cpu().text(|v| format!("{v:.1}%")),
+        Column::Memory => r.memory().text(|v| format_bytes(v as f64)),
+        Column::DiskRead => r.disk_read().text(format_rate),
+        Column::DiskWrite => r.disk_write().text(format_rate),
+        Column::Disk => r.disk().text(format_rate),
+        Column::Network => r.net().text(format_rate),
         Column::Gpu => r.gpu().text(|g| format!("{g:.1}%")),
         Column::Power => process::power::format_watts(r.power_w),
-        Column::PeakMemory => format_bytes(r.peak_working_set as f64),
-        Column::PageFaults => r.page_faults.to_string(),
+        Column::PeakMemory => r.peak_memory().text(|v| format_bytes(v as f64)),
+        Column::PageFaults => r.faults().text(|v| v.to_string()),
         Column::Architecture => r.arch.to_string(),
         Column::CommandLine => r.command_line.clone().unwrap_or_else(denied),
         Column::Description => r.description.clone().unwrap_or_default(),
-        Column::Threads => r.threads.to_string(),
-        Column::Handles => r.handles.to_string(),
+        Column::Threads => r.thread_count().text(|v| v.to_string()),
+        Column::Handles => r.handle_count().text(|v| v.to_string()),
         Column::Session => r.session_id.to_string(),
         Column::Priority => r.base_priority.to_string(),
         Column::ParentPid => r.parent_pid.to_string(),
-        Column::CpuTime => format_cpu_time(r.cpu_time),
-        Column::Commit => format_bytes(r.commit as f64),
+        Column::CpuTime => r.cpu_total().text(format_cpu_time),
+        Column::Commit => r.commit_size().text(|v| format_bytes(v as f64)),
         Column::Path => r.path.clone().unwrap_or_else(denied),
     }
 }
@@ -2452,7 +2471,8 @@ mod tests {
     use super::*;
 
     fn row(pid: u32, ppid: u32, ct: i64, name: &str) -> ProcessRow {
-        ProcessRow { pid, parent_pid: ppid, create_time: ct, name: name.into(), ..Default::default() }
+        // A process read in full that uses nothing (the figures 0, not "no reading").
+        ProcessRow { pid, parent_pid: ppid, create_time: ct, name: name.into(), cpu_pct: Some(0.0), private_working_set: Some(0), read_bps: Some(0.0), write_bps: Some(0.0), io_bps: Some(0.0), ..Default::default() }
     }
 
     /// The CSV of the Processes table lists the data columns in the order shown (no trends), a
@@ -2460,13 +2480,14 @@ mod tests {
     #[test]
     fn csv_lists_the_rows_as_shown() {
         let mut a = row(10, 1, 1, "=evil.exe");
-        a.cpu_pct = 12.3;
+        a.cpu_pct = Some(12.3);
         let b = row(11, 10, 2, "child, one");
         let rows = vec![a, b];
         let entries = vec![Entry::Group("Apps", 1), Entry::Row { idx: 0, depth: 0, kids: 1, open: false }, Entry::More { key: (10, 1), n: 3 }];
-        let agg: HashMap<usize, Agg> = HashMap::from([(0, Agg { cpu: 20.0, mem: 3 << 20, ..Default::default() })]);
+        let agg: HashMap<usize, Agg> = HashMap::from([(0, Agg { cpu: Total::of(Some(20.0)), mem: Total::of(Some((3 << 20) as f64)), ..Default::default() })]);
         let cols = [PCol::Data(Column::Name), PCol::Data(Column::Cpu), PCol::CpuTrend, PCol::Data(Column::Pid), PCol::Data(Column::Memory)];
-        assert_eq!(csv_of(&rows, rows.len(), &entries, &agg, &cols, false, 4, false, "60 s"), format!("Name,CPU,PID,Memory\r\n'=evil.exe,20.0%,\u{2014},{}\r\n", format_bytes((3 << 20) as f64)));
+        // The PID of a collapsed group is not a figure: an empty cell, as no reading is.
+        assert_eq!(csv_of(&rows, rows.len(), &entries, &agg, &cols, false, 4, false, "60 s"), format!("Name,CPU,PID,Memory\r\n'=evil.exe,20.0%,,{}\r\n", format_bytes((3 << 20) as f64)));
         // An open group lists its own figures and PID, and a child its name quoted.
         let entries = vec![Entry::Row { idx: 1, depth: 1, kids: 0, open: false }];
         assert_eq!(csv_of(&rows, rows.len(), &entries, &HashMap::new(), &cols[..2], true, 4, false, ""), "Name,CPU\r\n\"child, one\",0.0%\r\n");
@@ -2475,8 +2496,8 @@ mod tests {
     /// A small tree: init > shell > (cargo > rustc, vim), and a lone root.
     fn tree_sample() -> Vec<ProcessRow> {
         let mut rows = vec![row(1, 0, 1, "init"), row(2, 1, 2, "shell"), row(3, 2, 3, "cargo"), row(4, 3, 4, "rustc"), row(5, 2, 5, "vim"), row(9, 0, 1, "lone")];
-        rows[2].cpu_pct = 2.5;
-        rows[3].cpu_pct = 40.0;
+        rows[2].cpu_pct = Some(2.5);
+        rows[3].cpu_pct = Some(40.0);
         rows
     }
 
@@ -2790,8 +2811,8 @@ mod tests {
     #[test]
     fn linux_groups_start_below_init_and_match_end_task_tree() {
         let busy = |mut r: ProcessRow, cpu: f32| {
-            r.cpu_pct = cpu;
-            r.private_working_set = 1000;
+            r.cpu_pct = Some(cpu);
+            r.private_working_set = Some(1000);
             r
         };
         let rows = vec![
@@ -2817,7 +2838,7 @@ mod tests {
             members_of(head, &g.children, &mut members, 0);
             let mut pids: Vec<u32> = members.iter().map(|i| rows[*i].pid).collect();
             let a = agg_of(head, &rows, rows.len(), &g.children, 0);
-            assert_eq!(a.cpu, members.iter().map(|i| rows[*i].cpu_pct).sum::<f32>());
+            assert_eq!(a.cpu.value(), Some(members.iter().filter_map(|i| rows[*i].cpu_pct).map(f64::from).sum::<f64>()));
             // The launchers are rows of their own; End task tree on them reaches further (its
             // dialog names the count), so the comparison holds for the other groups.
             if pgroup::is_launcher(Os::Linux, &rows[head]) {
@@ -2838,13 +2859,13 @@ mod tests {
     fn groups_sort_by_the_totals_they_show() {
         // A host process idling itself but with a busy child, beside a lone busier process.
         let mut host = row(10, 1, 5, "svchost.exe");
-        host.cpu_pct = 0.1;
+        host.cpu_pct = Some(0.1);
         let mut child = row(11, 10, 6, "worker.exe");
-        child.cpu_pct = 9.0;
-        child.read_bps = 5e6;
+        child.cpu_pct = Some(9.0);
+        child.read_bps = Some(5e6);
         let mut lone = row(20, 1, 7, "busy.exe");
-        lone.cpu_pct = 5.0;
-        lone.read_bps = 1e6;
+        lone.cpu_pct = Some(5.0);
+        lone.read_bps = Some(1e6);
         let rows = vec![host, child, lone];
         let visible = vec![0, 1, 2];
         for col in [Column::Cpu, Column::Disk, Column::DiskRead] {
@@ -2870,17 +2891,17 @@ mod tests {
 
         // A host with a busy child, beside a lone process; the split of a 44 W sample.
         let mut host = row(10, 1, 5, "svchost.exe");
-        host.cpu_pct = 0.1;
+        host.cpu_pct = Some(0.1);
         let mut child = row(11, 10, 6, "worker.exe");
-        child.cpu_pct = 9.0;
+        child.cpu_pct = Some(9.0);
         let mut lone = row(20, 1, 7, "busy.exe");
-        lone.cpu_pct = 5.0;
+        lone.cpu_pct = Some(5.0);
         let mut rows = vec![host, child, lone];
         process::power::split(&mut rows, Some(44.0), Some(29.0), 0.0);
         let visible = vec![0, 1, 2];
         let g = group_rows(Os::Windows, &rows, &visible, true, Column::Power, true, rows.len());
         assert_eq!(g.bg, vec![0, 2], "the group ranks by its total");
-        let total = g.aggs[&0].power().unwrap();
+        let total = g.aggs[&0].power.value().unwrap() as f32;
         assert!((total - rows[0].power_w.unwrap() - rows[1].power_w.unwrap()).abs() < 1e-4, "{total}");
         let all: f32 = rows.iter().filter_map(|r| r.power_w).sum();
         assert!((all - 15.0).abs() < 1e-3, "the 15 W above idle, all of it: {all}");
@@ -2893,12 +2914,13 @@ mod tests {
         // An exited member still listed adds nothing; a sample without a reading shows dashes.
         let shown = vec![rows[0].clone(), rows[2].clone(), rows[1].clone()];
         let g = group_rows(Os::Windows, &shown, &visible, true, Column::Power, true, 2);
-        assert_eq!(g.aggs[&0].power(), shown[0].power_w);
+        assert_eq!(g.aggs[&0].power.value(), shown[0].power_w.map(f64::from));
         process::power::split(&mut rows, None, Some(29.0), 0.0);
         let g = group_rows(Os::Windows, &rows, &visible, true, Column::Power, true, rows.len());
-        assert_eq!(g.aggs[&0].power(), None);
+        assert_eq!(g.aggs[&0].power.value(), None);
         let csv = csv_of(&rows, rows.len(), &entries, &g.aggs, &cols, false, 16, false, "");
-        assert_eq!(csv, "Name,Power (est.)\r\nsvchost.exe,\u{2014}\r\nbusy.exe,\u{2014}\r\n");
+        // No reading is an empty CSV cell (rule 46).
+        assert_eq!(csv, "Name,Power (est.)\r\nsvchost.exe,\r\nbusy.exe,\r\n");
         assert_eq!(power_fact(None, None), "\u{2014}");
         // Sorting rows with and without a figure (an exited row keeps its last one) is a total order.
         let mut mixed: Vec<ProcessRow> = (0..50u32).map(|k| ProcessRow { power_w: (k % 3 != 0).then_some(k as f32), ..row(100 + k, 1, k as i64, "p") }).collect();
@@ -3059,9 +3081,9 @@ mod tests {
         let t0 = Instant::now();
         let hold = Duration::from_secs(2);
         let busy = |mut r: ProcessRow, cpu: f32, mem: u64| {
-            r.cpu_pct = cpu;
-            r.private_working_set = mem;
-            r.read_bps = 1e6;
+            r.cpu_pct = Some(cpu);
+            r.private_working_set = Some(mem);
+            r.read_bps = Some(1e6);
             r
         };
         let mut app = busy(row(10, 1, 5, "app.exe"), 1.0, 100);
@@ -3077,9 +3099,9 @@ mod tests {
         let visible: Vec<usize> = (0..shown.len()).collect();
         let g = group_rows(Os::Windows, &shown, &visible, true, Column::Cpu, true, live.len());
         let a = g.aggs[&at((10, 5))];
-        assert_eq!((a.cpu, a.mem, a.read), (3.0, 300, 2e6), "app + child, not the exited 50 %");
+        assert_eq!((a.cpu.value(), a.mem.value(), a.read.value()), (Some(3.0), Some(300.0), Some(2e6)), "app + child, not the exited 50 %");
         let host = g.aggs[&at((30, 8))];
-        assert_eq!((host.cpu, host.mem), (4.0, 40), "an exited parent totals its live worker only");
+        assert_eq!((host.cpu.value(), host.mem.value()), (Some(4.0), Some(40.0)), "an exited parent totals its live worker only");
         // A plain row sorts by the figure it shows: the exited leaf keeps its place by its last 50 %.
         assert_eq!(g.children[&at((10, 5))], vec![at((12, 7)), at((11, 6))]);
         // Groups sort by their live totals: the app (3 %) ranks below worker.exe (4 %), which it
@@ -3088,19 +3110,19 @@ mod tests {
         sort_entries(&mut order, &shown, &g.aggs, Column::Cpu, true);
         assert_eq!(order, [at((31, 9)), at((10, 5))]);
         // The exited row alone still shows its last values.
-        assert_eq!(shown[at((12, 7))].cpu_pct, 50.0);
+        assert_eq!(shown[at((12, 7))].cpu_pct, Some(50.0));
         // Collapsed app in the list and in the CSV.
         let (expanded, show_all) = (HashSet::new(), HashSet::new());
         let t = TreeCtx { rows: &shown, children: &g.children, expanded: &expanded, show_all: &show_all, live: live.len() };
         let mut b = Built::default();
         push_root(at((10, 5)), &t, &mut b);
-        assert_eq!(b.agg[&at((10, 5))].cpu, 3.0);
+        assert_eq!(b.agg[&at((10, 5))].cpu.value(), Some(3.0));
         let cols = [PCol::Data(Column::Name), PCol::Data(Column::Cpu), PCol::Data(Column::Memory)];
         let csv = csv_of(&shown, live.len(), &b.entries, &b.agg, &cols, false, 4, false, "");
         assert_eq!(csv, format!("Name,CPU,Memory\r\napp.exe,3.0%,{}\r\n", format_bytes(300.0)));
         // With every row live the same group totals everything.
         let g = group_rows(Os::Windows, &shown, &visible, true, Column::Cpu, true, shown.len());
-        assert_eq!(g.aggs[&at((10, 5))].cpu, 53.0);
+        assert_eq!(g.aggs[&at((10, 5))].cpu.value(), Some(53.0));
     }
 
     /// CSV export lists live processes only: exited rows still shown are left out.
@@ -3308,9 +3330,9 @@ mod tests {
             let mut seq = 0;
             let mut r = row(7, 1, 70, "app.exe");
             for k in 0..count {
-                r.cpu_pct = ((k * 37) % 23) as f32;
-                r.private_working_set = 1_000_000 + ((k * 13) % 7) as u64 * 4096;
-                r.read_bps = ((k * 11) % 5) as f64 * 1e5;
+                r.cpu_pct = Some(((k * 37) % 23) as f32);
+                r.private_working_set = Some(1_000_000 + ((k * 13) % 7) as u64 * 4096);
+                r.read_bps = Some(((k * 11) % 5) as f64 * 1e5);
                 r.gpu_pct = Some((k % 3) as f32);
                 sel_sample(&mut proc, &mut hist, &mut seq, 100.0 + k as f64 * step, iv, Some(&r), true);
             }
@@ -3359,7 +3381,7 @@ mod tests {
         let mut r = row(7, 1, 70, "app.exe");
         // 1 s sampling, then 2 s (low-power mode).
         for (k, (t, iv)) in [(0.0, one), (1.0, one), (2.0, one), (4.0, two), (6.0, two)].into_iter().enumerate() {
-            r.cpu_pct = k as f32;
+            r.cpu_pct = Some(k as f32);
             sel_sample(&mut proc, &mut hist, &mut seq, t, iv, Some(&r), true);
         }
         let ages: Vec<_> = proc.sel_times.clock().expect("a clock").ages().collect();
@@ -3370,7 +3392,7 @@ mod tests {
         for t in [8.0, 10.0, 12.0, 14.0, 16.0] {
             sel_sample(&mut proc, &mut hist, &mut seq, t, two, Some(&r), false);
         }
-        r.cpu_pct = 9.0;
+        r.cpu_pct = Some(9.0);
         sel_sample(&mut proc, &mut hist, &mut seq, 18.0, two, Some(&r), true);
         assert_eq!(sel_values(&proc.sel_cpu), vec![0.0, 1.0, 2.0, 3.0, 4.0, 9.0]);
         for s in [&proc.sel_mem, &proc.sel_disk, &proc.sel_gpu] {
@@ -3398,8 +3420,8 @@ mod tests {
         let mut proc = ProcState::default();
         let mut seq = 0;
         let (mut a, mut b) = (row(7, 1, 70, "a.exe"), row(8, 1, 80, "b.exe"));
-        a.cpu_pct = 1.0;
-        b.cpu_pct = 2.0;
+        a.cpu_pct = Some(1.0);
+        b.cpu_pct = Some(2.0);
         assert_eq!(sel_span(149.0, None, proc.sel_times.clock(), one), "1s");
         for t in 0..5 {
             sel_sample(&mut proc, &mut hist, &mut seq, t as f64, one, Some(&a), true);
@@ -3538,5 +3560,92 @@ mod tests {
         assert_eq!(app_label(&r), "Google Chrome");
         r.description = Some("x".repeat(60));
         assert_eq!(app_label(&r), "chrome.exe");
+    }
+}
+
+/// Sorting with figures TMOP could not read (#243, rule 48) and group figures from members some
+/// of which have none (rule 47), for any mix of readings.
+#[cfg(test)]
+mod reading_props {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A figure: no reading, 0, or a value (ties are likely, so the fallback order is exercised).
+    fn figure() -> impl Strategy<Value = Option<f32>> {
+        prop_oneof![2 => Just(None), 1 => Just(Some(0.0f32)), 4 => (0u8..6).prop_map(|v| Some(f32::from(v) * 5.0))]
+    }
+
+    fn rows() -> impl Strategy<Value = Vec<ProcessRow>> {
+        proptest::collection::vec((figure(), figure(), 0u8..4), 1..30).prop_map(|v| {
+            v.into_iter()
+                .enumerate()
+                .map(|(i, (cpu, mem, name))| ProcessRow { pid: 100 + i as u32, create_time: 1, name: format!("p{name}.exe"), cpu_pct: cpu, private_working_set: mem.map(|m| m as u64 * 1024), ..Default::default() })
+                .collect()
+        })
+    }
+
+    proptest! {
+        #![proptest_config(crate::metrics::props::config(256))]
+
+        /// The order is total: any starting order gives the same list, no reading is below every
+        /// figure (last when the largest come first, first otherwise), and the figures are in
+        /// order. Groups (the first rows with the next ones as members) sort by their totals.
+        #[test]
+        fn sorting_with_missing_figures_is_a_total_order(rows in rows(), groups in 0usize..4, desc in any::<bool>(), by_mem in any::<bool>()) {
+            let col = if by_mem { Column::Memory } else { Column::Cpu };
+            let n = rows.len();
+            // Row g (g < groups) heads a group of itself and rows n-1-g.. (a few members each).
+            let mut aggs = HashMap::new();
+            for g in 0..groups.min(n / 2) {
+                let members = [g, n - 1 - g];
+                let a = members.iter().map(|i| Agg::own(&rows[*i])).fold(Agg::default(), Agg::add);
+                aggs.insert(g, a);
+            }
+            let key = |i: usize| aggs.get(&i).and_then(|a: &Agg| a.of(col)).map_or_else(|| process::sort_key(&rows[i], col), Total::key);
+            let mut a: Vec<usize> = (0..n).collect();
+            let mut b: Vec<usize> = (0..n).rev().collect();
+            sort_entries(&mut a, &rows, &aggs, col, desc);
+            sort_entries(&mut b, &rows, &aggs, col, desc);
+            prop_assert_eq!(&a, &b, "the same order from any start");
+            for w in a.windows(2) {
+                let (x, y) = (key(w[0]), key(w[1]));
+                prop_assert!(if desc { x >= y } else { x <= y }, "{} then {}", x, y);
+            }
+            // No reading below every figure.
+            let missing: Vec<bool> = a.iter().map(|i| key(*i) == f64::NEG_INFINITY).collect();
+            let first_known = missing.iter().position(|m| !m).unwrap_or(n);
+            let last_known = missing.iter().rposition(|m| !m);
+            if desc {
+                prop_assert!(missing.iter().skip(last_known.map_or(0, |l| l + 1)).all(|m| *m) && missing[..last_known.map_or(0, |l| l + 1)].iter().all(|m| !m));
+            } else {
+                prop_assert!(missing[..first_known].iter().all(|m| *m) && missing[first_known..].iter().all(|m| !m));
+            }
+        }
+
+        /// A group's figure never exceeds what its known members give, is marked when some member
+        /// has none, and is no reading only when no member has one; its text never shows 0 for
+        /// members without a reading.
+        #[test]
+        fn a_group_figure_is_what_its_known_members_justify(rows in rows()) {
+            let a = rows.iter().map(Agg::own).fold(Agg::default(), Agg::add);
+            let known: Vec<f64> = rows.iter().filter_map(|r| r.cpu_pct).map(f64::from).collect();
+            let any_missing = rows.iter().any(|r| r.cpu_pct.is_none());
+            match a.cpu.value() {
+                None => prop_assert!(known.is_empty()),
+                Some(v) => {
+                    prop_assert!((v - known.iter().sum::<f64>()).abs() < 1e-6);
+                    prop_assert_eq!(a.cpu.partial(), any_missing);
+                }
+            }
+            let cx = CellCtx { max_mem: 1.0, max_io: 1.0, selected: false, depth: 0, kids: rows.len(), open: false, size: rows.len(), agg: Some(a), logical: 4, per_core: false, trend: None, clock: None, mem_color: Color32::TRANSPARENT, st: theme::status(&theme::DARK), net_off: false, tree: false, dim: false, mark: None, exited: false };
+            let text = cell_text(&rows[0], Column::Cpu, &cx);
+            if known.is_empty() {
+                prop_assert_eq!(text, NONE_TEXT);
+            } else if any_missing {
+                prop_assert!(text.starts_with('\u{2265}'), "{}", text);
+            } else {
+                prop_assert!(text.chars().next().is_some_and(|c| c.is_ascii_digit()), "{}", text);
+            }
+        }
     }
 }

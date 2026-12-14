@@ -86,9 +86,11 @@ impl Record {
     }
 
     pub fn from_snapshot(s: &Snapshot, rows: &[ProcessRow]) -> Self {
-        let mut top: Vec<&ProcessRow> = rows.iter().filter(|r| r.pid != 0).collect();
-        top.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
-        let top = top.iter().take(3).map(|r| format!("{} {:.1}%", r.name.replace([',', '|', '\n'], " "), r.cpu_pct)).collect::<Vec<_>>().join("|");
+        // The busiest processes with a CPU reading; one without is never listed (#243, rule 46),
+        // so every entry keeps the "name 1.2%" form older versions read.
+        let mut top: Vec<(&ProcessRow, f32)> = rows.iter().filter(|r| r.pid != 0).filter_map(|r| Some((r, r.cpu().value()?))).collect();
+        top.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let top = top.iter().take(3).map(|(r, c)| format!("{} {c:.1}%", r.name.replace([',', '|', '\n'], " "))).collect::<Vec<_>>().join("|");
         Record {
             time: super::display_stamp(),
             cpu: s.cpu.total().value(),
@@ -455,13 +457,18 @@ mod tests {
     }
 
     fn row(pid: u32, name: &str, cpu: f32) -> ProcessRow {
-        ProcessRow { pid, name: name.into(), cpu_pct: cpu, create_time: pid as i64, ..Default::default() }
+        ProcessRow { pid, name: name.into(), cpu_pct: Some(cpu), create_time: pid as i64, ..Default::default() }
     }
 
     #[test]
     fn csv_roundtrip() {
         let mut r = Record::from_snapshot(&snap(1, 12.5), &[row(4, "a,b.exe", 3.0), row(8, "c.exe", 9.0)]);
         assert!(r.top.starts_with("c.exe 9.0%|a b.exe"));
+        // A process without a CPU reading is never listed (rule 46), so every entry keeps the
+        // "name 1.2%" form v0.24.0 writes and reads (it stores the field as text).
+        let unread = ProcessRow { pid: 9, name: "secret".into(), create_time: 9, ..Default::default() };
+        assert_eq!(Record::from_snapshot(&snap(1, 12.5), &[unread.clone(), row(8, "c.exe", 9.0)]).top, "c.exe 9.0%");
+        assert_eq!(Record::from_snapshot(&snap(1, 12.5), &[unread]).top, "");
         r.docker_running = 3;
         r.docker_cpu = 42.5;
         r.docker_mem = 512 * 1024 * 1024;

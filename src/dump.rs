@@ -108,7 +108,7 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
         by_power.sort_by(|a, b| b.power_w.unwrap_or(0.0).total_cmp(&a.power_w.unwrap_or(0.0)));
         let given: f32 = procs.iter().filter_map(|p| p.power_w).sum();
         let unattributed = power::unattributed(procs, package_w);
-        let top: Vec<String> = by_power.iter().take(5).map(|p| format!("{} ({}) {:.1}% {}", p.name, p.pid, p.cpu_pct, power::format_watts(p.power_w))).collect();
+        let top: Vec<String> = by_power.iter().take(5).map(|p| format!("{} ({}) {} {}", p.name, p.pid, p.cpu().plain(|c| format!("{c:.1}%")), power::format_watts(p.power_w))).collect();
         writeln!(out, "Power    est. per process (no idle level yet): attributed {given:.2} W, not attributed {:.2} W; top: {}", unattributed.unwrap_or(0.0), top.join(", "))?;
     }
     writeln!(out, "Memory   {:5.1}%  {} / {} bytes", s.memory.used_pct, s.memory.total.saturating_sub(s.memory.available), s.memory.total)?;
@@ -140,11 +140,19 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
     writeln!(out, "Thermal  {}  cpu {}  gpu {}  hottest {}  [{}]", pairs(&s.thermal.zones, " C"), opt(cpu_temp), pairs(&gpu_temps, " C"), opt(hottest), s.thermal.sources)?;
     let handles = s.handle_count.map(|h| format!(", {h} {}", sources.handles.to_lowercase())).unwrap_or_default();
     writeln!(out, "Procs    {} processes, {} threads{handles}", s.process_count, s.thread_count)?;
+    // The largest first; a process whose memory could not be read after every one that was
+    // (rule 48), its figure n/a (rule 46).
     let mut top: Vec<_> = procs.iter().collect();
     top.sort_by_key(|p| std::cmp::Reverse(p.private_working_set));
     for p in top.iter().take(5) {
-        writeln!(out, "  {:>6} {:<28} {:>10} KB  user {}", p.pid, p.name, p.private_working_set / 1024, opt(p.user.as_deref()))?;
+        writeln!(out, "  {:>6} {:<28} {:>10} KB  user {}", p.pid, p.name, p.memory().plain(|m| (m / 1024).to_string()), opt(p.user.as_deref()))?;
     }
+    // Processes with a figure TMOP could not read (another user's without the rights): how
+    // many, and the first few, so a dump shows what the table shows as "—" (rule 46). The first
+    // sample's rates are not counted: they have no reading for every process alike.
+    let unread: Vec<&ProcessRow> = procs.iter().filter(|p| p.memory().value().is_none() || p.thread_count().value().is_none() || p.handle_count().value().is_none() || p.cpu_total().value().is_none()).collect();
+    let named: Vec<String> = unread.iter().take(5).map(|p| format!("{} ({})", p.name, p.pid)).collect();
+    writeln!(out, "Unread   {} processes with figures TMOP cannot read{}{}", unread.len(), if named.is_empty() { "" } else { ": " }, named.join(", "))?;
     // The entries of the Processes page with Group by app, largest first.
     let all: Vec<usize> = (0..procs.len()).collect();
     let groups = group::groups(os, procs, &all);
@@ -192,7 +200,7 @@ mod tests {
     }
 
     fn proc_row(pid: u32, name: &str, cpu: f32, kb: u64, user: Option<&str>) -> ProcessRow {
-        ProcessRow { pid, name: name.into(), cpu_pct: cpu, private_working_set: kb * 1024, user: user.map(String::from), ..Default::default() }
+        ProcessRow { pid, name: name.into(), cpu_pct: Some(cpu), private_working_set: Some(kb * 1024), threads: Some(4), handles: Some(90), cpu_time: Some(0), user: user.map(String::from), ..Default::default() }
     }
 
     fn processes() -> Vec<ProcessRow> {
@@ -272,6 +280,7 @@ Procs    3 processes, 40 threads, 900 handles
     1200 busy.exe                         250000 KB  user ann
     1300 idle.exe                           4000 KB  user ann
        4 System                              100 KB  user n/a
+Unread   0 processes with figures TMOP cannot read
 Groups   3 by app, largest: System (4) 1, busy.exe (1200) 1, idle.exe (1300) 1
 ";
         assert_eq!(text(&full(), Os::Windows, &sources(Some(FAULTS), "Handles")), want);
@@ -303,6 +312,33 @@ Swap     n/a / 1073741824 bytes  commit n/a / n/a
         assert!(!got.contains("Faults"), "no counter, no line: {got}");
         // No reading is never a number and never Rust syntax (#110).
         assert!(!got.contains("Some(") && !got.contains("None") && !got.contains("NaN"), "{got}");
+    }
+
+    /// Processes TMOP cannot read all of (#243, rule 46): on macOS another user's process has
+    /// no CPU, memory or threads; on Linux its open files and I/O. Their figures are n/a, never 0,
+    /// the largest-memory list puts the unreadable one last, the per-process power split gives it
+    /// nothing and names only processes with a reading.
+    #[test]
+    fn the_report_of_processes_it_cannot_read() {
+        let mut procs = processes();
+        // launchd of root, read by a user without root on macOS.
+        procs.push(ProcessRow { pid: 1, name: "launchd".into(), user: Some("root".into()), ..Default::default() });
+        // A Linux daemon of another account: memory read, open files not.
+        procs.push(ProcessRow { pid: 900, name: "sshd".into(), cpu_pct: Some(0.0), private_working_set: Some(2048 * 1024), threads: Some(1), cpu_time: Some(10), user: Some("root".into()), ..Default::default() });
+        let mut out = Vec::new();
+        report(&mut out, &full(), &mut procs, Os::MacOs, &sources(None, "Open files")).expect("written to memory");
+        let got = String::from_utf8(out).expect("UTF-8");
+        let want = "\
+Power    est. per process (no idle level yet): attributed 3.00 W, not attributed 17.00 W; top: busy.exe (1200) 12.0% 2.4 W, System (4) 3.0% 0.6 W
+    1200 busy.exe                         250000 KB  user ann
+    1300 idle.exe                           4000 KB  user ann
+     900 sshd                               2048 KB  user root
+       4 System                              100 KB  user n/a
+       1 launchd                             n/a KB  user root
+Unread   2 processes with figures TMOP cannot read: launchd (1), sshd (900)
+";
+        assert_eq!(lines_of(&got, &["Power    est.", "    ", "Unread"]), want);
+        assert!(!got.contains("launchd (1) 0"), "an unread process is never in the power list: {got}");
     }
 
     /// The lines of `got` that start with one of `heads`, in order.

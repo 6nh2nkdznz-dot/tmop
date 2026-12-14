@@ -2,7 +2,7 @@
 //! snapshot and the process list (Summary hero, popout health line), and the process list
 //! grouped into apps (Summary top consumers, Performance top CPU consumers).
 
-use crate::metrics::reading::pct0;
+use crate::metrics::reading::{pct0, Total};
 use crate::metrics::Snapshot;
 use crate::process::ProcessRow;
 use std::collections::{HashMap, HashSet};
@@ -115,12 +115,14 @@ pub struct AppGroup {
     /// Description of the image when it has one, else its name.
     pub name: String,
     pub count: usize,
-    pub cpu: f32,
-    /// Private working set, bytes.
-    pub memory: u64,
-    /// Read plus write rate, bytes/s.
-    pub io_bps: f64,
-    pub gpu: f32,
+    /// CPU share of the members with a reading (rule 47).
+    pub cpu: Total,
+    /// Private working set, bytes, of the members with a reading.
+    pub memory: Total,
+    /// Read plus write rate, bytes/s, of the members with a reading.
+    pub io_bps: Total,
+    /// GPU use of the busiest member with a reading.
+    pub gpu: Total,
     /// Some member owns a window.
     pub has_window: bool,
     /// The image lives under %SystemRoot% (off Windows: [`crate::process::is_os_process`]).
@@ -153,10 +155,10 @@ pub fn app_groups(rows: &[ProcessRow], show_self: bool) -> Vec<AppGroup> {
                 key,
                 name: r.name.clone(),
                 count: 0,
-                cpu: 0.0,
-                memory: 0,
-                io_bps: 0.0,
-                gpu: 0.0,
+                cpu: Total::default(),
+                memory: Total::default(),
+                io_bps: Total::default(),
+                gpu: Total::default(),
                 has_window: false,
                 system: if cfg!(windows) { r.path.as_deref().is_some_and(|p| p.to_lowercase().starts_with(&system_root)) } else { crate::process::is_os_process(r) },
                 top: i,
@@ -175,18 +177,21 @@ pub fn app_groups(rows: &[ProcessRow], show_self: bool) -> Vec<AppGroup> {
             }
         }
         e.count += 1;
-        e.cpu += r.cpu_pct;
-        e.memory += r.private_working_set;
-        e.io_bps += r.io_bps;
-        // Only the processes with a reading add up; the Summary shows the column only where the
-        // system has per-process GPU figures, and a sum below 0.05 % as a dash (#243).
-        e.gpu += r.gpu().value().unwrap_or(0.0);
+        // Only the processes with a reading add up, and a figure some member lacks is a lower
+        // bound (#243, rule 47). GPU use is the busiest member's, as on the Processes page; the
+        // Summary shows that column only where the system has per-process GPU figures.
+        e.cpu = e.cpu.sum(Total::of_reading(r.cpu()));
+        e.memory = e.memory.sum(Total::of_reading(r.memory()));
+        e.io_bps = e.io_bps.sum(Total::of_reading(r.disk()));
+        e.gpu = e.gpu.max(Total::of_reading(r.gpu()));
         e.has_window |= r.has_window;
         if e.icon.is_none() && r.path.is_some() {
             e.icon = Some(i);
         }
+        // The busiest member; one without a CPU reading only when no member has one.
         let t = &rows[e.top];
-        if r.cpu_pct > t.cpu_pct || (r.cpu_pct == t.cpu_pct && r.private_working_set > t.private_working_set) {
+        let key = |r: &ProcessRow| (crate::process::sort_key(r, crate::process::Column::Cpu), r.private_working_set);
+        if key(r).0 > key(t).0 || (key(r).0 == key(t).0 && key(r).1 > key(t).1) {
             e.top = i;
         }
         members[g].push(i);
@@ -208,9 +213,19 @@ const STEADY_K: f32 = 0.25;
 #[derive(Default)]
 pub struct Steady {
     seq: u64,
-    /// key -> averaged (CPU %, I/O bytes/s, GPU %).
-    avg: HashMap<String, (f32, f64, f32)>,
+    /// key -> averaged (CPU %, I/O bytes/s, GPU %), each with the members' readings as in the
+    /// last sample (rule 47).
+    avg: HashMap<String, (Total, Total, Total)>,
     order: Vec<String>,
+}
+
+/// `now` followed by [`STEADY_K`] from `before`: a figure without a reading in this sample stays
+/// without one, and one without an earlier reading starts at its value.
+fn follow(before: Total, now: Total) -> Total {
+    match before.value() {
+        Some(b) => now.map(|v| b + (v - b) * STEADY_K as f64),
+        None => now,
+    }
 }
 
 impl Steady {
@@ -226,7 +241,7 @@ impl Steady {
             let mut next = HashMap::with_capacity(groups.len());
             for g in &groups {
                 let v = match self.avg.get(&g.key) {
-                    Some(&(c, io, gpu)) => (c + (g.cpu - c) * STEADY_K, io + (g.io_bps - io) * STEADY_K as f64, gpu + (g.gpu - gpu) * STEADY_K),
+                    Some(&(c, io, gpu)) => (follow(c, g.cpu), follow(io, g.io_bps), follow(gpu, g.gpu)),
                     None => (g.cpu, g.io_bps, g.gpu),
                 };
                 next.insert(g.key.clone(), v);
@@ -250,11 +265,12 @@ impl Steady {
 /// `prev` with gone groups dropped and new ones appended (busiest first); an app moves up only when
 /// it uses clearly more CPU than the one above it.
 fn sticky_order(prev: &[String], groups: &[AppGroup]) -> Vec<String> {
-    let cpu: HashMap<&str, f32> = groups.iter().map(|g| (g.key.as_str(), g.cpu)).collect();
+    // An app without a CPU reading ranks as using none (rule 48: below every figure).
+    let cpu: HashMap<&str, f32> = groups.iter().map(|g| (g.key.as_str(), g.cpu.bar())).collect();
     let mut order: Vec<String> = prev.iter().filter(|k| cpu.contains_key(k.as_str())).cloned().collect();
     let known: HashSet<&str> = order.iter().map(String::as_str).collect();
     let mut new: Vec<&AppGroup> = groups.iter().filter(|g| !known.contains(g.key.as_str())).collect();
-    new.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
+    new.sort_by(|a, b| b.cpu.key().total_cmp(&a.cpu.key()).then(b.memory.key().total_cmp(&a.memory.key())));
     order.extend(new.into_iter().map(|g| g.key.clone()));
     // Grows with the load but stays reachable: a busy app can still be overtaken.
     let lead = |a: f32| (0.5 + 0.2 * a).min(5.0);
@@ -285,8 +301,13 @@ pub fn cpu_text(pct: f32) -> String {
     }
 }
 
+/// The app using the most CPU, of those with a reading above 0 (rule 46), and its share.
 pub fn busiest_app(rows: &[ProcessRow]) -> Option<(String, f32)> {
-    app_groups(rows, true).into_iter().filter(|g| g.cpu > 0.0).max_by(|a, b| a.cpu.total_cmp(&b.cpu).then_with(|| b.name.cmp(&a.name))).map(|g| (g.name, g.cpu))
+    app_groups(rows, true)
+        .into_iter()
+        .filter_map(|g| Some((g.cpu.value().filter(|c| *c > 0.0)? as f32, g.name)))
+        .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+        .map(|(c, name)| (name, c))
 }
 
 /// The headline and closing sentence of a good verdict, which speaks only of the readings it has
@@ -379,7 +400,7 @@ mod tests {
     use super::*;
 
     fn row(pid: u32, name: &str, cpu: f32, desc: Option<&str>) -> ProcessRow {
-        ProcessRow { pid, name: name.into(), cpu_pct: cpu, description: desc.map(String::from), ..Default::default() }
+        ProcessRow { pid, name: name.into(), cpu_pct: Some(cpu), private_working_set: Some(0), description: desc.map(String::from), ..Default::default() }
     }
 
     /// CPU and disk have been critical for as long as it takes to count.
@@ -414,7 +435,7 @@ mod tests {
         // A small lead does not reorder; the values are averaged.
         let g = s.update(2, groups(1.0, 2.2));
         assert_eq!(keys(&g), ["a.exe", "b.exe"]);
-        assert!((g[0].cpu - 1.75).abs() < 1e-4);
+        assert!((g[0].cpu.value().unwrap() - 1.75).abs() < 1e-4);
         // The same sample drawn again changes nothing.
         assert_eq!(s.update(2, groups(1.0, 2.2))[0].cpu, g[0].cpu);
         // A clear, lasting lead does.
@@ -430,7 +451,7 @@ mod tests {
         assert_eq!(order(90.0, 94.0), ["a.exe", "b.exe"]);
         // After a gap (seq jumps) the raw values count again.
         let g = s.update(20, groups(5.0, 1.0));
-        assert_eq!((g[0].key.as_str(), g[0].cpu), ("a.exe", 5.0));
+        assert_eq!((g[0].key.as_str(), g[0].cpu.value()), ("a.exe", Some(5.0)));
     }
 
     #[test]
@@ -451,21 +472,44 @@ mod tests {
     #[test]
     fn groups_sum_members_and_name_them() {
         let mut a = row(10, "app.exe", 3.0, None);
-        a.private_working_set = 100;
+        a.private_working_set = Some(100);
         a.has_window = true;
         let mut b = row(11, "APP.exe", 5.0, Some("The App"));
-        b.private_working_set = 300;
+        b.private_working_set = Some(300);
         b.parent_pid = 10;
         let mut c = row(12, "other.exe", 1.0, None);
-        c.private_working_set = 50;
+        c.private_working_set = Some(50);
         let idle = row(0, "System Idle Process", 90.0, None);
         let rows = [a, b, c, idle];
         let groups = app_groups(&rows, true);
         assert_eq!(groups.len(), 2, "the idle process is not an app");
         let g = groups.iter().find(|g| g.key == "app.exe").expect("group");
-        assert_eq!((g.name.as_str(), g.count, g.cpu, g.memory, g.has_window), ("The App", 2, 8.0, 400, true));
+        assert_eq!((g.name.as_str(), g.count, g.cpu.value(), g.memory.value(), g.has_window), ("The App", 2, Some(8.0), Some(400.0), true));
+        assert!(g.cpu.complete() && g.memory.complete(), "every member has a reading: no mark");
         // The heaviest member is the child, but the one to end is its parent (the root).
         assert_eq!((rows[g.top].pid, rows[g.root].pid), (11, 10));
+    }
+
+    #[test]
+    fn an_app_with_unread_members_is_a_lower_bound_and_never_the_busiest() {
+        // svchost: one member read (2% CPU, 10 MB), one of another account unreadable.
+        let mut read = row(20, "svchost.exe", 2.0, None);
+        read.private_working_set = Some(10 << 20);
+        let unread = ProcessRow { pid: 21, name: "svchost.exe".into(), ..Default::default() };
+        // A process nothing could be read of.
+        let blind = ProcessRow { pid: 22, name: "secret.exe".into(), ..Default::default() };
+        let groups = app_groups(&[read, unread, blind.clone()], true);
+        let svc = groups.iter().find(|g| g.key == "svchost.exe").expect("group");
+        assert_eq!((svc.cpu.value(), svc.cpu.partial()), (Some(2.0), true));
+        assert_eq!(svc.memory.text(|b| format!("{b}")), format!("\u{2265} {}", 10 << 20));
+        let none = groups.iter().find(|g| g.key == "secret.exe").expect("group");
+        assert_eq!((none.cpu.value(), none.memory.text(|_| "x".into())), (None, "\u{2014}".to_string()));
+        // Only an app with a reading is named the busiest.
+        assert_eq!(busiest_app(&[blind]), None);
+        // The calm order keeps an app without a reading below the others.
+        let mut s = Steady::default();
+        let order: Vec<String> = s.update(1, groups).iter().map(|g| g.key.clone()).collect();
+        assert_eq!(order, ["svchost.exe", "secret.exe"]);
     }
 
     #[test]

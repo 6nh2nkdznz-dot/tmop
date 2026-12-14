@@ -9,7 +9,7 @@ use super::health::{self, app_groups, level_of, AppGroup, Bottleneck, Health, Le
 use super::theme::{self, lighten, mix, with_alpha, Status};
 use super::widgets::{self, Button, ButtonSize, Icon};
 use super::{kit, App, Device, FrameData, Page};
-use crate::metrics::reading::pct0;
+use crate::metrics::reading::{pct0, Total};
 use crate::metrics::{GpuRead, History, Series};
 use crate::pro::recorder::EventKind;
 use crate::process::{format_bytes, format_rate, Action, Column};
@@ -82,7 +82,8 @@ impl App {
         let pal = fd.pal;
         let now = Instant::now();
         let groups = self.summary.steady.update(fd.snap.seq, app_groups(fd.rows, fd.show_self));
-        let busiest = groups.iter().find(|g| g.cpu > 0.0).map(|g| (g.name.clone(), g.cpu));
+        // The first app in the calm order with a CPU reading above 0 (rule 46).
+        let busiest = groups.iter().find_map(|g| Some((g.name.clone(), g.cpu.value().filter(|c| *c > 0.0)? as f32)));
         let v = self.verdict(fd, busiest, now);
         let area = ui.max_rect();
         if let (true, Some([hi, mid, edge])) = (v.pressure, pal.backdrop) {
@@ -591,16 +592,17 @@ impl App {
             p.text(pos2(name.right() + 8.0, cy), Align2::LEFT_CENTER, sub, theme::ui(12.0), pal.text_faint);
             for (ci, ((title, _), e)) in cols.iter().zip(&edges).enumerate() {
                 let (text, dim) = match *title {
-                    "CPU" => (health::cpu_text(g.cpu), false),
-                    "Memory" => (format_bytes(g.memory as f64), false),
-                    "Disk" if g.io_bps >= 1.0 => (format_rate(g.io_bps), false),
-                    "GPU" if g.gpu >= 0.05 => (format!("{:.0}%", g.gpu), false),
+                    // A figure no member has is a dash, one some members lack a lower bound (rule 47).
+                    "CPU" => (g.cpu.text(|c| health::cpu_text(c as f32)), g.cpu.value().is_none()),
+                    "Memory" => (g.memory.text(format_bytes), g.memory.value().is_none()),
+                    "Disk" if g.io_bps.bar() >= 1.0 => (g.io_bps.text(format_rate), false),
+                    "GPU" if g.gpu.bar() >= 0.05 => (g.gpu.text(|v| format!("{v:.0}%")), false),
                     _ => ("\u{2014}".to_string(), true),
                 };
                 let color = if dim { pal.text_faint } else { pal.text_table() };
                 let tr = p.text(pos2(e - 12.0, cy), Align2::RIGHT_CENTER, text, theme::mono(12.0), color);
                 if let (0, Some(busy_total)) = (ci, busy_total) {
-                    let share = (g.cpu / busy_total.max(g.cpu).max(0.1)).clamp(0.0, 1.0);
+                    let share = (g.cpu.bar() / busy_total.max(g.cpu.bar()).max(0.1)).clamp(0.0, 1.0);
                     widgets::bar(&p, Rect::from_min_size(pos2(tr.left() - 10.0 - 60.0, cy - 1.5), vec2(60.0, 3.0)), share, pal.accent);
                 }
             }
@@ -655,7 +657,7 @@ impl App {
                 Some(Bottleneck::Memory) => vec![
                     (g.name.clone(), m.clone(), pal.text),
                     (" is holding ".into(), l.clone(), pal.text),
-                    (format_bytes(g.memory as f64), m.clone(), hot),
+                    (g.memory.text(format_bytes), m.clone(), hot),
                     (" of memory".into(), l.clone(), pal.text),
                     (if g.count > 1 { format!(" across {}", procs(g)) } else { String::new() }, l.clone(), pal.text),
                     (".".into(), l.clone(), pal.text),
@@ -663,7 +665,7 @@ impl App {
                 Some(Bottleneck::Cpu) => vec![
                     (g.name.clone(), m.clone(), pal.text),
                     (" is using ".into(), l.clone(), pal.text),
-                    (format!("{:.0}%", g.cpu), m.clone(), hot),
+                    (g.cpu.text(|c| format!("{c:.0}%")), m.clone(), hot),
                     (" of the processor".into(), l.clone(), pal.text),
                     (if g.count > 1 { format!(" across {}", procs(g)) } else { String::new() }, l.clone(), pal.text),
                     (".".into(), l.clone(), pal.text),
@@ -671,16 +673,16 @@ impl App {
                 Some(Bottleneck::Disk) => vec![
                     (g.name.clone(), m.clone(), pal.text),
                     (" is reading and writing ".into(), l.clone(), pal.text),
-                    (format_rate(g.io_bps), m.clone(), hot),
+                    (g.io_bps.text(format_rate), m.clone(), hot),
                     (if g.count > 1 { format!(" across {}", procs(g)) } else { String::new() }, l.clone(), pal.text),
                     (".".into(), l.clone(), pal.text),
                 ],
                 None => vec![
                     (g.name.clone(), m.clone(), pal.text),
                     (" is the busiest app, using ".into(), l.clone(), pal.text),
-                    (format!("{:.0}%", g.cpu), m.clone(), pal.text),
+                    (g.cpu.text(|c| format!("{c:.0}%")), m.clone(), pal.text),
                     (" of the processor and ".into(), l.clone(), pal.text),
-                    (format_bytes(g.memory as f64), m.clone(), pal.text),
+                    (g.memory.text(format_bytes), m.clone(), pal.text),
                     (" of memory.".into(), l.clone(), pal.text),
                 ],
             },
@@ -740,7 +742,9 @@ impl App {
 
         // Memory by who holds it.
         let top = leader(groups, Some(Bottleneck::Memory));
-        let held = |pred: &dyn Fn(&AppGroup) -> bool| groups.iter().filter(|g| top.is_none_or(|t| t.key != g.key) && pred(g)).map(|g| g.memory).sum::<u64>();
+        // Sums of what the processes' readings give: a lower bound, marked, when some process's
+        // memory could not be read (rule 47).
+        let held = |pred: &dyn Fn(&AppGroup) -> bool| groups.iter().filter(|g| top.is_none_or(|t| t.key != g.key) && pred(g)).map(|g| g.memory).sum::<Total>();
         let apps = held(&|g| g.has_window);
         let windows = held(&|g| !g.has_window);
         let cached = s.memory.cached.min(s.memory.available);
@@ -751,11 +755,11 @@ impl App {
             Level::Good => st.info,
         };
         let parts = [
-            (top.map_or("Largest app".to_string(), |g| clip(&g.name, 22)), top.map_or(0, |g| g.memory), top_color, pal.text),
+            (top.map_or("Largest app".to_string(), |g| clip(&g.name, 22)), top.map_or(Total::of(Some(0.0)), |g| g.memory), top_color, pal.text),
             ("Other apps".to_string(), apps, theme::darken_for(&pal, theme::INDIGO), pal.text),
             (crate::process::os_group().to_string(), windows, theme::darken_for(&pal, theme::PURPLE), pal.text),
-            ("Cache".to_string(), cached, with_alpha(pal.text, 0.22), pal.text),
-            ("Free".to_string(), free, with_alpha(st.ok, 0.4), st.ok),
+            ("Cache".to_string(), Total::of(Some(cached as f64)), with_alpha(pal.text, 0.22), pal.text),
+            ("Free".to_string(), Total::of(Some(free as f64)), with_alpha(st.ok, 0.4), st.ok),
         ];
         let inner_w = lw - 52.0;
         let gcols = (((inner_w + GAP_X) / (120.0 + GAP_X)).floor() as usize).clamp(1, parts.len());
@@ -770,7 +774,7 @@ impl App {
         widgets::tracked_text(&p, pos2(left.left() + 26.0, left.top() + 22.0), Align2::LEFT_TOP, "WHERE THE MEMORY WENT", theme::semibold(11.0), pal.text_faint, 0.16);
         p.text(pos2(left.right() - 26.0, left.top() + 22.0), Align2::RIGHT_TOP, format!("{} installed", format_bytes(s.memory.total as f64)), theme::mono(12.0), pal.text_faint);
         let bar = Rect::from_min_size(pos2(left.left() + 26.0, left.top() + 22.0 + 13.0 + 16.0), vec2(inner_w, 14.0));
-        let weights: Vec<(f32, Color32)> = parts.iter().map(|(_, b, c, _)| (*b as f32, *c)).collect();
+        let weights: Vec<(f32, Color32)> = parts.iter().map(|(_, b, c, _)| (b.bar(), *c)).collect();
         widgets::share_bar(&p, bar, &weights, 3.0);
         let cw = (inner_w - GAP_X * (gcols - 1) as f32) / gcols as f32;
         for (i, (label, bytes, color, value_color)) in parts.iter().enumerate() {
@@ -779,7 +783,8 @@ impl App {
             let cy = bar.bottom() + 16.0 + row as f32 * (48.0 + GAP_X);
             p.circle_filled(pos2(cx + 4.0, cy + 8.0), 4.0, if i == 4 { with_alpha(st.ok, 0.6) } else { *color });
             widgets::text_fit(&p, pos2(cx + 16.0, cy + 8.0), Align2::LEFT_CENTER, label, theme::ui(12.0), pal.text_dim, cw - 16.0);
-            let (num, unit) = split_unit(&format_bytes(*bytes as f64));
+            let text = bytes.text(format_bytes);
+            let (num, unit) = split_unit(&text);
             let nr = p.text(pos2(cx, cy + 16.0), Align2::LEFT_TOP, num, theme::light(22.0), *value_color);
             p.text(pos2(nr.right() + 4.0, nr.bottom() - 4.0), Align2::LEFT_BOTTOM, unit, theme::ui(13.0), pal.text_faint);
         }
@@ -901,9 +906,10 @@ fn gpu_memory_footer(used: Option<u64>, total: Option<u64>, shared_used: Option<
 /// The app group most responsible for `b` (memory by bytes, disk by transfer rate, else CPU).
 fn leader(groups: &[AppGroup], b: Option<Bottleneck>) -> Option<&AppGroup> {
     match b {
-        Some(Bottleneck::Memory) => groups.iter().max_by_key(|g| g.memory),
-        Some(Bottleneck::Disk) => groups.iter().max_by(|a, b| a.io_bps.total_cmp(&b.io_bps)),
-        _ => groups.iter().filter(|g| g.cpu > 0.0).max_by(|a, b| a.cpu.total_cmp(&b.cpu)),
+        // Only an app with a reading leads (rule 46).
+        Some(Bottleneck::Memory) => groups.iter().filter(|g| g.memory.value().is_some()).max_by(|a, b| a.memory.key().total_cmp(&b.memory.key())),
+        Some(Bottleneck::Disk) => groups.iter().filter(|g| g.io_bps.value().is_some()).max_by(|a, b| a.io_bps.key().total_cmp(&b.io_bps.key())),
+        _ => groups.iter().filter(|g| g.cpu.bar() > 0.0).max_by(|a, b| a.cpu.key().total_cmp(&b.cpu.key())),
     }
 }
 
@@ -964,9 +970,10 @@ fn rich(p: &egui::Painter, parts: &[(&str, FontId, Color32)], wrap: f32, line_h:
     p.layout_job(job)
 }
 
-/// "11.8 GB" -> ("11.8", "GB").
+/// "11.8 GB" -> ("11.8", "GB"); "≥ 1.2 GB" -> ("≥ 1.2", "GB").
 fn split_unit(s: &str) -> (String, String) {
-    match s.split_once(' ') {
+    // At the last space, so a lower bound keeps its mark with the number ("≥ 1.2 GB").
+    match s.rsplit_once(' ') {
         Some((n, u)) => (n.to_string(), u.to_string()),
         None => (s.to_string(), String::new()),
     }
@@ -1081,6 +1088,7 @@ mod tests {
     fn units_split_off_numbers() {
         assert_eq!(split_unit("11.8 GB"), ("11.8".to_string(), "GB".to_string()));
         assert_eq!(split_unit("0 B/s"), ("0".to_string(), "B/s".to_string()));
+        assert_eq!(split_unit("\u{2265} 1.2 GB"), ("\u{2265} 1.2".to_string(), "GB".to_string()));
         assert_eq!(split_unit("\u{2014}"), ("\u{2014}".to_string(), String::new()));
     }
 
@@ -1098,7 +1106,7 @@ mod tests {
 
     #[test]
     fn the_leader_follows_the_bottleneck() {
-        let g = |key: &str, cpu: f32, memory: u64| AppGroup { key: key.into(), name: key.into(), count: 1, cpu, memory, io_bps: 0.0, gpu: 0.0, has_window: true, system: false, top: 0, root: 0, icon: None };
+        let g = |key: &str, cpu: f32, memory: u64| AppGroup { key: key.into(), name: key.into(), count: 1, cpu: Total::of(Some(cpu as f64)), memory: Total::of(Some(memory as f64)), io_bps: Total::of(Some(0.0)), gpu: Total::of(Some(0.0)), has_window: true, system: false, top: 0, root: 0, icon: None };
         let groups = [g("a", 50.0, 10), g("b", 5.0, 900)];
         assert_eq!(leader(&groups, Some(Bottleneck::Memory)).map(|g| g.key.as_str()), Some("b"));
         assert_eq!(leader(&groups, Some(Bottleneck::Cpu)).map(|g| g.key.as_str()), Some("a"));

@@ -689,14 +689,12 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, skin: &Skin, fd: &FrameData<'_>, opac
     painter.text(pos2(procs.right() - 8.0, hy), Align2::RIGHT_CENTER, "CPU", heading_f.clone(), p.secondary);
     let rule_y = (procs.top() + heading_f.size + 14.0).round() + 0.5;
     painter.line_segment([pos2(procs.left() + 8.0, rule_y), pos2(procs.right() - 8.0, rule_y)], Stroke::new(1.0_f32, p.rule));
-    let me = std::process::id();
-    let mut rows: Vec<&crate::process::ProcessRow> = fd.rows.iter().filter(|r| r.pid != 0 && (fd.show_self || r.pid != me)).collect();
-    rows.sort_by(|a, b| b.cpu_pct.partial_cmp(&a.cpu_pct).unwrap_or(std::cmp::Ordering::Equal));
-    let top = rows.first().map(|r| r.cpu_pct).unwrap_or(0.0).max(0.5);
-    for (i, r) in rows.iter().take(l.procs_rows).enumerate() {
+    let rows = by_cpu(fd.rows, fd.show_self);
+    let top = rows.first().map(|r| r.1).unwrap_or(0.0).max(0.5);
+    for (i, &(r, cpu)) in rows.iter().take(l.procs_rows).enumerate() {
         let rr = Rect::from_min_size(pos2(procs.left() + 6.0, rule_y + 5.0 + i as f32 * l.row_h), vec2(procs.width() - 12.0, l.row_h - 2.0));
-        if r.cpu_pct > 0.0 {
-            painter.rect_filled(rr, 2.0, with_alpha(proc_band(&p, (r.cpu_pct / top).min(1.0)), opacity));
+        if cpu > 0.0 {
+            painter.rect_filled(rr, 2.0, with_alpha(proc_band(&p, (cpu / top).min(1.0)), opacity));
         }
         let ic = Rect::from_center_size(pos2(rr.left() + 11.0, rr.center().y), vec2(16.0, 16.0));
         match icons.for_process(r.pid, r.path.as_deref()) {
@@ -706,7 +704,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, skin: &Skin, fd: &FrameData<'_>, opac
             None => proc_icon(&painter, ic.shrink(2.0), r.has_window),
         }
         widgets::text_fit(&painter, pos2(rr.left() + 24.0, rr.center().y), Align2::LEFT_CENTER, &r.name, row_f.clone(), p.primary, rr.width() - 80.0);
-        painter.text(pos2(rr.right() - 3.0, rr.center().y), Align2::RIGHT_CENTER, format!("{:.1}%", r.cpu_pct), rowv_f.clone(), if r.cpu_pct > 0.0 { p.badge } else { p.secondary });
+        painter.text(pos2(rr.right() - 3.0, rr.center().y), Align2::RIGHT_CENTER, format!("{cpu:.1}%"), rowv_f.clone(), if cpu > 0.0 { p.badge } else { p.secondary });
     }
     // Window outline (and optional glow).
     if let Some(g) = p.glow {
@@ -854,18 +852,18 @@ fn draw_classic(ui: &mut egui::Ui, rect: Rect, skin: &Skin, fd: &FrameData<'_>, 
     widgets::tracked_text(&painter, pos2(tri.x - 7.0, hy), Align2::RIGHT_CENTER, "CPU", heading_f, accent_ui, 0.1);
     y += CLASSIC_HEADING_H;
     let me = std::process::id();
-    let mut rows: Vec<&crate::process::ProcessRow> = fd.rows.iter().filter(|r| r.pid != 0 && (fd.show_self || r.pid != me)).collect();
-    rows.sort_by(|a, b| b.cpu_pct.partial_cmp(&a.cpu_pct).unwrap_or(std::cmp::Ordering::Equal));
+    let rows = by_cpu(fd.rows, fd.show_self);
+
     let row_f = font(typo.row.as_ref(), 8.25, FontWeight::Regular);
     let rowv_f = font(typo.row_value.as_ref(), 8.25, FontWeight::Regular);
-    for (i, r) in rows.iter().take(l.procs_rows).enumerate() {
+    for (i, &(r, cpu)) in rows.iter().take(l.procs_rows).enumerate() {
         let rr = Rect::from_min_size(pos2(rect.left() + 6.0, y + i as f32 * l.row_h), vec2(rect.width() - 12.0, l.row_h));
-        if i == 0 && r.cpu_pct > 0.0 {
+        if i == 0 && cpu > 0.0 {
             painter.rect_filled(rr, 4.0, with_alpha(accent_ui, 0.1 * opacity));
         }
         let own = r.pid == me;
         widgets::text_fit(&painter, pos2(rr.left() + 6.0, rr.center().y), Align2::LEFT_CENTER, &r.name, row_f.clone(), if own { p.faint } else { p.primary }, rr.width() - 70.0);
-        painter.text(pos2(rr.right() - 6.0, rr.center().y), Align2::RIGHT_CENTER, format!("{:.1}%", r.cpu_pct), rowv_f.clone(), if own { p.faint } else { p.primary });
+        painter.text(pos2(rr.right() - 6.0, rr.center().y), Align2::RIGHT_CENTER, format!("{cpu:.1}%"), rowv_f.clone(), if own { p.faint } else { p.primary });
     }
     if let Some(ws) = p.window_stroke {
         painter.rect_stroke(rect, radius, Stroke::new(skin.metrics.as_ref().and_then(|m| m.border_width).unwrap_or(1.0), ws), egui::StrokeKind::Outside);
@@ -1028,10 +1026,27 @@ pub fn classic_skin(pal: &Palette, metrics: &MetricColors) -> Skin {
     skin
 }
 
+/// The processes the "Top processes" lists may name, busiest first, with their CPU share: only
+/// those with a reading (#243, rule 46), and TMOP itself only when `show_self`. The idle process
+/// (PID 0) is never one.
+fn by_cpu(rows: &[crate::process::ProcessRow], show_self: bool) -> Vec<(&crate::process::ProcessRow, f32)> {
+    let me = std::process::id();
+    let mut v: Vec<_> = rows.iter().filter(|r| r.pid != 0 && (show_self || r.pid != me)).filter_map(|r| Some((r, r.cpu().value()?))).collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::skin::contrast;
+
+    #[test]
+    fn top_lists_name_only_processes_with_a_reading() {
+        let row = |pid, cpu| crate::process::ProcessRow { pid, cpu_pct: cpu, ..Default::default() };
+        let rows = [row(0, Some(90.0)), row(11, None), row(12, Some(0.0)), row(13, Some(4.0))];
+        assert_eq!(by_cpu(&rows, false).iter().map(|r| (r.0.pid, r.1)).collect::<Vec<_>>(), [(13, 4.0), (12, 0.0)]);
+    }
 
     #[test]
     fn the_temp_tile_names_its_sensor_and_source() {
@@ -1115,7 +1130,7 @@ mod tests {
             hist.net_rx.push(10.0);
             hist.net_tx.push(5.0);
         }
-        let rows = vec![crate::process::ProcessRow { pid: 4, name: "chrome.exe".into(), cpu_pct: 18.4, ..Default::default() }];
+        let rows = vec![crate::process::ProcessRow { pid: 4, name: "chrome.exe".into(), cpu_pct: Some(18.4), ..Default::default() }, crate::process::ProcessRow { pid: 8, name: "unread".into(), ..Default::default() }];
         let mut icons = IconCache::new(&ctx);
         for corners in [Corners::Rounded, Corners::Square] {
             ctx.run_ui(egui::RawInput::default(), |root| {

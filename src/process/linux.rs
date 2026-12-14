@@ -117,8 +117,10 @@ fn identity(pid: u32, st: &Stat, archs: &mut HashMap<String, &'static str>) -> I
     }
 }
 
-fn count_files(pid: u32) -> u32 {
-    std::fs::read_dir(proc_file(pid, "fd")).map(|d| d.count() as u32).unwrap_or(0)
+/// Open file descriptors; `None` when `/proc/<pid>/fd` cannot be listed (another user's process
+/// without root, #243).
+fn count_files(pid: u32) -> Option<u32> {
+    std::fs::read_dir(proc_file(pid, "fd")).ok().map(|d| d.count() as u32)
 }
 
 /// The `.desktop` folders, highest priority first: `$XDG_DATA_HOME`, `$XDG_DATA_DIRS`, then the
@@ -150,8 +152,8 @@ fn load_desktop() -> HashMap<String, DesktopApp> {
 struct Prev {
     start: u64,
     cpu_time: u64,
-    read: u64,
-    write: u64,
+    /// Bytes read and written; `None` when `/proc/<pid>/io` could not be read.
+    io: Option<(u64, u64)>,
 }
 
 pub struct Enumerator {
@@ -159,7 +161,7 @@ pub struct Enumerator {
     last: Option<Instant>,
     /// Keyed by (pid, start ticks).
     identities: HashMap<(u32, u64), Identity>,
-    files: HashMap<(u32, u64), u32>,
+    files: HashMap<(u32, u64), Option<u32>>,
     users: HashMap<u32, String>,
     archs: HashMap<String, &'static str>,
     desktop: HashMap<String, DesktopApp>,
@@ -193,8 +195,8 @@ impl Enumerator {
     pub fn collect(&mut self, logical_cpus: usize, gpu_by_pid: Option<&HashMap<u32, f32>>) -> Result<(Vec<ProcessRow>, Totals), String> {
         let dir = std::fs::read_dir("/proc").map_err(|e| format!("cannot list /proc: {e}"))?;
         let now = Instant::now();
-        let elapsed_100ns = self.last.map(|t| now.duration_since(t).as_nanos() as f64 / 100.0).unwrap_or(0.0);
-        let elapsed_s = elapsed_100ns / 1e7;
+        // `None` on the first enumeration: no rates yet (#243, rule 39).
+        let elapsed_s = self.last.map(|t| now.duration_since(t).as_secs_f64());
         let heavy = self.collections.is_multiple_of(HEAVY_EVERY);
         self.collections += 1;
         if self.desktop_at.is_none_or(|t| now.duration_since(t) >= DESKTOP_TTL) {
@@ -211,23 +213,38 @@ impl Enumerator {
             let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
             // Gone since the listing.
             let Some(st) = read_stat(pid) else { continue };
-            let status = read(pid, "status").map(|s| procfs::parse_status(&s)).unwrap_or_default();
-            let uid = if st.kernel_thread() { Some(0) } else { status.euid };
+            let status = read(pid, "status").map(|s| procfs::parse_status(&s));
+            let uid = if st.kernel_thread() { Some(0) } else { status.and_then(|s| s.euid) };
+            // A kernel thread or a zombie has no address space: the kernel leaves the memory lines
+            // out of its status, and its memory is a real 0. For any other process a missing line
+            // (or an unreadable file) is no reading (#243).
+            let no_mm = st.kernel_thread() || st.state == 'Z';
+            let mem = |f: fn(&procfs::Status) -> Option<u64>| match status.as_ref() {
+                Some(s) => f(s).or(no_mm.then_some(0)),
+                None => None,
+            };
             let key = (pid, st.start_ticks);
             let archs = &mut self.archs;
             let id = self.identities.entry(key).or_insert_with(|| identity(pid, &st, archs)).clone();
             let cpu_time = procfs::ticks_to_100ns(st.cpu_ticks, tck);
-            // Another user's I/O counters are unreadable without root.
-            let (read_b, write_b) = read(pid, "io").and_then(|s| procfs::parse_io(&s)).unwrap_or((0, 0));
-            let (cpu_pct, read_bps, write_bps) = match self.prev.get(&pid) {
-                Some(p) if p.start == st.start_ticks && elapsed_100ns > 0.0 => (
-                    (cpu_time.saturating_sub(p.cpu_time) as f64 / elapsed_100ns / logical_cpus.max(1) as f64 * 100.0) as f32,
-                    read_b.saturating_sub(p.read) as f64 / elapsed_s.max(1e-3),
-                    write_b.saturating_sub(p.write) as f64 / elapsed_s.max(1e-3),
-                ),
-                _ => (0.0, 0.0, 0.0),
+            // Another user's I/O counters are unreadable without root: no reading (#243).
+            let io = read(pid, "io").and_then(|s| procfs::parse_io(&s));
+            // The last reading of the same process; one not in the last enumeration started since,
+            // its counters from 0 (rule 46).
+            let p = self.prev.get(&pid).filter(|p| p.start == st.start_ticks);
+            let cpu_pct = super::cpu_share(p.map(|p| p.cpu_time), cpu_time, elapsed_s, logical_cpus);
+            // A process whose counters were unreadable last time but not now (it changed its
+            // user) has no earlier reading to take a rate from.
+            let io_rate = |pick: fn((u64, u64)) -> u64| -> Option<f64> {
+                let now = pick(io?);
+                match p {
+                    Some(p) => super::counter_rate(Some(pick(p.io?)), now, elapsed_s),
+                    None => super::counter_rate(None, now, elapsed_s),
+                }
             };
-            next_prev.insert(pid, Prev { start: st.start_ticks, cpu_time, read: read_b, write: write_b });
+            let read_bps = io_rate(|(r, _)| r);
+            let write_bps = io_rate(|(_, w)| w);
+            next_prev.insert(pid, Prev { start: st.start_ticks, cpu_time, io });
             let files = match self.files.get(&key) {
                 Some(n) if !heavy => *n,
                 _ => {
@@ -238,7 +255,7 @@ impl Enumerator {
             };
             totals.processes += 1;
             totals.threads += st.threads as usize;
-            totals.handles += files as usize;
+            totals.handles += files.unwrap_or(0) as usize;
             let user = uid.map(|u| self.users.entry(u).or_insert_with(|| user_name(u)).clone());
             let app = self.desktop.get(&id.app);
             apps.push((pid, st.ppid, uid, app.filter(|a| a.windowed && !st.kernel_thread()).map(|_| id.app.clone())));
@@ -249,19 +266,20 @@ impl Enumerator {
                 name: id.name,
                 user,
                 path: id.path,
-                threads: st.threads,
+                threads: Some(st.threads),
                 handles: files,
                 // The POSIX session id is per terminal and daemon, not a sign-in session like
                 // Windows' (the Users page would split every account into dozens of rows).
                 session_id: 0,
                 base_priority: st.nice,
                 priority: None,
-                private_working_set: status.rss_anon,
-                working_set: status.rss,
-                commit: status.rss_anon + status.swap,
-                cpu_pct: cpu_pct.clamp(0.0, 100.0),
-                cpu_time,
-                io_bps: read_bps + write_bps,
+                private_working_set: mem(|s| s.rss_anon),
+                working_set: mem(|s| s.rss),
+                // Without a swap line (no swap configured) the anonymous memory alone.
+                commit: mem(|s| s.rss_anon.map(|a| a + s.swap.unwrap_or(0))),
+                cpu_pct,
+                cpu_time: Some(cpu_time),
+                io_bps: read_bps.zip(write_bps).map(|(r, w)| r + w),
                 // Only the DRM clients TMOP could read have a figure; any other process has no
                 // reading, never 0 (#243).
                 gpu_pct: gpu_by_pid.and_then(|m| m.get(&pid).copied()),
@@ -272,10 +290,11 @@ impl Enumerator {
                 status: if matches!(st.state, 'T' | 't') { Status::Suspended } else { Status::Running },
                 read_bps,
                 write_bps,
-                net_send_bps: 0.0,
-                net_recv_bps: 0.0,
-                peak_working_set: status.peak_rss,
-                page_faults: st.faults.min(u32::MAX as u64) as u32,
+                // No per-process network source here.
+                net_send_bps: None,
+                net_recv_bps: None,
+                peak_working_set: mem(|s| s.peak_rss),
+                page_faults: Some(st.faults.min(u32::MAX as u64) as u32),
                 command_line: id.command_line,
                 arch: id.arch,
                 description: app.map(|a| a.name.clone()),
@@ -808,8 +827,11 @@ mod tests {
         assert_eq!(r.user.as_deref(), Some(String::from_utf8_lossy(&id.stdout).trim()));
         assert_eq!(r.parent_pid, std::os::unix::process::parent_id());
         assert_eq!(r.create_time, first.create_time);
-        assert!(r.cpu_time > first.cpu_time && r.cpu_pct > 0.0, "{} -> {} ({}%)", first.cpu_time, r.cpu_time, r.cpu_pct);
-        assert!(r.threads >= 1 && r.working_set > 0 && r.private_working_set > 0 && r.handles >= 3);
+        assert!(r.cpu_time > first.cpu_time && r.cpu_pct.is_some_and(|c| c > 0.0), "{:?} -> {:?} ({:?}%)", first.cpu_time, r.cpu_time, r.cpu_pct);
+        // The first enumeration has no rates; the second has them, the own process's I/O too.
+        assert_eq!((first.cpu_pct, first.read_bps, first.io_bps), (None, None, None), "rule 39");
+        assert!(r.read_bps.is_some() && r.write_bps.is_some());
+        assert!(r.threads >= Some(1) && r.working_set > Some(0) && r.private_working_set > Some(0) && r.handles >= Some(3));
         assert_eq!(r.arch, if cfg!(target_arch = "x86_64") { "x64" } else if cfg!(target_arch = "aarch64") { "ARM64" } else { r.arch });
         assert_eq!(r.status, Status::Running);
         assert!(r.command_line.as_deref().is_some_and(|c| !c.is_empty()));
@@ -821,6 +843,14 @@ mod tests {
         assert!(rows.iter().any(|r| r.pid == 1));
         if rows.iter().any(|r| r.pid == 2 && r.name == "kthreadd") {
             assert!(rows.iter().filter(|r| r.parent_pid == 2).all(|r| r.path.is_none() && r.user.as_deref() == Some("root")));
+            // No address space: a real 0, not "no reading" (#243).
+            assert!(rows.iter().filter(|r| r.parent_pid == 2).all(|r| r.private_working_set == Some(0)));
+        }
+        // Another user's I/O and open files: no reading without root, never 0 (#243, rule 46).
+        if !crate::platform::is_elevated() {
+            if let Some(init) = rows.iter().find(|r| r.pid == 1 && r.user.as_deref() == Some("root")) {
+                assert_eq!((init.read_bps, init.handles), (None, None), "{init:?}");
+            }
         }
     }
 

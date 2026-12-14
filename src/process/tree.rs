@@ -286,10 +286,10 @@ mod tests {
     #[test]
     fn siblings_and_roots_sort_both_ways() {
         let mut rows = vec![row(1, 0, 1, "root"), row(2, 1, 2, "low"), row(3, 1, 3, "high"), row(4, 1, 4, "mid"), row(9, 0, 1, "busy root")];
-        rows[1].cpu_pct = 1.0;
-        rows[2].cpu_pct = 9.0;
-        rows[3].cpu_pct = 5.0;
-        rows[4].cpu_pct = 50.0;
+        rows[1].cpu_pct = Some(1.0);
+        rows[2].cpu_pct = Some(9.0);
+        rows[3].cpu_pct = Some(5.0);
+        rows[4].cpu_pct = Some(50.0);
         let t = build(&rows, &all(&rows), None, (Column::Cpu, true), &HashSet::new());
         assert_eq!(shape(&rows, &t), [(9, 0), (1, 0), (3, 1), (4, 1), (2, 1)]);
         let t = build(&rows, &all(&rows), None, (Column::Cpu, false), &HashSet::new());
