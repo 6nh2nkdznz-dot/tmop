@@ -262,16 +262,18 @@ impl DrmClients {
                 GpuDev { engines, id: d.id.clone(), name: d.name.clone(), ..Default::default() }
             };
             match poll {
+                // Powered down and not woken: asleep, no reading, never an idle 0 % (#243, rule 44).
                 procfs::GpuPoll::Idle => {
                     if owned {
-                        r.devs.push(idle(seen));
+                        r.devs.push(procfs::asleep(d.id.clone(), self.last.get(&d.id).map(|l| &l.reading), &d.name));
                     }
                 }
+                // The last reading of a GPU read seldom while idle, marked as held (rule 44).
                 procfs::GpuPoll::Keep => {
                     if let Some(l) = self.last.get(&d.id) {
                         shares.extend(l.shares.iter().cloned());
                         if owned {
-                            r.devs.push(l.reading.clone());
+                            r.devs.push(procfs::held(&l.reading));
                         }
                     }
                 }
@@ -529,6 +531,34 @@ drm-engine-video-enhance:   0 ns
         assert_eq!(r.by_pid.get(&10).map(|v| v.round()), Some(50.0));
         assert_eq!(note(&r.devs), None);
         let _ = fs::set_permissions(root.join("proc/20/fd"), fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An Intel GPU that may power down (#243, rule 44), as amdgpu and NVIDIA ones: read seldom
+    /// while idle, its figures in between are its last reading, marked as held; powered down it
+    /// is asleep, with its name and no figure, never an idle 0 %.
+    #[test]
+    fn an_intel_gpu_held_or_asleep_is_marked() {
+        let root = std::env::temp_dir().join(format!("tmop-drm-sleep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        card(&root, "0000:00:02.0", "i915", &[("vendor", "0x8086\n"), ("device", "0x46a6\n"), ("boot_vga", "0\n"), ("power/runtime_status", "active\n"), ("power/control", "auto\n")], &["card0", "renderD128"]);
+        write(&root.join("usr/share/hwdata/pci.ids"), "8086  Intel Corporation\n\t46a6  Alder Lake-P GT2 [Iris Xe Graphics]\n");
+        process(&root, 10, 1, &[("3", "/dev/dri/renderD128", Some(I915))]);
+        let t0 = Instant::now();
+        let mut g = DrmClients::new(&root);
+        let r = g.read(t0);
+        assert_eq!(r.devs[0].read, super::super::GpuRead::Now);
+        assert!(!r.devs[0].engines.is_empty());
+        // Idle when read a second ago: not read again yet, its last reading is held.
+        let r = g.read(t0 + Duration::from_secs(1));
+        assert_eq!((r.devs[0].read, r.devs[0].engines.len()), (super::super::GpuRead::Held, 4));
+        // Powered down: asleep, no engine and so no utilisation.
+        write(&root.join("sys/devices/pci0000:00/0000:00:02.0/power/runtime_status"), "suspended\n");
+        let r = g.read(t0 + Duration::from_secs(2));
+        let d = &r.devs[0];
+        assert_eq!((d.id.as_str(), d.name.as_str(), d.read), ("card0", "Intel Alder Lake-P GT2 [Iris Xe Graphics]", super::super::GpuRead::Asleep));
+        assert!(d.engines.is_empty() && d.clock_mhz.is_none() && d.shared_used.is_none(), "{d:?}");
+        assert_eq!(procfs::fold_gpus(&r.devs).adapters[0].utilization_pct, None, "no reading, not 0 %");
         let _ = fs::remove_dir_all(&root);
     }
 
