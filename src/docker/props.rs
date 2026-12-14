@@ -158,3 +158,43 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #![proptest_config(crate::metrics::props::config(256))]
+
+    /// Rule 70: the stream stalls at exactly the lateness the gap rule (rule 64) uses: for any
+    /// stream and any wait, the newest sample is no longer current after `wait` seconds exactly
+    /// when a message arriving then would come after a gap for being late (times in quarters of a
+    /// second, so the comparison at the limit is exact); a stalled container has no figure and a
+    /// container on time shows its newest sample unchanged.
+    #[test]
+    fn a_stalled_stream_is_late_by_the_gap_rule(
+        steps in proptest::collection::vec(1u32..24, 0..9), wait in 0u32..80,
+    ) {
+        use super::backend::{Arrival, ContainerStats};
+        use super::model::StatsSample;
+        let q = |n: u32| n as f64 / 4.0;
+        let sample = |at: f64| StatsSample { cpu_pct: Some(12.5), mem_used: Some(7), read: Some(at), ..Default::default() };
+        let mut c = ContainerStats::default();
+        let mut at = 1000.0;
+        c.push(sample(at), Arrival { preread: None, fresh: true, local: at }, Instant::now());
+        for s in steps {
+            let prev = at;
+            at += q(s);
+            c.push(sample(at), Arrival { preread: Some(prev), fresh: false, local: at }, Instant::now());
+        }
+        let now = at + q(wait);
+        let stalled = c.stalled(now);
+        let mut next = c.clone();
+        next.push(sample(now), Arrival { preread: Some(at), fresh: false, local: now }, Instant::now());
+        let late = wait > 0 && next.times.back().is_some_and(|s| s.gap);
+        prop_assert_eq!(stalled, late, "waited {} s after {} samples", q(wait), c.times.len());
+        if stalled {
+            prop_assert_eq!(c.current(now), StatsSample::default());
+        } else {
+            prop_assert_eq!(c.current(now).cpu_pct, Some(12.5));
+        }
+        // The next message brings the current value back.
+        prop_assert_eq!(next.current(now).cpu_pct, Some(12.5));
+    }
+}

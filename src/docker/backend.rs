@@ -69,6 +69,14 @@
 //!     gives a total but no bytes done is a layer without progress (it is neither 0 % nor done,
 //!     and with no layer that has both the bar is indeterminate); a search result without a star
 //!     count has none and is listed last. Checked in [`super::files`] and [`super::run`].
+//! 70. The newest sample of a container is its current value only while its stream is on time.
+//!     Later than [`lateness_limit`] after its newest message (the limit of the gap rule, 64: 1.5
+//!     typical intervals plus [`GAP_SLACK`], [`SLOWEST_STREAM`] before an interval is known) the
+//!     current value in table cells, detail tiles and totals is no reading in every figure
+//!     ([`ContainerStats::current`], [`totals_at`]; a stalled container adds nothing to a sum, and
+//!     when it is the only one the total is "—"), and the next message brings it back. Time is
+//!     the sample clock passed in (no test sleeps); the history graphs keep what they drew.
+//!     Checked here, in `docker::props` and in `crate::ui::docker`.
 //! 71. Starting a container that is running, or stopping one that is stopped, is information
 //!     ([`NoticeKind::Info`]: "name is already running", "name is already stopped"), not an error
 //!     and not "Could not start name: " with no reason; any other failure keeps the engine's words.
@@ -218,7 +226,7 @@ pub fn stats_stamp(prev: Option<&StampState>, read: Option<f64>, arrival: Arriva
             // the rounding of the stamps). A `preread` outside that span (none, the zero time, a
             // stamp that does not chain) says nothing.
             let missed = matches!((p.source, arrival.preread), (StampSource::Engine(a), Some(pre)) if pre > a + 1e-3 && pre < b - 1e-3);
-            let late = dt > 1.5 * p.typical().unwrap_or(SLOWEST_STREAM) + GAP_SLACK;
+            let late = dt > lateness_limit(p.typical());
             let t = p.t + dt;
             (Stamp { t, gap: arrival.fresh || missed || late }, StampState { t, source, ..p.with_interval(dt) })
         }
@@ -233,6 +241,14 @@ pub fn stats_stamp(prev: Option<&StampState>, read: Option<f64>, arrival: Arriva
             (Stamp { t, gap: true }, StampState { t, source, ..*p })
         }
     }
+}
+
+/// How long after a container's newest message the next one is late, in seconds: 1.5 typical
+/// intervals plus [`GAP_SLACK`]; before the container's first interval is known, the typical
+/// interval is taken as [`SLOWEST_STREAM`]. Past it a sample comes after a gap (rule 64), and
+/// while none has come, the newest one is no longer current (rule 70): one threshold for both.
+pub fn lateness_limit(typical: Option<f64>) -> f64 {
+    1.5 * typical.unwrap_or(SLOWEST_STREAM) + GAP_SLACK
 }
 
 /// The typical interval of a container whose first interval is not known yet, in seconds: the
@@ -258,6 +274,9 @@ pub struct ContainerStats {
     pub times: VecDeque<Stamp>,
     stamp: Option<StampState>,
     pub updated: Option<Instant>,
+    /// When the newest message came, on TMOP's sample clock in seconds ([`Arrival::local`]); what
+    /// [`ContainerStats::current`] ages the sample by (rule 70).
+    arrived: Option<f64>,
     /// A stats stream runs for it; its newest sample counts in the totals.
     pub tracked: bool,
 }
@@ -275,6 +294,7 @@ impl Default for ContainerStats {
             times: VecDeque::with_capacity(HISTORY_LEN),
             stamp: None,
             updated: None,
+            arrived: None,
             tracked: false,
         }
     }
@@ -297,6 +317,29 @@ impl ContainerStats {
         self.stamp = Some(state);
         self.last = s;
         self.updated = Some(now);
+        self.arrived = Some(arrival.local);
+    }
+
+    /// Whether the stream has stalled at `now` (seconds on the sample clock, `metrics::sample_time`):
+    /// the newest message is later than [`lateness_limit`] of the container's
+    /// typical interval ago (rule 70). A container with no message yet has not stalled: it has
+    /// no sample to age.
+    pub fn stalled(&self, now: f64) -> bool {
+        match (self.arrived, &self.stamp) {
+            (Some(at), Some(stamp)) => now - at > lateness_limit(stamp.typical()),
+            _ => false,
+        }
+    }
+
+    /// The newest sample as the current value of table cells, detail tiles and totals at `now`:
+    /// no reading in any figure once the stream has stalled (rule 70), and again the newest
+    /// sample with the next message. The history graphs keep what they drew.
+    pub fn current(&self, now: f64) -> StatsSample {
+        if self.stalled(now) {
+            StatsSample::default()
+        } else {
+            self.last
+        }
     }
 
     /// Where the samples sit in time, in steps of [`STATS_STEP`].
@@ -1481,24 +1524,32 @@ fn is_empty_stats(resp: &api::ContainerStatsResponse) -> bool {
 fn publish_totals(inner: &Inner) {
     {
         let mut s = lock(&inner.shared);
-        let mut t = Totals { containers: s.containers.len(), ..Default::default() };
-        for c in &s.containers {
-            match c.state {
-                ContainerState::Running => t.running += 1,
-                ContainerState::Paused => t.paused += 1,
-                _ => {}
-            }
-        }
-        t.stopped = t.containers - t.running - t.paused;
-        // The tracked containers: those with a stats stream (an untracked one keeps its history
-        // but has no newest sample, and is not running).
-        let tracked: Vec<&StatsSample> = s.stats.values().filter(|st| st.tracked).map(|st| &st.last).collect();
-        let t = t.sum(tracked);
-        s.totals_hist.push(&t, crate::metrics::sample_time::now().as_secs_f64());
+        let now = crate::metrics::sample_time::now().as_secs_f64();
+        let t = totals_at(&s, now);
+        s.totals_hist.push(&t, now);
         s.totals = t;
         s.stats_seq += 1;
     }
     inner.publish();
+}
+
+/// The totals of the snapshot at `now` (seconds on the sample clock): the counts of containers
+/// by state, and the sums (rule 65) over the tracked containers' current samples, so a stalled
+/// stream adds nothing (rule 70).
+pub fn totals_at(s: &Shared, now: f64) -> Totals {
+    let mut t = Totals { containers: s.containers.len(), ..Default::default() };
+    for c in &s.containers {
+        match c.state {
+            ContainerState::Running => t.running += 1,
+            ContainerState::Paused => t.paused += 1,
+            _ => {}
+        }
+    }
+    t.stopped = t.containers - t.running - t.paused;
+    // The tracked containers: those with a stats stream (an untracked one keeps its history
+    // but has no newest sample, and is not running).
+    let tracked: Vec<StatsSample> = s.stats.values().filter(|st| st.tracked).map(|st| st.current(now)).collect();
+    t.sum(&tracked)
 }
 
 // ---------------------------------------------------------------------------
@@ -2414,6 +2465,80 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(StatsReader::on_engine("windows").read(&stopped, t0, 0.0), None, "a stopped container's message is not a sample");
+    }
+
+    /// Pushes samples of a steady stream: one every `dt` s on both clocks, `n` of them from `t0`.
+    fn steady(n: usize, dt: f64, t0: f64) -> ContainerStats {
+        let mut c = ContainerStats { tracked: true, ..Default::default() };
+        let base = Instant::now();
+        for k in 0..n {
+            let t = t0 + dt * k as f64;
+            let s = StatsSample { cpu_pct: Some(40.0), mem_used: Some(1000), net_rx_bps: Some(5.0), read: Some(1_800_000_000.0 + t), ..Default::default() };
+            c.push(s, Arrival { preread: (k > 0).then_some(1_800_000_000.0 + t - dt), fresh: k == 0, local: t }, base);
+        }
+        c
+    }
+
+    /// Rule 70: the newest sample stays the current value only while the stream is on time, by the
+    /// lateness limit the gap rule uses (1.5 typical intervals + 0.25 s; 5 s before an interval is
+    /// known); then every figure of it is no reading, and the next message brings it back.
+    #[test]
+    fn a_stalled_stream_ages_out_of_the_current_value() {
+        // One message so far: no interval known, so the 5 s default: 1.5 x 5 + 0.25 s.
+        let first = steady(1, 1.0, 100.0);
+        assert!(!first.stalled(107.75) && first.stalled(107.76));
+        // A steady 1 s stream: 1.75 s.
+        let mut c = steady(6, 1.0, 100.0);
+        assert_eq!(lateness_limit(Some(1.0)), 1.75);
+        assert_eq!(c.current(105.0).cpu_pct, Some(40.0), "the newest sample, as it came");
+        assert_eq!(c.current(106.75).cpu_pct, Some(40.0), "exactly on the limit: not late");
+        let gone = c.current(106.76);
+        assert_eq!(gone, StatsSample::default(), "stalled: no figure of it is current");
+        assert_eq!((gone.cpu().value(), gone.mem_used().value(), gone.net_rx().value()), (None, None, None));
+        assert!(c.stalled(500.0), "and it stays so");
+        // The history is what it was: the graphs still hold the samples.
+        assert_eq!(c.cpu.values.iter().filter(|v| !v.is_nan()).count(), 6);
+        // The next message brings it back, after a gap on the axis.
+        let later = StatsSample { cpu_pct: Some(10.0), read: Some(1_800_000_000.0 + 120.0), ..Default::default() };
+        c.push(later, Arrival { preread: Some(1_800_000_000.0 + 119.0), fresh: false, local: 120.0 }, Instant::now());
+        assert_eq!(c.current(120.5).cpu_pct, Some(10.0));
+        assert!(c.times.back().unwrap().gap, "late by the same rule");
+        // A slow engine (Podman: every 5 s) is on time at 7 s and stalled after 7.75 s.
+        let slow = steady(6, 5.0, 100.0);
+        assert!(!slow.stalled(125.0 + 7.75) && slow.stalled(125.0 + 7.8));
+        // Nothing yet, nothing to age.
+        assert!(!ContainerStats::default().stalled(1e9) && ContainerStats::default().current(1e9) == StatsSample::default());
+    }
+
+    /// Rule 70: totals are summed over the current samples: a container whose stream stalled
+    /// leaves the sum (and is no reading when it is the only one), and returns with its next message.
+    #[test]
+    fn a_stalled_container_leaves_the_totals() {
+        let mut s = Shared::default();
+        let id = |n: &str| n.to_string();
+        s.containers = vec![
+            Container { id: id("a"), state: ContainerState::Running, ..Default::default() },
+            Container { id: id("b"), state: ContainerState::Running, ..Default::default() },
+        ];
+        s.stats.insert(id("a"), steady(6, 1.0, 100.0));
+        let mut b = steady(6, 1.0, 100.0);
+        s.stats.insert(id("b"), b.clone());
+        let both = totals_at(&s, 106.0);
+        assert_eq!((both.cpu_pct, both.mem_used, both.running), (Some(80.0), Some(2000), 2));
+        // b's stream goes on for 4 more seconds with a smaller sample, a's stopped at 105.
+        for k in 6..10 {
+            let t = 100.0 + k as f64;
+            b.push(StatsSample { cpu_pct: Some(10.0), mem_used: Some(500), read: Some(1_800_000_000.0 + t), ..Default::default() }, Arrival { preread: Some(1_800_000_000.0 + t - 1.0), fresh: false, local: t }, Instant::now());
+        }
+        s.stats.insert(id("b"), b);
+        let after = totals_at(&s, 109.5);
+        assert_eq!((after.cpu_pct, after.mem_used, after.net_rx_bps), (Some(10.0), Some(500), None), "a is late (105 + 1.75 < 109.5), b is on time");
+        // Both stalled: containers are running, nothing current: no reading (not 0).
+        let none = totals_at(&s, 200.0);
+        assert_eq!((none.cpu_pct, none.mem_used, none.running), (None, None, 2));
+        // Not tracked (stopped) containers are not summed whatever their age.
+        s.stats.get_mut("b").unwrap().tracked = false;
+        assert_eq!(totals_at(&s, 105.5).mem_used, Some(1000), "only a, which is on time at 105.5");
     }
 
     /// Rule 64 at the named cases: steady messages are one run; a missed message, a late one, a
