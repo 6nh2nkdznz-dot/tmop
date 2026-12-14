@@ -12,7 +12,7 @@ use crate::pro::connections::Conn;
 use crate::pro::diskspace::{DirFile, Scanner, Tree, Volume};
 use crate::pro::drivers::Service;
 use crate::pro::power::PowerInfo;
-use crate::pro::recorder::{Record, RecordingInfo};
+use crate::pro::recorder::RecordingInfo;
 use crate::pro::Loader;
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Layout, Rect, Shape, Stroke};
 use std::path::PathBuf;
@@ -63,7 +63,10 @@ pub struct ProState {
     pub clean: super::disk_cleanup::CleanupUi,
     pub recordings: Vec<RecordingInfo>,
     pub recordings_listed: bool,
-    pub playback: Option<(PathBuf, Vec<Record>)>,
+    pub playback: Option<super::recorder_page::Playback>,
+    /// When each sample of the flight ring was taken, on the sampler's clock (#256): kept in step
+    /// with the ring, a sample at a time.
+    pub ring_stamps: crate::metrics::SampleStamps,
     pub rec_dir_text: String,
     pub rec_limit: usize,
     pub inv: super::inventory_pages::InventoryState,
@@ -286,11 +289,6 @@ pub(super) fn clock_of(stamp: &str) -> &str {
     stamp.get(11..).unwrap_or(stamp)
 }
 
-/// "HH:MM" of a local stamp.
-pub(super) fn hm_of(stamp: &str) -> &str {
-    stamp.get(11..16).unwrap_or(stamp)
-}
-
 /// Seconds since 1970 of a local stamp ("YYYY-MM-DD HH:MM:SS", read as if it were UTC), for
 /// differences between two stamps.
 pub(super) fn stamp_secs(s: &str) -> Option<i64> {
@@ -412,7 +410,7 @@ mod tests {
         assert_eq!(stamp_secs("2026-10-24 14:02:07").unwrap() - stamp_secs("2026-10-24 13:12:07").unwrap(), 3000);
         assert_eq!(stamp_secs("2026-03-01 00:00:00").unwrap() - stamp_secs("2026-02-28 23:59:59").unwrap(), 1);
         assert_eq!(stamp_secs("2026-10-24"), None);
-        assert_eq!((clock_of("2026-10-24 14:02:07"), hm_of("2026-10-24 14:02:07")), ("14:02:07", "14:02"));
+        assert_eq!(clock_of("2026-10-24 14:02:07"), "14:02:07");
         assert_eq!((fmt_span(45), fmt_span(300), fmt_span(3600), fmt_span(9000)), ("45 s".into(), "5 min".into(), "60 min".into(), "2.5 h".into()));
     }
 }

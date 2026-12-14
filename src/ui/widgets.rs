@@ -397,6 +397,9 @@ pub struct Graph<'a> {
     /// When the samples were taken (#201): places them by time instead of one update apart. A
     /// line it does not cover keeps the evenly spaced layout.
     pub clock: Option<Clock<'a>>,
+    /// Many more samples than pixels (a long recording): at most four points per pixel column,
+    /// peaks kept, not smoothed ([`graph_map::trace_dense`], rule 62).
+    pub dense: bool,
 }
 
 impl<'a> Graph<'a> {
@@ -417,6 +420,7 @@ impl<'a> Graph<'a> {
             fill: 0.0,
             line_width: 2.0,
             clock: None,
+            dense: false,
         }
     }
 
@@ -521,7 +525,11 @@ pub fn draw_graph(painter: &egui::Painter, rect: Rect, g: &Graph<'_>) {
             // the update interval, so the visible end moves continuously from the previous value to
             // the new one instead of jumping when a sample arrives.
             let at = Placement { clock: g.clock, axis, offset: graph_map::glide_offset(g.phase, g.glide, line.series.values.len()) };
-            graph_map::trace(trace, &line.series.values, &at, rect, YScale::new(line.range), g.smooth);
+            if g.dense {
+                graph_map::trace_dense(trace, &line.series.values, &at, rect, YScale::new(line.range));
+            } else {
+                graph_map::trace(trace, &line.series.values, &at, rect, YScale::new(line.range), g.smooth);
+            }
             for (drawn, run) in trace.iter() {
                 if run.dot {
                     painter.circle_filled(drawn[0], g.line_width * 0.75, line.color);
@@ -1313,9 +1321,10 @@ pub fn sparkline_dashed(p: &egui::Painter, rect: Rect, lines: &[(&Series, Color3
     spark_lines(p, rect, lines, 0.0, true, true, clock, |_| true);
 }
 
-/// [`sparkline`] for live samples on a clock of their own (Docker stats): fixed scale, no glide.
-pub fn sparkline_unsynced(p: &egui::Painter, rect: Rect, lines: &[(&Series, Color32, (f32, f32))], fill: f32) {
-    spark_lines(p, rect, lines, fill, true, false, None, |_| false);
+/// [`sparkline`] for live samples on a clock of their own (Docker stats): fixed scale, no glide,
+/// placed by the times of `clock` (#256) with a gap where samples are missing.
+pub fn sparkline_unsynced(p: &egui::Painter, rect: Rect, lines: &[(&Series, Color32, (f32, f32))], fill: f32, clock: Option<Clock<'_>>) {
+    spark_lines(p, rect, lines, fill, true, false, clock, |_| false);
 }
 
 /// Spacing of the samples of a live sparkline whose history would be packed denser than 1 px per

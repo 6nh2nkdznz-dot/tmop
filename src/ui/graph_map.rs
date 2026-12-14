@@ -35,11 +35,35 @@
 //!     maths, the sampler's publication into the history, and this mapping give exactly the
 //!     expected points and text.
 //!
+//! **Clocks that jump, recordings, dense series** (#256; the numbers continue after 59, left
+//! free for the rules of #243; rules 63-65, the Docker stats, are written out in
+//! [`crate::docker::backend`])
+//! 60. A series stamped by a clock that can jump (a Flight Recorder recording's wall-clock time,
+//!     the Docker engine's clock) is placed on an axis that never goes back. A step back of that
+//!     clock (set back by hand or by time sync, the end of summer time), a sample without a
+//!     time and a change of clock put the sample one typical interval after the one before,
+//!     after a gap; a step forward keeps its length (a sleep, TMOP closed and the clock set
+//!     forward cannot be told apart, and the labels read the clock), after a gap when it is long.
+//!     Time labels and the hover readout print the recorded time of the nearest sample (plus
+//!     the distance to it on the axis, for a label between samples), so the text always agrees
+//!     with the samples beside it, also across a jump.
+//! 61. A recording's rows ([`wall_times`]) are placed by their recorded time, which is to the
+//!     second: rows of the same second are spread evenly over it. A row comes after a gap when
+//!     more time lies before it than twice the typical spacing around it (the median of the
+//!     four steps on each side, so a change of sampling rate in the recording is not a gap) plus
+//!     the second the time is rounded to, or when the time goes back.
+//! 62. A series with more samples than pixel columns ([`trace_dense`]) is drawn with at most
+//!     four points per column of a run: the first, the lowest, the highest and the last of its
+//!     samples there, in time order, each where [`trace`] would put it. So every peak and dip is
+//!     drawn at its value, a gap stays a gap at every width (a column never joins two runs, though
+//!     a gap narrower than a pixel may not show), and the points drawn are bounded by the width,
+//!     not by the length of the recording.
+//!
 //! Animation is left out of these rules on purpose: an auto-scaled top eases towards its target
 //! over half a second ([`super::widgets::eased`]), so for that half second the line may touch the
 //! top; the target obeys rule 30.
 
-use crate::metrics::Clock;
+use crate::metrics::{Clock, Stamp};
 use eframe::egui::{pos2, Pos2, Rect};
 use std::collections::VecDeque;
 
@@ -239,6 +263,57 @@ fn raw_runs(out: &mut Trace, values: &VecDeque<f32>, at: &Placement<'_>, x_min: 
 /// gaps oldest first, the run ending at the newest sample held to the right edge, smoothed if
 /// `smooth`, cut at the right edge; a lone sample as a dot.
 pub fn trace(out: &mut Trace, values: &VecDeque<f32>, at: &Placement<'_>, rect: Rect, scale: YScale, smooth: bool) {
+    trace_with(out, values, at, rect, scale, if smooth { Shape::Smooth } else { Shape::Plain });
+}
+
+/// [`trace`] of a series with more samples than the rect has pixel columns (a recording of
+/// hours or days, rule 62): each run's samples in one column are drawn by at most four points
+/// (the first, the lowest, the highest and the last, in time order), so the cost follows the
+/// width and not the length, and every peak and dip is drawn at its value. Not smoothed.
+pub fn trace_dense(out: &mut Trace, values: &VecDeque<f32>, at: &Placement<'_>, rect: Rect, scale: YScale) {
+    trace_with(out, values, at, rect, scale, Shape::Dense);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    Plain,
+    Smooth,
+    Dense,
+}
+
+/// The points of the run `run` (oldest first, ordered by x), at most four per pixel column: the
+/// first, the lowest, the highest and the last of those in the column, in time order (rule 62).
+fn decimate_into(run: &[Pos2], out: &mut Vec<Pos2>) {
+    out.clear();
+    let mut i = 0;
+    while i < run.len() {
+        let col = run[i].x.floor();
+        let (mut lo, mut hi, mut j) = (i, i, i);
+        while j < run.len() && run[j].x.floor() == col {
+            // Screen y grows downwards: the lowest value has the largest y.
+            if run[j].y > run[lo].y {
+                lo = j;
+            }
+            if run[j].y < run[hi].y {
+                hi = j;
+            }
+            j += 1;
+        }
+        let mut keep = [i, lo.min(hi), lo.max(hi), j - 1];
+        keep.sort_unstable();
+        let mut last = usize::MAX;
+        for k in keep {
+            if k != last {
+                out.push(run[k]);
+                last = k;
+            }
+        }
+        i = j;
+    }
+}
+
+fn trace_with(out: &mut Trace, values: &VecDeque<f32>, at: &Placement<'_>, rect: Rect, scale: YScale, shape: Shape) {
+    let smooth = shape == Shape::Smooth;
     out.pts.clear();
     out.runs.clear();
     if values.is_empty() {
@@ -253,6 +328,10 @@ pub fn trace(out: &mut Trace, values: &VecDeque<f32>, at: &Placement<'_>, rect: 
         out.run.clear();
         out.run.extend(out.raw[from..to].iter().rev());
         from = to;
+        if shape == Shape::Dense {
+            decimate_into(&out.run, &mut out.merged);
+            std::mem::swap(&mut out.run, &mut out.merged);
+        }
         let newest = *out.run.last().expect("non-empty");
         let current = i == 0 && ends_at_newest;
         // Only the run that reaches the newest sample is held to the right edge, so the trace
@@ -438,6 +517,101 @@ pub fn auto_range(values: &VecDeque<f32>, min_span: f32) -> (f32, f32) {
     let span = (hi - lo).max(min_span.max(1.0));
     let mid = (hi + lo) / 2.0;
     (mid - span * 0.6, mid + span * 0.6)
+}
+
+/// Where the rows of a recording sit in time, worked out from the wall-clock time each was
+/// written with (rules 60 and 61): stamps for a [`Clock`] (seconds since the first row, rising),
+/// and the typical time between two rows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WallTimes {
+    pub stamps: VecDeque<Stamp>,
+    /// The median time between two rows, in seconds (at least 1 ms): the clock's step.
+    pub step: f32,
+}
+
+impl WallTimes {
+    pub fn clock(&self) -> Option<Clock<'_>> {
+        Clock::new(&self.stamps, self.step)
+    }
+}
+
+/// Rows written within this many seconds of each other are stamped alike: the recorded time is
+/// rounded down to the second.
+pub const WALL_RESOLUTION: f64 = 1.0;
+
+/// How many steps around a row decide its typical spacing (each side).
+const SPACING_WINDOW: usize = 4;
+
+/// The placement of rows recorded at the wall-clock times `secs` (seconds, to the second; `None`
+/// for a row whose time does not read), oldest first (rules 60 and 61):
+/// * rows stamped with the same second are spread evenly over that second, in order;
+/// * a row comes after a gap when the time since the row before is more than twice the typical
+///   spacing around it (the median of the [`SPACING_WINDOW`] steps on each side) plus
+///   [`WALL_RESOLUTION`]; when the time goes back (the clock was set back, the end of summer
+///   time); and when either time does not read;
+/// * the axis never goes back: a row after a step back, or without a time, sits one typical
+///   spacing after the row before; any other row sits as far after it as the wall clock says, so a
+///   jump forward (a sleep, TMOP closed, the clock set forward, the start of summer time) keeps
+///   its length.
+pub fn wall_times(secs: &[Option<i64>]) -> WallTimes {
+    let n = secs.len();
+    // Spread within each second.
+    let mut wall: Vec<Option<f64>> = vec![None; n];
+    let mut i = 0;
+    while i < n {
+        let Some(s) = secs[i] else {
+            i += 1;
+            continue;
+        };
+        let mut j = i;
+        while j < n && secs[j] == Some(s) {
+            j += 1;
+        }
+        let m = (j - i) as f64;
+        for (k, w) in wall[i..j].iter_mut().enumerate() {
+            *w = Some(s as f64 + WALL_RESOLUTION * k as f64 / m);
+        }
+        i = j;
+    }
+    // Steps between neighbours (index k: from row k - 1 to row k).
+    let steps: Vec<Option<f64>> = (0..n).map(|k| if k == 0 { None } else { wall[k].zip(wall[k - 1]).map(|(a, b)| a - b) }).collect();
+    let positive = |it: &mut dyn Iterator<Item = Option<f64>>| it.flatten().filter(|d| *d > 0.0).collect::<Vec<f64>>();
+    let median = |mut v: Vec<f64>| -> Option<f64> {
+        if v.is_empty() {
+            return None;
+        }
+        v.sort_unstable_by(f64::total_cmp);
+        Some(v[v.len() / 2])
+    };
+    let global = median(positive(&mut steps.iter().copied())).unwrap_or(WALL_RESOLUTION).max(1e-3);
+    let mut stamps = VecDeque::with_capacity(n);
+    let mut t = 0.0;
+    for k in 0..n {
+        if k == 0 {
+            stamps.push_back(Stamp { t, gap: false });
+            continue;
+        }
+        let around = steps[k.saturating_sub(SPACING_WINDOW)..k].iter().chain(&steps[(k + 1).min(n)..(k + 1 + SPACING_WINDOW).min(n)]).copied();
+        let typical = median(positive(&mut around.into_iter())).unwrap_or(global);
+        let (dt, gap) = match steps[k] {
+            Some(d) if d > 0.0 => (d, d > 2.0 * typical + WALL_RESOLUTION),
+            _ => (typical, true),
+        };
+        t += dt;
+        stamps.push_back(Stamp { t, gap });
+    }
+    WallTimes { stamps, step: global as f32 }
+}
+
+/// The time at `pointer_x`, for a time label: the sample of `n` nearest to it in time (age in
+/// samples) and how many seconds after that sample `pointer_x` lies on the axis (negative:
+/// before it). A label printed as that sample's recorded time plus the offset agrees with the
+/// samples around it (rule 60). `None` without a clock covering the series, or beyond the oldest.
+pub fn time_at(at: &Placement<'_>, n: usize, pointer_x: f32) -> Option<(usize, f64)> {
+    let clock = at.clock.filter(|c| c.covers(n))?;
+    let u = at.axis.age_at(at.axis.right - pointer_x) - at.offset;
+    let age = clock.nearest(u, n)?;
+    Some((age, clock.secs(age) - u as f64 * clock.step() as f64))
 }
 
 /// The raw runs of `values` as vectors, newest first (tests).

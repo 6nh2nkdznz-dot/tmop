@@ -2,6 +2,7 @@
 //!
 //! Nothing here depends on `bollard`; the client converts API responses into these types.
 
+use crate::metrics::reading::Reading;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Engine-wide facts from the system info endpoint.
@@ -234,33 +235,116 @@ pub fn stacks_from(containers: &[Container]) -> Vec<Stack> {
         .collect()
 }
 
-/// One sample of a container's resource use.
+/// One sample of a container's resource use (#256). A figure the engine did not send, or a rate
+/// or share that needs a message before this one (the first of a stream), is `None`: no reading,
+/// never 0 (#243). Shown, drawn and summed only through the accessors, which wrap it in a
+/// [`Reading`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StatsSample {
-    pub cpu_pct: f32,
-    pub mem_used: u64,
-    pub mem_limit: u64,
-    pub mem_pct: f32,
-    pub net_rx_bps: f64,
-    pub net_tx_bps: f64,
-    pub blk_read_bps: f64,
-    pub blk_write_bps: f64,
-    pub pids: u64,
+    pub cpu_pct: Option<f32>,
+    pub mem_used: Option<u64>,
+    pub mem_limit: Option<u64>,
+    pub mem_pct: Option<f32>,
+    pub net_rx_bps: Option<f64>,
+    pub net_tx_bps: Option<f64>,
+    pub blk_read_bps: Option<f64>,
+    pub blk_write_bps: Option<f64>,
+    pub pids: Option<u64>,
+    /// When the engine took the sample (its `read` stamp), in seconds since 1970; `None` when the
+    /// message carries none.
+    pub read: Option<f64>,
 }
 
-/// Sums over all containers.
+impl StatsSample {
+    /// CPU share of the host (% of one CPU per CPU: can exceed 100): measured.
+    pub fn cpu(&self) -> Reading<f32> {
+        Reading::measured(self.cpu_pct)
+    }
+    pub fn mem_used(&self) -> Reading<u64> {
+        Reading::measured(self.mem_used)
+    }
+    pub fn mem_limit(&self) -> Reading<u64> {
+        Reading::measured(self.mem_limit)
+    }
+    pub fn mem_pct(&self) -> Reading<f32> {
+        Reading::measured(self.mem_pct)
+    }
+    pub fn net_rx(&self) -> Reading<f64> {
+        Reading::measured(self.net_rx_bps)
+    }
+    pub fn net_tx(&self) -> Reading<f64> {
+        Reading::measured(self.net_tx_bps)
+    }
+    pub fn blk_read(&self) -> Reading<f64> {
+        Reading::measured(self.blk_read_bps)
+    }
+    pub fn blk_write(&self) -> Reading<f64> {
+        Reading::measured(self.blk_write_bps)
+    }
+    pub fn pids(&self) -> Reading<u64> {
+        Reading::measured(self.pids)
+    }
+}
+
+/// Sums over all containers (rule 65): each the sum over the tracked containers that have that
+/// reading, no reading (`None`) only when none of them has it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Totals {
     pub containers: usize,
     pub running: usize,
     pub paused: usize,
     pub stopped: usize,
-    pub cpu_pct: f32,
-    pub mem_used: u64,
-    pub net_rx_bps: f64,
-    pub net_tx_bps: f64,
-    pub blk_read_bps: f64,
-    pub blk_write_bps: f64,
+    pub cpu_pct: Option<f32>,
+    pub mem_used: Option<u64>,
+    pub net_rx_bps: Option<f64>,
+    pub net_tx_bps: Option<f64>,
+    pub blk_read_bps: Option<f64>,
+    pub blk_write_bps: Option<f64>,
+}
+
+impl Totals {
+    /// The totals of `samples` (the tracked containers' newest samples), each the sum of the
+    /// samples that have that reading (rule 65): a container without networking or without
+    /// block I/O figures, or one in its first second (no CPU share yet), leaves the others' sum
+    /// standing. No reading only when no sample has one; with no sample at all, nothing runs and
+    /// every sum is 0.
+    pub fn sum<'a>(mut self, samples: impl IntoIterator<Item = &'a StatsSample> + Clone) -> Self {
+        fn all<T: std::iter::Sum<T>>(it: impl Iterator<Item = Option<T>>) -> Option<T> {
+            let mut it = it.peekable();
+            if it.peek().is_none() {
+                return Some(std::iter::empty::<T>().sum());
+            }
+            let known: Vec<T> = it.flatten().collect();
+            (!known.is_empty()).then(|| known.into_iter().sum())
+        }
+        let s = samples;
+        self.cpu_pct = all(s.clone().into_iter().map(|x| x.cpu().value()));
+        self.mem_used = all(s.clone().into_iter().map(|x| x.mem_used().value()));
+        self.net_rx_bps = all(s.clone().into_iter().map(|x| x.net_rx().value()));
+        self.net_tx_bps = all(s.clone().into_iter().map(|x| x.net_tx().value()));
+        self.blk_read_bps = all(s.clone().into_iter().map(|x| x.blk_read().value()));
+        self.blk_write_bps = all(s.into_iter().map(|x| x.blk_write().value()));
+        self
+    }
+
+    pub fn cpu(&self) -> Reading<f32> {
+        Reading::measured(self.cpu_pct)
+    }
+    pub fn mem_used(&self) -> Reading<u64> {
+        Reading::measured(self.mem_used)
+    }
+    pub fn net_rx(&self) -> Reading<f64> {
+        Reading::measured(self.net_rx_bps)
+    }
+    pub fn net_tx(&self) -> Reading<f64> {
+        Reading::measured(self.net_tx_bps)
+    }
+    pub fn blk_read(&self) -> Reading<f64> {
+        Reading::measured(self.blk_read_bps)
+    }
+    pub fn blk_write(&self) -> Reading<f64> {
+        Reading::measured(self.blk_write_bps)
+    }
 }
 
 /// Connection state of the engine, as shown in the UI.
@@ -302,23 +386,72 @@ pub fn format_bytes(b: u64) -> String {
     crate::process::format_bytes(b as f64)
 }
 
-/// CPU percentage from two consecutive samples, using the Docker stats formula:
-/// `cpu_delta / system_delta * online_cpus * 100`. Returns 0 when either delta is zero.
-pub fn cpu_percent(cpu_total: u64, cpu_total_prev: u64, system: u64, system_prev: u64, online_cpus: u64) -> f32 {
-    let cpu_delta = cpu_total.saturating_sub(cpu_total_prev);
-    let system_delta = system.saturating_sub(system_prev);
-    if cpu_delta == 0 || system_delta == 0 {
-        return 0.0;
+/// CPU percentage from two consecutive readings of the CPU counters (the engine's `cpu_stats` and
+/// `precpu_stats`), using the Docker stats formula `cpu_delta / system_delta * online_cpus * 100`.
+/// No reading (rule 63) without both readings (the first message of a stream has no
+/// `precpu_stats`, or zeros there), without system time between them, or when a counter went back
+/// (a restarted container); a container that used no CPU in between is 0.
+pub fn cpu_percent(cpu_total: Option<u64>, cpu_total_prev: Option<u64>, system: Option<u64>, system_prev: Option<u64>, online_cpus: u64) -> Option<f32> {
+    let (cpu, cpu_prev, sys, sys_prev) = (cpu_total?, cpu_total_prev?, system?, system_prev?);
+    if sys_prev == 0 || sys <= sys_prev || cpu < cpu_prev {
+        return None;
     }
-    ((cpu_delta as f64 / system_delta as f64) * online_cpus as f64 * 100.0) as f32
+    let pct = ((cpu - cpu_prev) as f64 / (sys - sys_prev) as f64) * online_cpus as f64 * 100.0;
+    Some(pct as f32).filter(|p| p.is_finite())
 }
 
-/// Per-second rate between two cumulative counters. Returns 0 for a non-positive interval.
-pub fn rate(cur: u64, prev: u64, dt_secs: f64) -> f64 {
-    if dt_secs <= 0.0 {
-        return 0.0;
+/// Per-second rate between two readings of a cumulative counter `dt_secs` apart. No reading
+/// (rule 63) without both readings, without time between them, or when the counter went back.
+pub fn rate(cur: Option<u64>, prev: Option<u64>, dt_secs: Option<f64>) -> Option<f64> {
+    let (cur, prev, dt) = (cur?, prev?, dt_secs?);
+    if !(dt > 0.0 && dt.is_finite()) || cur < prev {
+        return None;
     }
-    cur.saturating_sub(prev) as f64 / dt_secs
+    Some((cur - prev) as f64 / dt)
+}
+
+/// Seconds since 1970 (UTC) of an RFC 3339 time as the engine writes it
+/// (`2026-12-14T10:00:00.123456789Z`, or with an offset such as `+01:00`). `None` for anything
+/// else and for the engine's "no time" (`0001-01-01T00:00:00Z`, the `preread` of a stream's first
+/// message): any time before 1971.
+pub fn parse_engine_time(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |a: usize, z: usize| -> Option<i64> { s.get(a..z).filter(|t| t.bytes().all(|c| c.is_ascii_digit())).and_then(|t| t.parse().ok()) };
+    let (y, mo, d, h, mi, sec) = (num(0, 4)?, num(5, 7)?, num(8, 10)?, num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    let mut rest = &s[19..];
+    let mut frac = 0.0;
+    if let Some(r) = rest.strip_prefix('.') {
+        let digits = r.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        frac = format!("0.{}", &r[..digits]).parse::<f64>().ok()?;
+        rest = &r[digits..];
+    }
+    let offset = match rest {
+        "Z" | "z" => 0,
+        o if o.len() == 6 && matches!(&o[..1], "+" | "-") && &o[3..4] == ":" => {
+            let (oh, om) = (o[1..3].parse::<i64>().ok()?, o[4..6].parse::<i64>().ok()?);
+            let v = oh * 3600 + om * 60;
+            if o.starts_with('-') { -v } else { v }
+        }
+        _ => return None,
+    };
+    // Days from the civil date (proleptic Gregorian), counted from 1970-01-01.
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let secs = (era * 146_097 + doe - 719_468) * 86_400 + h * 3600 + mi * 60 + sec - offset;
+    (secs >= 365 * 86_400).then_some(secs as f64 + frac)
 }
 
 #[cfg(test)]
@@ -387,17 +520,60 @@ mod tests {
     #[test]
     fn cpu_formula() {
         // cpu delta 500, system delta 2000, 4 online cpus: 500 / 2000 * 4 * 100 = 100.
-        assert!((cpu_percent(1500, 1000, 12_000, 10_000, 4) - 100.0).abs() < 1e-4);
-        assert_eq!(cpu_percent(1000, 1000, 12_000, 10_000, 4), 0.0, "no cpu delta");
-        assert_eq!(cpu_percent(1500, 1000, 10_000, 10_000, 4), 0.0, "no system delta");
-        assert_eq!(cpu_percent(1000, 1500, 12_000, 10_000, 4), 0.0, "counter went backwards");
+        assert!((cpu_percent(Some(1500), Some(1000), Some(12_000), Some(10_000), 4).unwrap() - 100.0).abs() < 1e-4);
+        assert_eq!(cpu_percent(Some(1000), Some(1000), Some(12_000), Some(10_000), 4), Some(0.0), "an idle container is 0");
+        // No reading, never 0 (rule 63):
+        assert_eq!(cpu_percent(Some(1500), Some(1000), Some(10_000), Some(10_000), 4), None, "no system time in between");
+        assert_eq!(cpu_percent(Some(1000), Some(1500), Some(12_000), Some(10_000), 4), None, "counter went backwards");
+        assert_eq!(cpu_percent(Some(1500), Some(0), Some(12_000), Some(0), 4), None, "the first message: precpu is zeros");
+        assert_eq!(cpu_percent(Some(1500), None, Some(12_000), None, 4), None, "the first message: no precpu");
+        assert_eq!(cpu_percent(None, Some(1000), Some(12_000), Some(10_000), 4), None, "no usage sent");
     }
 
     #[test]
     fn rate_is_per_second() {
-        assert_eq!(rate(3000, 1000, 2.0), 1000.0);
-        assert_eq!(rate(1000, 3000, 2.0), 0.0);
-        assert_eq!(rate(3000, 1000, 0.0), 0.0);
+        assert_eq!(rate(Some(3000), Some(1000), Some(2.0)), Some(1000.0));
+        assert_eq!(rate(Some(1000), Some(1000), Some(2.0)), Some(0.0), "nothing moved: 0");
+        assert_eq!(rate(Some(1000), Some(3000), Some(2.0)), None, "counter went back");
+        assert_eq!(rate(Some(3000), Some(1000), Some(0.0)), None, "no time between");
+        assert_eq!(rate(Some(3000), Some(1000), Some(-1.0)), None);
+        assert_eq!(rate(Some(3000), None, Some(1.0)), None, "the first message");
+        assert_eq!(rate(None, Some(1000), Some(1.0)), None, "field not sent");
+        assert_eq!(rate(Some(3000), Some(1000), None), None, "no interval");
+    }
+
+    #[test]
+    fn engine_times_parse() {
+        assert_eq!(parse_engine_time("1970-01-02T00:00:00Z"), None, "before 1971: no time");
+        assert_eq!(parse_engine_time("0001-01-01T00:00:00Z"), None, "the engine's zero time");
+        assert_eq!(parse_engine_time("2026-12-14T10:00:00Z"), Some(1_797_242_400.0));
+        let t = parse_engine_time("2026-12-14T10:00:00.123456789Z").unwrap();
+        assert!((t - 1_797_242_400.123_456_8).abs() < 1e-6, "{t}");
+        assert_eq!(parse_engine_time("2026-12-14T11:30:00+01:30"), Some(1_797_242_400.0));
+        assert_eq!(parse_engine_time("2026-12-14T08:00:00-02:00"), Some(1_797_242_400.0));
+        for bad in ["", "now", "2026-12-14", "2026-12-14T10:00:00", "2026-13-14T10:00:00Z", "2026-12-14T10:00:00.Z", "2026-12-14T1a:00:00Z"] {
+            assert_eq!(parse_engine_time(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Rule 65: a total is the sum over the containers that have that reading, no reading only
+    /// when none has it; with no container to sum it is 0 (nothing runs).
+    #[test]
+    fn totals_sum_the_containers_with_a_reading() {
+        let a = StatsSample { cpu_pct: Some(10.0), mem_used: Some(100), net_rx_bps: Some(5.0), ..Default::default() };
+        let b = StatsSample { cpu_pct: Some(2.5), mem_used: None, net_rx_bps: Some(1.0), ..Default::default() };
+        let t = Totals::default().sum([&a, &b]);
+        assert_eq!((t.cpu_pct, t.mem_used, t.net_rx_bps, t.net_tx_bps), (Some(12.5), Some(100), Some(6.0), None));
+        assert_eq!(t.net_tx().text(|v| v.to_string()), crate::metrics::reading::NONE_TEXT, "no container has it");
+        // 30 containers, one just started (no CPU share, no rates yet) and one without networking:
+        // the totals stay the sum of the others, never "—" and never 0.
+        let mut many: Vec<StatsSample> = (0..28).map(|_| StatsSample { cpu_pct: Some(1.0), mem_used: Some(10), net_rx_bps: Some(2.0), blk_read_bps: Some(3.0), ..Default::default() }).collect();
+        many.push(StatsSample { mem_used: Some(10), ..Default::default() });
+        many.push(StatsSample { cpu_pct: Some(1.0), mem_used: Some(10), blk_read_bps: Some(3.0), ..Default::default() });
+        let t = Totals::default().sum(&many);
+        assert_eq!((t.cpu_pct, t.mem_used, t.net_rx_bps, t.blk_read_bps), (Some(29.0), Some(300), Some(56.0), Some(87.0)));
+        let none = Totals::default().sum(std::iter::empty::<&StatsSample>());
+        assert_eq!((none.cpu_pct, none.mem_used, none.blk_write_bps), (Some(0.0), Some(0), Some(0.0)));
     }
 
     #[test]

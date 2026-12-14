@@ -11,6 +11,7 @@ use super::{now_unix, DockerUi, Snap, Tab};
 use crate::docker::backend::{ContainerAction, NoticeKind, PruneKind};
 use crate::docker::model::{format_age, format_bytes, Container, ContainerState, EngineStatus, Image, Network, Stack, Volume};
 use crate::docker::stack::{local_compose_file, open_in_editor, StackAction};
+use crate::metrics::reading::NONE_TEXT;
 use crate::process::format_rate;
 use crate::ui::icons::IconCache;
 use crate::ui::kit;
@@ -310,9 +311,10 @@ fn containers(d: &mut DockerUi, icons: &mut IconCache, ui: &mut egui::Ui, rect: 
     let now = now_unix();
     let f: &str = filter.as_str();
     let stat = |c: &Container| snap.stats_last.get(&c.id).copied();
-    let cpu = |c: &Container| stat(c).filter(|_| c.state.is_running()).map(|s| s.cpu_pct as f64).unwrap_or(-1.0);
-    let mem = |c: &Container| stat(c).filter(|_| c.state.is_running()).map(|s| s.mem_used as f64).unwrap_or(-1.0);
-    let net = |c: &Container| stat(c).filter(|_| c.state.is_running()).map(|s| s.net_rx_bps + s.net_tx_bps).unwrap_or(-1.0);
+    // Sort keys: no reading (not running, or no figure yet) sorts below every value.
+    let cpu = |c: &Container| stat(c).filter(|_| c.state.is_running()).and_then(|s| s.cpu().value()).map_or(-1.0, f64::from);
+    let mem = |c: &Container| stat(c).filter(|_| c.state.is_running()).and_then(|s| s.mem_used().value()).map_or(-1.0, |v| v as f64);
+    let net = |c: &Container| stat(c).filter(|_| c.state.is_running()).and_then(|s| Some(s.net_rx().value()? + s.net_tx().value()?)).unwrap_or(-1.0);
     let from_menu = draw_table(
         ui,
         rect,
@@ -356,16 +358,21 @@ fn containers(d: &mut DockerUi, icons: &mut IconCache, ui: &mut egui::Ui, rect: 
                 }
                 1 => Cell::new(c.state.label()).dot(state_color(c.state, pal)).color(state_color(c.state, pal)),
                 2 => Cell::new(c.image.clone()).mono(),
+                // A running container's figure without a reading (the first stats message has
+                // no CPU share or rates; a figure the engine does not send) is "—", never 0.
                 3 => match stat(c).filter(|_| c.state.is_running()) {
-                    Some(s) => Cell::new(format!("{:.1}", s.cpu_pct)).heat(s.cpu_pct / 100.0),
+                    Some(s) => match s.cpu().value() {
+                        Some(v) => Cell::new(format!("{v:.1}")).heat(v / 100.0),
+                        None => Cell::new(NONE_TEXT).dim(pal),
+                    },
                     None => dash(),
                 },
                 4 => match stat(c).filter(|_| c.state.is_running()) {
-                    Some(s) => Cell::new(format_bytes(s.mem_used)),
+                    Some(s) => Cell::new(s.mem_used().text(format_bytes)),
                     None => dash(),
                 },
                 5 => match stat(c).filter(|_| c.state.is_running()) {
-                    Some(s) => Cell::new(format!("{} / {}", format_rate(s.net_rx_bps), format_rate(s.net_tx_bps))),
+                    Some(s) => Cell::new(format!("{} / {}", s.net_rx().text(format_rate), s.net_tx().text(format_rate))),
                     None => dash(),
                 },
                 6 => Cell::new(ports_text(c)).mono(),

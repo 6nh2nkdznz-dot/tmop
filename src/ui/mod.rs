@@ -1450,6 +1450,10 @@ impl App {
             self.last_sample_at = now;
             self.recorder.docker = (self.docker.last_status == EngineStatus::Connected).then_some(self.docker.ui.snap.totals);
             self.recorder.on_sample(snap, rows);
+            if snap.seq != 0 {
+                // In step with the ring (which takes every sample but the 0th): its times (#256).
+                self.pro.ring_stamps.take(hist, snap.seq, self.recorder.ring_capacity);
+            }
             let interval = self.sample_interval.or_else(|| self.interval()).map(|d| d.as_secs_f64()).unwrap_or(1.0);
             let dt = rate_span(snap.rate_secs, self.last_sample_t, interval);
             self.last_sample_t = Some(snap.rate_secs);
