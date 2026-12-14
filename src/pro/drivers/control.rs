@@ -878,7 +878,7 @@ mod tests {
             return;
         }
         if !crate::platform::is_elevated() {
-            report(&format!("{TEST}: SKIPPED, the runner process is not elevated"));
+            crate::testenv::skipped(crate::testenv::WINDOWS_SERVICE, "the runner process is not elevated");
             return;
         }
         /// Starts the service again if the test left it stopped.
@@ -907,9 +907,10 @@ mod tests {
             }
         }
         let Some(s) = chosen else {
-            report(&format!("{TEST}: SKIPPED, no allow-listed service is running, accepts Stop and has no running dependents"));
+            crate::testenv::skipped(crate::testenv::WINDOWS_SERVICE, "no allow-listed service is running, accepts Stop and has no running dependents");
             return;
         };
+        crate::testenv::ran(crate::testenv::WINDOWS_SERVICE);
         let _restore = Restore(s.name.clone());
         let stopped = run(&s, Action::Stop);
         let now = find(&s.name).unwrap();
@@ -944,7 +945,7 @@ mod tests {
         use crate::platform::run_capture_any;
         let t = Duration::from_secs(30);
         if !std::path::Path::new("/run/systemd/system").is_dir() {
-            report(&format!("{TEST}: SKIPPED, systemd is not PID 1 on this runner"));
+            crate::testenv::skipped(crate::testenv::SYSTEMD, "systemd is not PID 1 on this runner");
             return;
         }
         let root = crate::platform::is_elevated();
@@ -955,12 +956,12 @@ mod tests {
             match run_capture_any("systemctl", &["--user", "show-environment"], t) {
                 Ok((Some(0), _, _)) => {}
                 other => {
-                    report(&format!("{TEST}: SKIPPED, not root and no usable systemd user manager: systemctl --user show-environment -> {other:?}"));
+                    crate::testenv::skipped(crate::testenv::SYSTEMD, &format!("not root and no usable systemd user manager: systemctl --user show-environment -> {other:?}"));
                     return;
                 }
             }
             let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
-                report(&format!("{TEST}: SKIPPED, not root and XDG_RUNTIME_DIR is unset"));
+                crate::testenv::skipped(crate::testenv::SYSTEMD, "not root and XDG_RUNTIME_DIR is unset");
                 return;
             };
             std::path::PathBuf::from(runtime).join("systemd/user")
@@ -988,9 +989,10 @@ mod tests {
             }
         }
         if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, "[Unit]\nDescription=TMOP CI test unit\n\n[Service]\nExecStart=/bin/sleep 600\n")) {
-            report(&format!("{TEST}: SKIPPED, could not write {}: {e}", path.display()));
+            crate::testenv::skipped(crate::testenv::SYSTEMD, &format!("could not write {}: {e}", path.display()));
             return;
         }
+        crate::testenv::ran(crate::testenv::SYSTEMD);
         let _cleanup = Cleanup { path: &path, unit: &unit, user };
         let reload = ctl(&["daemon-reload"]);
         report(&format!("{TEST}: {} unit {unit} in {}; daemon-reload -> {reload:?}", if user { "user" } else { "system" }, dir.display()));
@@ -1058,9 +1060,10 @@ mod tests {
         report(&format!("{TEST}: bootstrap gui/{uid} {} -> {boot:?}", plist.display()));
         if !matches!(boot, Ok((Some(0), _, _))) {
             let _ = std::fs::remove_dir_all(&dir);
-            report(&format!("{TEST}: SKIPPED, the runner refused to load a test agent into gui/{uid}"));
+            crate::testenv::skipped(crate::testenv::LAUNCHD, &format!("the runner refused to load a test agent into gui/{uid}"));
             return;
         }
+        crate::testenv::ran(crate::testenv::LAUNCHD);
         let _cleanup = Cleanup(target.clone(), dir.clone());
         let pid = || -> Option<u32> {
             let (_, out, _) = run_capture_any("launchctl", &["print", &target], t).ok()?;

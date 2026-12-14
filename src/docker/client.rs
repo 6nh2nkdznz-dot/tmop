@@ -52,6 +52,20 @@ pub fn connect(endpoint: &Endpoint) -> Result<Connection, String> {
     }
 }
 
+/// Settles the API version with the engine; the first request on a new connection. The client is
+/// created for bollard's own API version ([`API_DEFAULT_VERSION`]), and an engine older than
+/// that refuses every request that names it ("client version 1.57 is too new. Maximum supported
+/// API version is 1.48"); this lowers the client's version to the engine's. bollard 0.21 leaves
+/// the version out of its request paths, bollard 0.22 puts it in. An engine that does not state
+/// its API version keeps the client as it is.
+pub async fn negotiate(docker: Docker) -> Result<Docker, bollard::errors::Error> {
+    match docker.clone().negotiate_version().await {
+        Ok(negotiated) => Ok(negotiated),
+        Err(bollard::errors::Error::APIVersionParseError {}) => Ok(docker),
+        Err(e) => Err(e),
+    }
+}
+
 /// Text for a failed first request to `endpoint`. A unix socket that is missing, refuses or
 /// denies access gets a plain explanation (see [`local::explain`]); anything else keeps the
 /// engine's message.
@@ -224,6 +238,66 @@ mod tests {
             assert!(err.starts_with(&format!("permission denied on {path_s}")), "{err}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fake engine on a local TCP port that speaks API 1.41 at most and, like dockerd, refuses
+    /// any request whose path names a newer version. Answers `/version` and `/_ping`.
+    async fn old_engine(listener: tokio::net::TcpListener) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&buf);
+            let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+            let (version, rest) = match path.strip_prefix("/v").and_then(|p| p.split_once('/')) {
+                Some((v, rest)) => (Some(v.to_string()), format!("/{rest}")),
+                None => (None, path.clone()),
+            };
+            let too_new = version.as_deref().is_some_and(|v| {
+                let (major, minor) = v.split_once('.').unwrap_or((v, "0"));
+                (major.parse::<u32>().unwrap_or(0), minor.parse::<u32>().unwrap_or(0)) > (1, 41)
+            });
+            let (status, body) = if too_new {
+                let v = version.unwrap_or_default();
+                ("400 Bad Request", format!(r#"{{"message":"client version {v} is too new. Maximum supported API version is 1.41"}}"#))
+            } else if rest == "/version" {
+                ("200 OK", r#"{"Version":"20.10.24","ApiVersion":"1.41","MinAPIVersion":"1.12","Os":"linux"}"#.to_string())
+            } else if rest == "/_ping" {
+                ("200 OK", "OK".to_string())
+            } else {
+                ("404 Not Found", r#"{"message":"page not found"}"#.to_string())
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    }
+
+    /// An engine older than bollard's API version still answers once the version is negotiated
+    /// (bollard 0.22 names its version in every request path; #264).
+    #[test]
+    fn an_older_engine_answers_after_negotiation() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(old_engine(listener));
+            let conn = connect(&Endpoint::Tcp { host: format!("127.0.0.1:{port}"), tls: None }).unwrap();
+            let docker = negotiate(conn.docker).await.expect("negotiate with an API 1.41 engine");
+            let v = docker.client_version();
+            assert!((v.major_version, v.minor_version) <= (1, 41), "client stays at {v}");
+            docker.ping().await.expect("ping after negotiation");
+        });
     }
 
     #[test]

@@ -578,14 +578,14 @@ async fn connect_engine(inner: &Inner, name: &str) -> Result<Box<Connected>, Str
         resolve_context(&s.contexts, name)?
     };
     let endpoint = context.endpoint.clone();
-    let conn = tokio::task::spawn_blocking(move || client::connect(&endpoint))
+    let mut conn = tokio::task::spawn_blocking(move || client::connect(&endpoint))
         .await
         .map_err(|e| e.to_string())??;
-    let docker = conn.docker.clone();
-    time::timeout(PING_TIMEOUT, docker.ping())
+    let docker = time::timeout(PING_TIMEOUT, client::negotiate(conn.docker.clone()))
         .await
         .map_err(|_| "the engine did not answer within 5 seconds".to_string())?
         .map_err(|e| client::connect_error(&context.endpoint, &e))?;
+    conn.docker = docker.clone();
     let version = docker.version().await.map_err(|e| err_text(&e))?;
     let info = docker.info().await.map_err(|e| err_text(&e))?;
     Ok(Box::new(Connected {

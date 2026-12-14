@@ -933,7 +933,11 @@ mod tests {
     /// otherwise.
     #[test]
     fn x11_finds_a_window() {
-        let Some(display) = std::env::var("TMOP_TEST_X11_DISPLAY").ok().filter(|d| !d.is_empty()) else { return };
+        let display = std::env::var("TMOP_TEST_X11_DISPLAY").ok().filter(|d| !d.is_empty());
+        if !crate::testenv::check(crate::testenv::X11, display.is_none().then_some("TMOP_TEST_X11_DISPLAY names no X server")) {
+            return;
+        }
+        let display = display.unwrap();
         let xmessage = std::env::var("TMOP_TEST_XMESSAGE").unwrap_or_else(|_| "/usr/bin/xmessage".into());
         let mut x = x11::Windows::on(&display);
         let before = x.client_pids().expect("the test X server answers");
