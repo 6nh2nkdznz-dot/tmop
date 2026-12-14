@@ -46,7 +46,7 @@ rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", 
 # Both from the Tauri team, MIT OR Apache-2.0. Not on Linux, where tray-icon needs GTK and
 # libappindicator at build and run time.
 [target.'cfg(windows)'.dependencies]
-tray-icon = { version = "0.27.0", default-features = false }
+tray-icon = { version = "0.28.0", default-features = false }
 global-hotkey = "0.11.0"
 
 [target.'cfg(windows)'.dependencies.windows]
