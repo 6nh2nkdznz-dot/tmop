@@ -173,6 +173,21 @@ painting itself (line width, glow, fill, the easing of an auto-scaled top); for 
 compare headless renders before and after (run a frame, tessellate, rasterise on the CPU) or look
 at the running program.
 
+Rules 66-72 (#269, written out at the top of `src/docker/backend.rs`) say what a missing Docker value is.
+A Windows container's CPU share, memory and block I/O are read as `docker stats` reads them, from the
+fixture `src/docker/fixtures/stats_windows.json` (shaped after the engine's source; no Windows engine
+produced it); the Flight Recorder's Docker columns are empty for no reading, and the reader accepts
+that (and files from before); an engine count, size or time, a tar header field, a pull layer's
+bytes and a star count that is not there is no reading ("—"), a prune says only what the engine said; a
+stats stream that stalls (the gap rule's lateness) stops being the current value of the table,
+the tiles and the totals; a start or stop of a container already in that state is information; a
+recording is read on a worker with a "Loading" card. The time is passed in (the sample clock's
+seconds), so no test sleeps. The property tests are in `src/docker/props.rs`.
+
+```sh
+cargo test --locked --lib -- docker:: ui::docker pro::recorder recorder_page   # rules 66-72
+```
+
 ## Readings
 
 A value TMOP shows, records or prints is measured, estimated or not there at all (#243). The

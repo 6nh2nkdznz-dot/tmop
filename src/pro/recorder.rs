@@ -13,6 +13,7 @@ use crate::process::ProcessRow;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const CSV_HEADER: &str = "time,cpu_pct,kernel_pct,clock_mhz,memory_pct,memory_used_bytes,disk_active_pct,disk_read_bps,disk_write_bps,net_rx_bps,net_tx_bps,gpu_pct,temperature_c,processes,top_processes,docker_running,docker_cpu_pct,docker_memory_bytes,hard_faults_per_s,cpu_package_w";
@@ -450,13 +451,34 @@ pub fn list(dir: &Path) -> Vec<RecordingInfo> {
 
 /// Reads a recording written by [`Recorder`]. Lines that do not parse are skipped.
 pub fn load(path: &Path) -> Result<Vec<Record>, String> {
+    load_until(path, &AtomicBool::new(false))
+}
+
+/// What [`load_until`] returns when `cancel` was set: the reader stopped, no rows.
+pub const LOAD_CANCELLED: &str = "cancelled";
+
+/// [`load`] that gives up (with [`LOAD_CANCELLED`]) soon after `cancel` is set: it looks before
+/// the file is read, and then every few thousand rows (#269, rule 72: a recording is opened on a
+/// worker, and the user may pick another or close it before it is read).
+pub fn load_until(path: &Path, cancel: &AtomicBool) -> Result<Vec<Record>, String> {
+    let stop = || cancel.load(Ordering::Relaxed);
+    if stop() {
+        return Err(LOAD_CANCELLED.into());
+    }
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut lines = text.lines();
     match lines.next() {
         Some(h) if h.starts_with("time,cpu_pct") => {}
         _ => return Err("not a TMOP recording".into()),
     }
-    Ok(lines.filter_map(Record::from_csv).collect())
+    let mut rows = Vec::new();
+    for (i, line) in lines.enumerate() {
+        if i % 8192 == 0 && stop() {
+            return Err(LOAD_CANCELLED.into());
+        }
+        rows.extend(Record::from_csv(line));
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]

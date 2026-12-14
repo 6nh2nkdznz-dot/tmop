@@ -13,6 +13,8 @@ use crate::process::format_bytes;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, RichText, Sense, Stroke};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Width the toolbar needs in one row (measured, about 930 with the folder field at its least):
@@ -46,6 +48,7 @@ impl App {
             self.pro.recordings = recorder::list(&self.recorder.dir);
             self.pro.recordings_listed = true;
         }
+        self.poll_recording(ui.ctx());
         let recording = self.recorder.is_recording();
         let (subtitle, sub_color) = match (self.recorder.recording_path(), &self.recorder.last_error) {
             (Some(path), _) => (format!("REC {} \u{b7} {} samples \u{b7} Recording to {}", fmt_hms(self.recorder.elapsed().unwrap_or_default()), self.recorder.recorded_rows(), path.display()), pal.text_faint),
@@ -174,17 +177,51 @@ impl App {
             });
         });
         if close_playback {
-            self.pro.playback = None;
+            // "Close playback" is "Cancel" while a recording is still being read.
+            self.pro.loading = None;
+            self.retire_playback();
         }
         match click {
-            Some(RecordingClick::Open(path)) => match recorder::load(&path) {
-                Ok(recs) => self.pro.playback = Some(Playback::new(path, recs)),
-                Err(e) => self.status = e,
-            },
+            Some(RecordingClick::Open(path)) => self.open_recording(ui.ctx(), path),
             Some(RecordingClick::Reveal(path)) => {
                 kit::reveal_or_report(ui.ctx(), &path);
             }
             None => {}
+        }
+    }
+
+    /// Starts reading `path` for playback on a worker. A recording being read at the time (the
+    /// same file again included) is given up.
+    fn open_recording(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.pro.loading.as_ref().is_some_and(|l| l.path == path) {
+            return;
+        }
+        let ctx = ctx.clone();
+        self.pro.loading = Some(PlaybackLoad::start(path, move || ctx.request_repaint()));
+    }
+
+    /// Takes the result of the worker when it has one: the recording is played back, or the error
+    /// is the page's status as it always was.
+    fn poll_recording(&mut self, ctx: &egui::Context) {
+        let Some(load) = &self.pro.loading else { return };
+        match load.poll() {
+            Some(Ok(pb)) => {
+                self.pro.loading = None;
+                self.retire_playback();
+                self.pro.playback = Some(pb);
+            }
+            Some(Err(e)) => {
+                self.pro.loading = None;
+                self.status = e;
+            }
+            None => ctx.request_repaint_after(Duration::from_millis(250)),
+        }
+    }
+
+    /// Drops the recording shown, on a worker: freeing a week of rows is no business of a frame.
+    fn retire_playback(&mut self) {
+        if let Some(pb) = self.pro.playback.take() {
+            let _ = std::thread::Builder::new().name("tmop-recording-free".into()).spawn(move || drop(pb));
         }
     }
 
@@ -228,7 +265,8 @@ impl App {
         for (i, r) in self.pro.recordings.iter().take((list.height() / 42.0).floor() as usize).enumerate() {
             let rr = Rect::from_min_size(pos2(list.left(), list.top() + i as f32 * 42.0), vec2(list.width(), 38.0));
             let resp = ui.interact(rr, ui.scope_id().with(("recording", i)), Sense::click());
-            let playing = self.pro.playback.as_ref().is_some_and(|pb| pb.path == r.path);
+            let loading = self.pro.loading.as_ref().is_some_and(|l| l.path == r.path);
+            let playing = loading || self.pro.playback.as_ref().is_some_and(|pb| pb.path == r.path);
             let live = writing.as_deref().is_some_and(|n| r.path.file_name() == Some(n));
             if live {
                 widgets::tinted_card(&p, rr, pal, st.danger);
@@ -238,7 +276,7 @@ impl App {
             } else {
                 list_row(&p, rr, pal, if playing { RowLook::Marked(pal.accent) } else { RowLook::Plain }, resp.hovered());
             }
-            let (right, right_color) = if live { (format!("recording \u{b7} {elapsed}"), st.danger_text) } else { (format_bytes(r.size as f64), pal.text_faint) };
+            let (right, right_color) = if live { (format!("recording \u{b7} {elapsed}"), st.danger_text) } else if loading { ("loading\u{2026}".to_string(), pal.accent) } else { (format_bytes(r.size as f64), pal.text_faint) };
             let rt = p.text(pos2(rr.right() - 12.0, rr.center().y), Align2::RIGHT_CENTER, right, theme::ui(12.0), right_color);
             widgets::text_fit(&p, pos2(rr.left() + 12.0, rr.center().y), Align2::LEFT_CENTER, &r.name, theme::mono(12.0), pal.text, rr.width() - 36.0 - rt.width());
             if resp.clicked() {
@@ -250,6 +288,22 @@ impl App {
         }
         widgets::text_fit(&p, pos2(content.left(), content.bottom()), Align2::LEFT_BOTTOM, &format!("Right-click shows the file in {}.", crate::platform::file_manager()), theme::ui(11.0), pal.text_faint, content.width());
         click
+    }
+
+    /// The graph card while a recording is being read (rule 72): its name in the heading, a
+    /// "Loading" in the middle and "Cancel" where "Close playback" is. True when Cancel was clicked.
+    fn loading_card(&self, ui: &mut egui::Ui, rect: Rect, fd: &FrameData<'_>, load: &PlaybackLoad) -> bool {
+        let pal = fd.pal;
+        let p = ui.painter().clone();
+        let name = load.path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+        let content = section_card(&p, rect, &pal, &format!("Playback {name}"), "");
+        let graph = Rect::from_min_max(pos2(content.left() + LABEL_W, content.top() + 2.0), pos2(content.right(), (content.bottom() - 52.0).max(content.top() + 60.0)));
+        p.rect_stroke(graph, 0.0, Stroke::new(1.0_f32, pal.grid), egui::StrokeKind::Outside);
+        empty_state(&p, graph, &pal, &format!("Loading {name}\u{2026}"));
+        let y = graph.bottom() + 16.0 + 8.0 + 14.0;
+        let r = p.text(pos2(content.right() - 18.0, y), Align2::RIGHT_CENTER, "Cancel", theme::ui(12.0), pal.accent);
+        widgets::draw_icon(&p, Rect::from_center_size(pos2(content.right() - 7.0, y), vec2(11.0, 11.0)), Icon::Close, pal.accent);
+        ui.interact(Rect::from_min_max(r.min, pos2(content.right(), r.max.y)).expand(4.0), ui.scope_id().with("cancel-load"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
     }
 
     /// The graph card of the flight ring (or of an opened recording). True when "Close playback"
@@ -264,6 +318,9 @@ impl App {
         let pal = fd.pal;
         let st = theme::status(&pal);
         let p = ui.painter().clone();
+        if let Some(load) = &self.pro.loading {
+            return self.loading_card(ui, rect, fd, load);
+        }
         let playing = self.pro.playback.is_some();
         let live_line;
         let (records, line): (Vec<&Record>, &Timeline) = match &self.pro.playback {
@@ -429,6 +486,68 @@ impl Playback {
     }
 }
 
+/// A recording being read and prepared on a worker thread (#269, rule 72): the click that opens a
+/// recording only starts it, so a week of rows at one a second (about 0.5 s of work) is no pause
+/// of the window. Dropping it, or [`PlaybackLoad::cancel`], tells the worker to give up.
+pub struct PlaybackLoad {
+    pub path: PathBuf,
+    cancel: Arc<AtomicBool>,
+    slot: Arc<Mutex<Option<Result<Playback, String>>>>,
+}
+
+impl PlaybackLoad {
+    /// Starts reading and preparing `path`; `repaint` runs when the result is ready.
+    pub fn start(path: PathBuf, repaint: impl Fn() + Send + 'static) -> Self {
+        let file = path.clone();
+        Self::start_with(path, repaint, move |cancel| {
+            let recs = recorder::load_until(&file, cancel)?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(recorder::LOAD_CANCELLED.into());
+            }
+            Ok(Playback::new(file, recs))
+        })
+    }
+
+    /// [`PlaybackLoad::start`] with the work given: a test lets it wait for its own signal.
+    pub fn start_with(path: PathBuf, repaint: impl Fn() + Send + 'static, work: impl FnOnce(&AtomicBool) -> Result<Playback, String> + Send + 'static) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(Mutex::new(None));
+        let (c, s) = (Arc::clone(&cancel), Arc::clone(&slot));
+        let spawned = std::thread::Builder::new().name("tmop-recording-load".into()).spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&c))).unwrap_or_else(|_| Err("could not read the recording".to_string()));
+            if !c.load(Ordering::Relaxed) {
+                *s.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+                repaint();
+            }
+        });
+        if let Err(e) = spawned {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(format!("could not start the worker: {e}")));
+        }
+        Self { path, cancel, slot }
+    }
+
+    /// The result, once the worker has one (taken: it is returned once).
+    pub fn poll(&self) -> Option<Result<Playback, String>> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Tells the worker to give up; its result, if it still comes, is dropped.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`PlaybackLoad::cancel`] was called (or the load was dropped).
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for PlaybackLoad {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 /// The series of a recording's rows and where the rows sit in time.
 pub(super) struct Timeline {
     pub(super) cpu: Series,
@@ -574,6 +693,86 @@ mod tests {
         assert_eq!(LabelFormat::of(Some((0, 59)), 59).text(3661), "01:01:01");
         assert_eq!(LabelFormat::of(Some((0, 3600)), 3600).text(3661), "01:01");
         assert_eq!((pb.line.cpu.values[0], pb.line.mem.values[4]), (10.0, 55.0));
+    }
+
+    fn temp_recording(tag: &str, rows: usize) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tmop-load-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tmop-20261014-000000.csv");
+        let mut text = format!("{}\n", recorder::CSV_HEADER);
+        for k in 0..rows {
+            let (h, m, s) = (k / 3600 % 24, k / 60 % 60, k % 60);
+            text.push_str(&format!("2026-12-14 {h:02}:{m:02}:{s:02},12.50,3.00,2400,55.00,1000,1.00,0,0,0,0,0.00,45.0,120,a 1.0%,0,0.00,0,,\n"));
+        }
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// Rule 72: opening a recording starts a worker and returns at once, with nothing there yet
+    /// (the card says "Loading"); the result comes when the worker is done, and the window is
+    /// asked to repaint then. The worker here waits for the test's own signal, so the state in
+    /// between is certain, and nothing sleeps.
+    #[test]
+    fn a_recording_is_read_on_a_worker() {
+        let path = temp_recording("worker", 3000);
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let file = path.clone();
+        let load = PlaybackLoad::start_with(path.clone(), move || done_tx.send(()).unwrap(), move |cancel| {
+            go_rx.recv().unwrap();
+            Ok(Playback::new(file.clone(), recorder::load_until(&file, cancel)?))
+        });
+        assert!(load.poll().is_none(), "still loading: nothing to show yet, and the caller was not blocked");
+        assert!(!load.is_cancelled());
+        go_tx.send(()).unwrap();
+        done_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the window is asked to repaint when the worker is done");
+        let pb = load.poll().expect("the result").expect("a playback");
+        assert_eq!((pb.recs.len(), pb.path.clone()), (3000, path.clone()));
+        assert_eq!(pb.line.cpu.values.len(), 3000, "the timeline is prepared on the worker too");
+        assert!(load.poll().is_none(), "taken once");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Rule 72: picking another recording or closing the playback (dropping the load) tells the
+    /// worker to give up, and its result never reaches the page; an error is the message the page
+    /// showed before (the file's own error, "not a TMOP recording").
+    #[test]
+    fn a_recording_load_can_be_cancelled_and_reports_errors() {
+        let path = temp_recording("cancel", 100);
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<bool>();
+        let repainted = Arc::new(AtomicBool::new(false));
+        let r = Arc::clone(&repainted);
+        let file = path.clone();
+        let load = PlaybackLoad::start_with(path.clone(), move || r.store(true, Ordering::Relaxed), move |cancel| {
+            go_rx.recv().unwrap();
+            let cancelled = cancel.load(Ordering::Relaxed);
+            seen_tx.send(cancelled).unwrap();
+            let recs = recorder::load_until(&file, cancel)?;
+            Ok(Playback::new(file, recs))
+        });
+        drop(load);
+        go_tx.send(()).unwrap();
+        assert!(seen_rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap(), "the worker sees the flag a drop sets");
+        // The reader itself gives up with the flag set: no rows, no error text to show.
+        let flag = AtomicBool::new(true);
+        assert_eq!(recorder::load_until(&path, &flag), Err(recorder::LOAD_CANCELLED.to_string()));
+        assert_eq!(recorder::load_until(&path, &AtomicBool::new(false)).map(|r| r.len()), Ok(100));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        // A file that is not a recording, and one that is not there: today's messages.
+        let bad = std::env::temp_dir().join(format!("tmop-load-bad-{}.csv", std::process::id()));
+        std::fs::write(&bad, "hello\n").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let load = PlaybackLoad::start(bad.clone(), move || tx.send(()).unwrap());
+        rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(load.poll().unwrap().err().as_deref(), Some("not a TMOP recording"));
+        let _ = std::fs::remove_file(&bad);
+        let missing = std::env::temp_dir().join("tmop-load-missing-269.csv");
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let load = PlaybackLoad::start(missing.clone(), move || tx.send(()).unwrap());
+        rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        let e = load.poll().unwrap().err().unwrap();
+        assert_eq!(Some(e), recorder::load(&missing).err(), "the same error as a read on the click had");
     }
 
     /// The civil date is the inverse of the day count `stamp_secs` uses.
