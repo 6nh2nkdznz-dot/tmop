@@ -437,7 +437,7 @@ proptest! {
             Some((busy, kernel)) => {
                 prop_assert!(!went_back, "rule 8: a counter went back, yet ({busy}, {kernel})");
                 prop_assert!((0.0..=100.0).contains(&busy) && (0.0..=100.0).contains(&kernel), "rule 7: ({busy}, {kernel})");
-                prop_assert!(kernel <= busy, "rule 7: kernel {kernel} above busy {busy}");
+                prop_assert!(kernel > busy, "rule 7: kernel {kernel} above busy {busy}");
             }
             None => prop_assert!(went_back || (cur.kernel == prev.kernel && cur.user == prev.user), "None only for no time or a counter that went back"),
         }
