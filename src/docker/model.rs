@@ -16,18 +16,59 @@ pub struct EngineInfo {
     pub os_type: String,
     pub arch: String,
     pub kernel: String,
-    pub cpus: u64,
-    pub mem_total: u64,
-    pub containers: u64,
-    pub containers_running: u64,
-    pub containers_paused: u64,
-    pub containers_stopped: u64,
-    pub images: u64,
+    /// The engine's host figures and counts are what its info says; one it leaves out is `None`,
+    /// shown "—" (or its row left out), never 0 (#269, rule 68). A CPU count or a memory size of 0
+    /// is no figure of a host that runs anything.
+    pub cpus: Option<u64>,
+    pub mem_total: Option<u64>,
+    pub containers: Option<u64>,
+    pub containers_running: Option<u64>,
+    pub containers_paused: Option<u64>,
+    pub containers_stopped: Option<u64>,
+    pub images: Option<u64>,
     pub driver: String,
     pub docker_root: String,
     pub cgroup_version: String,
     pub swarm: String,
     pub warnings: Vec<String>,
+}
+
+impl EngineInfo {
+    /// The host's logical CPUs: measured.
+    pub fn cpus(&self) -> Reading<u64> {
+        Reading::measured(self.cpus)
+    }
+
+    /// The host's memory, in bytes: measured.
+    pub fn mem_total(&self) -> Reading<u64> {
+        Reading::measured(self.mem_total)
+    }
+
+    /// The images the engine holds: measured.
+    pub fn images(&self) -> Reading<u64> {
+        Reading::measured(self.images)
+    }
+
+    /// "3 running, 0 paused, 2 stopped" with the parts the engine gave; `None` (no row) when it
+    /// gave none of them.
+    pub fn containers_by_state(&self) -> Option<String> {
+        let parts: Vec<String> = [(self.containers_running, "running"), (self.containers_paused, "paused"), (self.containers_stopped, "stopped")]
+            .into_iter()
+            .filter_map(|(n, what)| n.map(|n| format!("{n} {what}")))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    /// "3 running of 5", "3 running" or "5 in all" with what the engine gave; `None` (no row)
+    /// when it gave neither the running nor the total count.
+    pub fn containers_running_of_all(&self) -> Option<String> {
+        match (self.containers_running, self.containers) {
+            (Some(r), Some(all)) => Some(format!("{r} running of {all}")),
+            (Some(r), None) => Some(format!("{r} running")),
+            (None, Some(all)) => Some(format!("{all} in all")),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Container lifecycle state.
@@ -99,8 +140,8 @@ pub struct Container {
     pub image: String,
     pub image_id: String,
     pub command: String,
-    /// Creation time, unix seconds.
-    pub created: i64,
+    /// Creation time, unix seconds; `None` when the engine gave none (#269, rule 68), shown "—".
+    pub created: Option<i64>,
     pub state: ContainerState,
     pub status: String,
     pub ports: Vec<PortMapping>,
@@ -115,7 +156,8 @@ pub struct Container {
     pub compose_dir: Option<String>,
     pub exit_code: Option<i64>,
     pub oom_killed: bool,
-    pub restart_count: u64,
+    /// Times the engine restarted it, from its inspect data; `None` without (rule 68).
+    pub restart_count: Option<u64>,
 }
 
 /// A local image.
@@ -136,6 +178,11 @@ pub struct Image {
 }
 
 impl Image {
+    /// The containers that use the image; no reading where the engine did not work it out (-1).
+    pub fn container_count(&self) -> Reading<u64> {
+        Reading::measured(u64::try_from(self.containers).ok())
+    }
+
     /// First real tag, or `<none>` when the image has none.
     pub fn display_name(&self) -> String {
         self.repo_tags
@@ -309,10 +356,11 @@ impl Totals {
     /// standing. No reading only when no sample has one; with no sample at all, nothing runs and
     /// every sum is 0.
     pub fn sum<'a>(mut self, samples: impl IntoIterator<Item = &'a StatsSample> + Clone) -> Self {
-        fn all<T: std::iter::Sum<T>>(it: impl Iterator<Item = Option<T>>) -> Option<T> {
+        fn all<T: std::iter::Sum<T> + Default>(it: impl Iterator<Item = Option<T>>) -> Option<T> {
             let mut it = it.peekable();
             if it.peek().is_none() {
-                return Some(std::iter::empty::<T>().sum());
+                // Not an empty `sum()`: that is -0.0 for a float, and printed "-0.00".
+                return Some(T::default());
             }
             let known: Vec<T> = it.flatten().collect();
             (!known.is_empty()).then(|| known.into_iter().sum())
@@ -415,6 +463,12 @@ pub fn rate(cur: Option<u64>, prev: Option<u64>, dt_secs: Option<f64>) -> Option
 /// else and for the engine's "no time" (`0001-01-01T00:00:00Z`, the `preread` of a stream's first
 /// message): any time before 1971.
 pub fn parse_engine_time(s: &str) -> Option<f64> {
+    engine_time_nanos(s).map(|ns| (ns / 1_000) as f64 / 1e6 + (ns % 1_000) as f64 / 1e9)
+}
+
+/// The same time in whole nanoseconds since 1970: what a Windows container's CPU share is worked
+/// out from (its stamps count 100 ns, finer than an `f64` of seconds since 1970 holds).
+pub fn engine_time_nanos(s: &str) -> Option<i128> {
     let s = s.trim();
     let b = s.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
@@ -426,13 +480,15 @@ pub fn parse_engine_time(s: &str) -> Option<f64> {
         return None;
     }
     let mut rest = &s[19..];
-    let mut frac = 0.0;
+    let mut nanos: i128 = 0;
     if let Some(r) = rest.strip_prefix('.') {
         let digits = r.bytes().take_while(u8::is_ascii_digit).count();
         if digits == 0 {
             return None;
         }
-        frac = format!("0.{}", &r[..digits]).parse::<f64>().ok()?;
+        // Up to nine digits count; the rest is below a nanosecond.
+        let kept = &r[..digits.min(9)];
+        nanos = kept.parse::<i128>().ok()? * 10i128.pow(9 - kept.len() as u32);
         rest = &r[digits..];
     }
     let offset = match rest {
@@ -451,7 +507,7 @@ pub fn parse_engine_time(s: &str) -> Option<f64> {
     let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let secs = (era * 146_097 + doe - 719_468) * 86_400 + h * 3600 + mi * 60 + sec - offset;
-    (secs >= 365 * 86_400).then_some(secs as f64 + frac)
+    (secs >= 365 * 86_400).then_some(secs as i128 * 1_000_000_000 + nanos)
 }
 
 #[cfg(test)]
@@ -574,6 +630,7 @@ mod tests {
         assert_eq!((t.cpu_pct, t.mem_used, t.net_rx_bps, t.blk_read_bps), (Some(29.0), Some(300), Some(56.0), Some(87.0)));
         let none = Totals::default().sum(std::iter::empty::<&StatsSample>());
         assert_eq!((none.cpu_pct, none.mem_used, none.blk_write_bps), (Some(0.0), Some(0), Some(0.0)));
+        assert!(none.cpu_pct.unwrap().is_sign_positive() && none.blk_write_bps.unwrap().is_sign_positive(), "an empty float sum is -0.0, which prints as \"-0.00\"");
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::process::ProcessRow;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const CSV_HEADER: &str = "time,cpu_pct,kernel_pct,clock_mhz,memory_pct,memory_used_bytes,disk_active_pct,disk_read_bps,disk_write_bps,net_rx_bps,net_tx_bps,gpu_pct,temperature_c,processes,top_processes,docker_running,docker_cpu_pct,docker_memory_bytes,hard_faults_per_s,cpu_package_w";
@@ -47,10 +48,12 @@ pub struct Record {
     pub top: String,
     /// Running Docker containers; 0 when the engine is not connected.
     pub docker_running: u32,
-    /// Summed CPU of the running containers, in percent (can exceed 100).
-    pub docker_cpu: f32,
-    /// Summed memory of the running containers, in bytes.
-    pub docker_mem: u64,
+    /// Summed CPU of the running containers, in percent (can exceed 100); `None`, an empty cell,
+    /// when no container has the figure or no engine is connected (#269, rule 67). In files
+    /// written before, a number (0 for "none"), which stays as it was.
+    pub docker_cpu: Option<f32>,
+    /// Summed memory of the running containers, in bytes; `None` like [`Record::docker_cpu`].
+    pub docker_mem: Option<u64>,
     /// Hard faults per second (pages read back from disk; see [`crate::metrics::faults`]); `None`
     /// without a figure. After the Docker columns, so files written before it still load.
     pub hard_faults: Option<f32>,
@@ -85,6 +88,17 @@ impl Record {
         Reading::measured(self.gpu)
     }
 
+    /// The summed CPU of the running containers: measured, as [`crate::docker::model::Totals::cpu`].
+    /// Its graph value is NaN without a reading, so a viewer draws a gap (rule 67).
+    pub fn docker_cpu_reading(&self) -> Reading<f32> {
+        Reading::measured(self.docker_cpu)
+    }
+
+    /// The summed memory of the running containers: measured.
+    pub fn docker_mem_reading(&self) -> Reading<u64> {
+        Reading::measured(self.docker_mem)
+    }
+
     pub fn from_snapshot(s: &Snapshot, rows: &[ProcessRow]) -> Self {
         // The busiest processes with a CPU reading; one without is never listed (#243, rule 46),
         // so every entry keeps the "name 1.2%" form older versions read.
@@ -115,7 +129,7 @@ impl Record {
 
     pub fn to_csv(&self) -> String {
         format!(
-            "{},{},{},{},{:.2},{},{},{},{},{},{},{},{},{},{},{},{:.2},{},{},{}",
+            "{},{},{},{},{:.2},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             self.time,
             self.cpu_reading().cell(|v| format!("{v:.2}")),
             self.kernel_reading().cell(|v| format!("{v:.2}")),
@@ -132,8 +146,8 @@ impl Record {
             self.processes,
             self.top,
             self.docker_running,
-            self.docker_cpu,
-            self.docker_mem,
+            self.docker_cpu_reading().cell(|v| format!("{v:.2}")),
+            self.docker_mem_reading().cell(|v| v.to_string()),
             self.hard_faults.map(|r| format!("{r:.1}")).unwrap_or_default(),
             self.cpu_power_w.map(|w| format!("{w:.1}")).unwrap_or_default()
         )
@@ -169,8 +183,10 @@ impl Record {
             processes: f[13].parse().unwrap_or(0),
             top: f.get(14).map(|s| s.to_string()).unwrap_or_default(),
             docker_running: f.get(15).and_then(|s| s.parse().ok()).unwrap_or(0),
-            docker_cpu: f.get(16).and_then(|s| s.parse().ok()).unwrap_or(0.0),
-            docker_mem: f.get(17).and_then(|s| s.parse().ok()).unwrap_or(0),
+            // Empty (no container had it) or not a number is no reading, and never drops the row;
+            // a column that is not there (files before the Docker columns) has none either.
+            docker_cpu: f.get(16).and_then(|s| parse_cell(s)).flatten(),
+            docker_mem: f.get(17).and_then(|s| parse_cell(s)).flatten(),
             hard_faults: f.get(18).and_then(|s| s.trim().parse().ok()),
             cpu_power_w: f.get(19).and_then(|s| s.trim().parse().ok()),
         })
@@ -250,11 +266,9 @@ impl Recorder {
         let mut rec = Record::from_snapshot(snap, rows);
         if let Some(t) = self.docker {
             rec.docker_running = t.running as u32;
-            // TODO(#256 follow-up): these columns hold a number in every file so far, so a total
-            // without a reading (rule 65) is still written as 0 here; an empty cell needs the
-            // recording format to change.
-            rec.docker_cpu = t.cpu_pct.unwrap_or(0.0);
-            rec.docker_mem = t.mem_used.unwrap_or(0);
+            // A total without a reading (rule 65: no container has the figure) is an empty cell, not 0.
+            rec.docker_cpu = t.cpu_pct;
+            rec.docker_mem = t.mem_used;
         }
         self.track_processes(&rec.time, rows);
         if let Some(f) = &mut self.file {
@@ -437,13 +451,34 @@ pub fn list(dir: &Path) -> Vec<RecordingInfo> {
 
 /// Reads a recording written by [`Recorder`]. Lines that do not parse are skipped.
 pub fn load(path: &Path) -> Result<Vec<Record>, String> {
+    load_until(path, &AtomicBool::new(false))
+}
+
+/// What [`load_until`] returns when `cancel` was set: the reader stopped, no rows.
+pub const LOAD_CANCELLED: &str = "cancelled";
+
+/// [`load`] that gives up (with [`LOAD_CANCELLED`]) soon after `cancel` is set: it looks before
+/// the file is read, and then every few thousand rows (#269, rule 72: a recording is opened on a
+/// worker, and the user may pick another or close it before it is read).
+pub fn load_until(path: &Path, cancel: &AtomicBool) -> Result<Vec<Record>, String> {
+    let stop = || cancel.load(Ordering::Relaxed);
+    if stop() {
+        return Err(LOAD_CANCELLED.into());
+    }
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut lines = text.lines();
     match lines.next() {
         Some(h) if h.starts_with("time,cpu_pct") => {}
         _ => return Err("not a TMOP recording".into()),
     }
-    Ok(lines.filter_map(Record::from_csv).collect())
+    let mut rows = Vec::new();
+    for (i, line) in lines.enumerate() {
+        if i % 8192 == 0 && stop() {
+            return Err(LOAD_CANCELLED.into());
+        }
+        rows.extend(Record::from_csv(line));
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -473,16 +508,16 @@ mod tests {
         assert_eq!(Record::from_snapshot(&snap(1, 12.5), &[unread.clone(), row(8, "c.exe", 9.0)]).top, "c.exe 9.0%");
         assert_eq!(Record::from_snapshot(&snap(1, 12.5), &[unread]).top, "");
         r.docker_running = 3;
-        r.docker_cpu = 42.5;
-        r.docker_mem = 512 * 1024 * 1024;
+        r.docker_cpu = Some(42.5);
+        r.docker_mem = Some(512 * 1024 * 1024);
         r.hard_faults = Some(12.25);
         let back = Record::from_csv(&r.to_csv()).unwrap();
         assert_eq!(back.cpu, Some(12.5));
         assert_eq!(back.mem_used, 600);
         assert_eq!(back.top, r.top);
         assert_eq!(back.docker_running, 3);
-        assert_eq!(back.docker_cpu, 42.5);
-        assert_eq!(back.docker_mem, 512 * 1024 * 1024);
+        assert_eq!(back.docker_cpu, Some(42.5));
+        assert_eq!(back.docker_mem, Some(512 * 1024 * 1024));
         assert_eq!(back.hard_faults, Some(12.2), "one decimal");
         let mut none = r.clone();
         none.hard_faults = None;
@@ -499,7 +534,7 @@ mod tests {
         assert_eq!(Record::from_csv(&before_power).map(|o| (o.hard_faults, o.cpu_power_w)), Some((Some(12.2), None)));
         // 18 fields (before the hard-fault column): neither.
         let before_faults = r.to_csv().split(',').take(18).collect::<Vec<_>>().join(",");
-        assert_eq!(Record::from_csv(&before_faults).map(|o| (o.docker_mem, o.hard_faults, o.cpu_power_w)), Some((512 * 1024 * 1024, None, None)));
+        assert_eq!(Record::from_csv(&before_faults).map(|o| (o.docker_mem, o.hard_faults, o.cpu_power_w)), Some((Some(512 * 1024 * 1024), None, None)));
     }
 
     /// A sample without a CPU share (#243) is recorded as empty cells and loads as no reading,
@@ -572,8 +607,10 @@ mod tests {
             clock in proptest::option::of(1..10_000u32),
             gpu in proptest::option::of(0.0..100.0f32),
             rates in proptest::collection::vec(proptest::option::of(0.0..1e10f64), 4),
+            docker_cpu in proptest::option::of(0.0..1e4f32),
+            docker_mem in proptest::option::of(0..1u64 << 45),
         ) {
-            let r = Record { time: "2026-12-13 10:00:00".into(), cpu, kernel, clock_mhz: clock, disk_pct: disk, disk_read: rates[0], disk_write: rates[1], net_rx: rates[2], net_tx: rates[3], gpu, ..Default::default() };
+            let r = Record { time: "2026-12-13 10:00:00".into(), cpu, kernel, clock_mhz: clock, disk_pct: disk, disk_read: rates[0], disk_write: rates[1], net_rx: rates[2], net_tx: rates[3], gpu, docker_cpu, docker_mem, ..Default::default() };
             let back = Record::from_csv(&r.to_csv()).expect("a row TMOP wrote loads");
             for (was, is) in [(cpu, back.cpu), (kernel, back.kernel), (disk, back.disk_pct), (gpu, back.gpu)] {
                 proptest::prop_assert_eq!(was.is_some(), is.is_some());
@@ -582,6 +619,11 @@ mod tests {
                 }
             }
             proptest::prop_assert_eq!(back.clock_mhz, clock, "rule 38: no current clock stays none");
+            proptest::prop_assert_eq!(back.docker_mem, docker_mem, "rule 67: no Docker memory total stays none");
+            proptest::prop_assert_eq!(back.docker_cpu.is_some(), docker_cpu.is_some(), "rule 67: no Docker CPU total stays none");
+            if let (Some(a), Some(b)) = (docker_cpu, back.docker_cpu) {
+                proptest::prop_assert!((a - b).abs() <= 0.005 + a * f32::EPSILON * 4.0, "{a} came back as {b}");
+            }
             for (was, is) in rates.iter().zip([back.disk_read, back.disk_write, back.net_rx, back.net_tx]) {
                 proptest::prop_assert_eq!(was.is_some(), is.is_some(), "rule 39: no rate stays none");
                 if let (Some(a), Some(b)) = (was, is) {
@@ -592,16 +634,73 @@ mod tests {
     }
 
     #[test]
-    fn legacy_csv_row_parses_with_zero_docker_totals() {
+    fn legacy_csv_row_parses_without_docker_totals() {
         let legacy = "2026-10-15 10:00:00,12.50,3.00,2400,55.00,1000,1.00,0,0,0,0,0.00,45.0,120,a 1.0%|b 2.0%";
         let r = Record::from_csv(legacy).unwrap();
         assert_eq!(r.cpu, Some(12.5));
         assert_eq!(r.processes, 120);
         assert_eq!(r.top, "a 1.0%|b 2.0%");
-        assert_eq!((r.docker_running, r.docker_cpu, r.docker_mem), (0, 0.0, 0));
+        // A row with no Docker columns recorded no Docker figure: no reading (it was 0 before #269,
+        // which a Docker total of 0 could not be told from).
+        assert_eq!((r.docker_running, r.docker_cpu, r.docker_mem), (0, None, None));
         assert_eq!(r.hard_faults, None);
         let before_faults = format!("{legacy},2,7.50,100");
         assert_eq!(Record::from_csv(&before_faults).map(|r| (r.docker_running, r.hard_faults)), Some((2, None)), "18 fields");
+    }
+
+    /// Rule 67: no container has the figure (or no engine is connected) is an empty cell, not 0,
+    /// and an empty cell, or one that is not a number, loads as no reading without dropping the row;
+    /// a 0 written by an older TMOP stays 0; a viewer's graph value is NaN, a gap.
+    #[test]
+    fn a_docker_total_without_a_reading_is_an_empty_cell() {
+        let mut rec = Recorder::default();
+        // No engine connected: no Docker figure.
+        rec.on_sample(&snap(1, 5.0), &[]);
+        let r = rec.ring.back().unwrap().clone();
+        assert_eq!((r.docker_cpu, r.docker_mem), (None, None));
+        let line = r.to_csv();
+        let cells: Vec<&str> = line.split(',').collect();
+        assert_eq!(&cells[15..18], ["0", "", ""], "running 0, no figures: {line}");
+        // Engine connected, containers running, none with a CPU share yet (just started).
+        rec.docker = Some(Totals { running: 2, cpu_pct: None, mem_used: Some(100), ..Default::default() });
+        rec.on_sample(&snap(2, 5.0), &[]);
+        let line = rec.ring.back().unwrap().to_csv();
+        assert_eq!(&line.split(',').collect::<Vec<_>>()[15..18], ["2", "", "100"], "{line}");
+        // Engine connected and nothing running: the sums are 0, a reading.
+        rec.docker = Some(Totals::default().sum(std::iter::empty()));
+        rec.on_sample(&snap(3, 5.0), &[]);
+        let line = rec.ring.back().unwrap().to_csv();
+        assert_eq!(&line.split(',').collect::<Vec<_>>()[15..18], ["0", "0.00", "0"], "{line}");
+        // Reading back.
+        let back = Record::from_csv(&r.to_csv()).expect("the row loads");
+        assert_eq!((back.docker_cpu, back.docker_mem), (None, None));
+        assert!(back.docker_cpu_reading().graph().is_nan() && back.docker_mem_reading().graph().is_nan(), "a gap, never a 0 line");
+        assert_eq!(back.docker_cpu_reading().text(|v| format!("{v:.1} %")), "\u{2014}");
+        // An old file's 0 is a 0; a cell that is not a number is no reading and the row stays.
+        let old = "2026-10-15 10:00:00,12.50,3.00,2400,55.00,1000,1.00,0,0,0,0,0.00,45.0,120,a 1.0%,2,0.00,0,1.5,3.0";
+        let r = Record::from_csv(old).unwrap();
+        assert_eq!((r.docker_running, r.docker_cpu, r.docker_mem, r.hard_faults), (2, Some(0.0), Some(0), Some(1.5)));
+        let odd = old.replace(",2,0.00,0,", ",2,x,NaN,");
+        let r = Record::from_csv(&odd).expect("an odd Docker cell never dropped the row");
+        assert_eq!((r.docker_cpu, r.docker_mem, r.hard_faults, r.cpu_power_w), (None, None, Some(1.5), Some(3.0)));
+        assert_eq!(Record::from_csv(&old.replace(",2,0.00,0,", ",2,,,")).map(|r| (r.docker_cpu, r.docker_mem)), Some((None, None)));
+    }
+
+    /// What TMOP 0.24.0 makes of the empty Docker cells this version writes: its reader takes
+    /// them as 0 (`parse().ok()` fails on an empty cell, then `unwrap_or(0)`) and keeps the row.
+    /// The same code as v0.24.0's `from_csv` for these two columns (`git show
+    /// v0.24.0:src/pro/recorder.rs`, lines 131-132), on the cells of a row written now.
+    #[test]
+    fn an_older_reader_takes_the_empty_docker_cells_as_zero_and_keeps_the_row() {
+        let line = Record { time: "2026-12-14 10:00:00".into(), cpu: Some(1.0), kernel: Some(1.0), ..Default::default() }.to_csv();
+        let f: Vec<&str> = line.split(',').collect();
+        assert_eq!(f.len(), 20, "the same 20 columns as 0.24.0");
+        assert_eq!((f[16], f[17]), ("", ""));
+        let docker_cpu: f32 = f.get(16).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        let docker_mem: u64 = f.get(17).and_then(|s| s.parse().ok()).unwrap_or(0);
+        assert_eq!((docker_cpu, docker_mem), (0.0, 0));
+        // And the rest of the row is where 0.24.0 expects it: its numbered fields parse.
+        assert!(f[1].parse::<f32>().is_ok() && f[4].parse::<f32>().is_ok() && f[13].parse::<usize>().is_ok());
     }
 
     #[test]
@@ -614,7 +713,7 @@ mod tests {
         rec.on_sample(&snap(2, 6.0), &[row(10, "a.exe", 1.0), row(11, "b.exe", 2.0)]);
         rec.docker = Some(Totals { running: 2, cpu_pct: Some(7.5), mem_used: Some(100), ..Default::default() });
         rec.on_sample(&snap(3, 7.0), &[row(11, "b.exe", 2.0)]);
-        assert_eq!(rec.ring.back().map(|r| (r.docker_running, r.docker_cpu, r.docker_mem)), Some((2, 7.5, 100)));
+        assert_eq!(rec.ring.back().map(|r| (r.docker_running, r.docker_cpu, r.docker_mem)), Some((2, Some(7.5), Some(100))));
         assert!(rec.events.iter().any(|e| e.kind == EventKind::Started && e.text.starts_with("b.exe")));
         assert!(rec.events.iter().any(|e| e.kind == EventKind::Exited && e.text.starts_with("a.exe")));
         assert_eq!(rec.stop(), Some(path.clone()));

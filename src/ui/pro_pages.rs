@@ -64,6 +64,8 @@ pub struct ProState {
     pub recordings: Vec<RecordingInfo>,
     pub recordings_listed: bool,
     pub playback: Option<super::recorder_page::Playback>,
+    /// A recording being read on a worker (#269); its card says "Loading".
+    pub loading: Option<super::recorder_page::PlaybackLoad>,
     /// When each sample of the flight ring was taken, on the sampler's clock (#256): kept in step
     /// with the ring, a sample at a time.
     pub ring_stamps: crate::metrics::SampleStamps,

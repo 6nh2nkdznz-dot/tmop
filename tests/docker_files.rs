@@ -106,7 +106,7 @@ fn container_upload_list_download() {
         // Running container: listed with ls inside the container.
         let entries = files::list_dir(&docker, &target, "/tmp").await.unwrap();
         let hello = find(&entries, "hello.txt");
-        assert_eq!(hello.size, content.len() as u64);
+        assert_eq!(hello.size, Some(content.len() as u64));
         assert!(!hello.is_dir);
         assert_eq!(hello.path, "/tmp/hello.txt");
         assert!(find(&entries, "sub").is_dir);
@@ -123,7 +123,7 @@ fn container_upload_list_download() {
         let stopped = Target::Container { id: name.clone(), running: false };
         let entries = files::list_dir(&docker, &stopped, "/tmp").await.unwrap();
         let hello = find(&entries, "hello.txt");
-        assert_eq!(hello.size, content.len() as u64);
+        assert_eq!(hello.size, Some(content.len() as u64));
         assert_eq!(hello.path, "/tmp/hello.txt");
         assert!(find(&entries, "sub").is_dir);
     });
@@ -163,7 +163,7 @@ fn volume_export_import() {
 
         let entries = files::list_dir(&docker, &target, "/").await.unwrap();
         let data = find(&entries, "data.txt");
-        assert_eq!(data.size, content.len() as u64);
+        assert_eq!(data.size, Some(content.len() as u64));
         assert_eq!(data.path, "/data.txt");
 
         let written = files::export_volume(&docker, &vol, &tar_path).await.unwrap();
@@ -173,7 +173,7 @@ fn volume_export_import() {
         files::import_volume(&docker, &vol2, &tar_path).await.unwrap();
         let target2 = Target::Volume { name: vol2.clone() };
         let entries = files::list_dir(&docker, &target2, "/").await.unwrap();
-        assert_eq!(find(&entries, "data.txt").size, content.len() as u64);
+        assert_eq!(find(&entries, "data.txt").size, Some(content.len() as u64));
     });
 
     // Helper containers created by the run must be gone.
