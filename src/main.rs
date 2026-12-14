@@ -129,8 +129,9 @@ mod scr {
                 let r = ui.max_rect().shrink(40.0);
                 if let Some(h) = h {
                     // Glowing traces on black.
-                    // No GPU trace on a machine whose GPU has never been read (#243, rule 42).
-                    let gpu = h.gpu.values.iter().any(|v| v.is_finite());
+                    // No GPU trace on a machine without a GPU (#243, rule 42); before the first
+                    // sample there is one, so it does not pop in.
+                    let gpu = h.gpu_shown();
                     let rows: Vec<(&str, &str, &tmop::metrics::Series)> = [("cpu", "CPU", &h.cpu), ("gpu", "GPU", &h.gpu), ("memory", "MEMORY", &h.memory)].into_iter().filter(|r| gpu || r.0 != "gpu").collect();
                     let rh = r.height() / rows.len() as f32;
                     for (i, (k, label, s)) in rows.iter().enumerate() {

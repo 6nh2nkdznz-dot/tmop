@@ -444,10 +444,11 @@ impl FrameData<'_> {
         }
     }
 
-    /// Whether the pages show a GPU: one is listed or read now, or was read in the history (#243,
-    /// rule 42). A machine without any shows no GPU card, ring, tile or device, not a dash.
+    /// Whether the pages show a GPU: one is listed or read now, or [`History::gpu_shown`] (before
+    /// the first sample, or a GPU listed or read earlier in this session; #243, rule 42). A
+    /// machine without any shows no GPU card, ring, tile or device, not a dash.
     pub fn gpu_shown(&self) -> bool {
-        self.snap.gpu.present() || self.hist.gpu.values.iter().any(|v| v.is_finite())
+        self.snap.gpu.present() || self.hist.gpu_shown()
     }
 }
 
@@ -1568,7 +1569,7 @@ impl App {
             if let Some([hi, mid, edge]) = pal.backdrop {
                 widgets::fill_radial_backdrop(&ctx.layer_painter(egui::LayerId::background()), ctx.content_rect(), hi, mid, edge);
             }
-            self.header_bar(root, &pal, &snap);
+            self.header_bar(root, &pal, &snap, fd.gpu_shown());
             self.replace_banner(root, &pal);
             self.status_bar(root, &pal, &snap);
             self.rail(root, &pal);

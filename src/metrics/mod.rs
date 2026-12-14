@@ -808,6 +808,8 @@ pub struct History {
     pub step: f32,
     /// The interval in force at the newest sample (`None`: paused).
     last_interval: Option<Duration>,
+    /// A GPU was listed or read in some sample of this session ([`History::gpu_shown`]).
+    gpu_seen: bool,
 }
 
 /// When a sample of a [`History`] was taken: seconds on the sampler's monotonic clock, and
@@ -1017,7 +1019,17 @@ impl History {
             times: VecDeque::with_capacity(capacity),
             step: 0.0,
             last_interval: None,
+            gpu_seen: false,
         }
+    }
+
+    /// Whether the pages show a GPU (#243, rule 42): before the first sample, as the sources have
+    /// not answered yet (so a GPU card never pops in a moment after the start), and from the
+    /// first sample that lists or reads a GPU on, for the rest of the session (so a GPU that goes
+    /// away for a while, a driver reset or an eGPU unplugged, or a sample without a reading never
+    /// hides the panels). Only a machine whose first samples list no GPU shows none.
+    pub fn gpu_shown(&self) -> bool {
+        self.times.is_empty() || self.gpu_seen
     }
 
     pub fn capacity(&self) -> usize {
@@ -1089,6 +1101,7 @@ impl History {
         self.net_tx.push(snap.network.tx().graph());
         // No GPU reading is a gap (NaN), not 0 % (#243, rule 42).
         self.gpu.push(snap.gpu.utilization().graph());
+        self.gpu_seen |= snap.gpu.present();
         // A GPU that vanishes (eGPU, driver reset) keeps its history for when it returns; while it
         // is gone or asleep it has no reading, a gap.
         for a in &snap.gpu.adapters {
@@ -1637,6 +1650,33 @@ mod tests {
         assert!(h.gpu.last().is_nan(), "no grouped reading: a gap");
         h.resize(1);
         assert_eq!(h.gpu_adapter("b").unwrap().capacity, 2);
+    }
+
+    /// Whether the pages show a GPU (#243, rule 42): before the first sample, so its card does not
+    /// pop in a moment after the start; from the first sample that lists or reads one on, for the
+    /// session, so a GPU gone for a while or samples without a reading hide nothing; never on a
+    /// machine whose samples list none.
+    #[test]
+    fn a_gpu_is_shown_from_the_start_and_for_the_session() {
+        let listed = Snapshot { gpu: GpuSample { adapters: vec![GpuAdapter { id: "a".into(), ..Default::default() }], ..Default::default() }, ..Default::default() };
+        let read = Snapshot { gpu: GpuSample { utilization_pct: Some(0.0), ..Default::default() }, ..Default::default() };
+        let none = Snapshot::default();
+        let mut h = History::new(2);
+        assert!(h.gpu_shown(), "before the first sample");
+        h.push(&none);
+        h.push(&none);
+        assert!(!h.gpu_shown(), "no GPU listed or read");
+        h.push(&listed);
+        for _ in 0..5 {
+            h.push(&none);
+        }
+        assert!(h.gpu.values.iter().all(|v| v.is_nan()), "the history holds no reading any more");
+        assert!(h.gpu_shown(), "still shown: a GPU was listed in this session");
+        h.resize(1);
+        assert!(h.gpu_shown());
+        let mut h = History::new(2);
+        h.push(&read);
+        assert!(h.gpu_shown(), "read without a listed adapter");
     }
 
     #[test]

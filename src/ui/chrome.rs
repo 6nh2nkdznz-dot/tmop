@@ -48,8 +48,8 @@ fn icon_button(ui: &mut egui::Ui, rect: Rect, id: &str, icon: Icon, pal: &Palett
 
 impl App {
     /// The 64 px header bar: logo and machine name, global search, live readouts, and the pin,
-    /// theme and overflow buttons.
-    pub(super) fn header_bar(&mut self, root: &mut egui::Ui, pal: &Palette, snap: &Snapshot) {
+    /// theme and overflow buttons. `gpu_shown`: [`super::FrameData::gpu_shown`].
+    pub(super) fn header_bar(&mut self, root: &mut egui::Ui, pal: &Palette, snap: &Snapshot, gpu_shown: bool) {
         let ctx = root.ctx().clone();
         let focus = std::mem::take(&mut self.focus_search);
         let frame = egui::Frame::new();
@@ -84,8 +84,8 @@ impl App {
                 readouts.push(("DISK", self.smooth.disk_share().text(pct0)));
             }
             // The same for a GPU without a reading (asleep, no counters this sample); none where
-            // there is no GPU at all (#243, rule 42).
-            if snap.gpu.present() {
+            // there is no GPU at all (#243, rule 42, `FrameData::gpu_shown`).
+            if gpu_shown {
                 readouts.push(("GPU", self.smooth.gpu_share().text(pct0)));
             }
             let show_readouts = full.width() >= READOUTS_MIN_W;

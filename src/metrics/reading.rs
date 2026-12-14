@@ -64,8 +64,11 @@
 //!     asleep and one that is gone have no utilisation; a GPU read that no process uses is 0. A
 //!     machine on which no GPU is listed and none was ever read shows no GPU panel, ring, tile,
 //!     card, column or trace; a popout skin keeps its GPU tile ("N/A") so its layout never
-//!     changes. Checked in [`crate::metrics`], [`crate::metrics::common`],
-//!     [`crate::metrics::procfs`], [`crate::pro::recorder`] and [`crate::dump`].
+//!     changes. Whether a GPU is shown is decided by the session, not by one sample
+//!     ([`crate::metrics::History::gpu_shown`]): shown before the first sample, and for the rest
+//!     of the session once a sample lists or reads one. Checked in [`crate::metrics`],
+//!     [`crate::metrics::common`], [`crate::metrics::procfs`], [`crate::pro::recorder`] and
+//!     [`crate::dump`].
 //! 43. Memory a GPU shares with the system as its only memory (Apple Silicon) is "Unified
 //!     memory", never dedicated memory and never next to a "Shared" figure. Checked in
 //!     [`crate::metrics::mac_parse`] and [`crate::dump`].
