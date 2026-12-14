@@ -68,7 +68,9 @@
 //!     "----------" or 1970: an archive entry's mode (unreadable), its time (unreadable, or 0 for
 //!     "never set") and an `ls` line's size (unreadable) are `None`; a pull layer whose message
 //!     gives a total but no bytes done is a layer without progress (it is neither 0 % nor done,
-//!     and with no layer that has both the bar is indeterminate); a search result without a star
+//!     and with no layer that has both the bar is indeterminate), and its "Download complete" or
+//!     "Pull complete" (no count; the containerd store's last count is short of the total) makes
+//!     it done, so a finished pull is at 100 %; a search result without a star
 //!     count has none and is listed last. Checked in [`super::files`] and [`super::run`].
 //! 70. The newest sample of a container is its current value only while its stream is on time.
 //!     Later than [`lateness_limit`] after its newest message (the limit of the gap rule, 64: 1.5

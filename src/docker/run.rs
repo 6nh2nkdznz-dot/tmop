@@ -6,7 +6,7 @@
 //! by TMOP itself.
 
 use super::backend::err_text;
-use bollard::models::{ContainerCreateBody, HostConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum};
+use bollard::models::{ContainerCreateBody, CreateImageInfo, HostConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum};
 use bollard::query_parameters::{
     CreateContainerOptions, CreateImageOptionsBuilder, InspectImageOptions, RemoveContainerOptions, SearchImagesOptions,
 };
@@ -484,6 +484,30 @@ impl PullProgress {
         self.layers.insert(id, (current, total));
     }
 
+    /// Notes one message of the engine's pull stream; the engine's error, if the message is one.
+    /// A layer listed with a total is complete with its "Download complete" or "Pull complete":
+    /// those messages carry no byte counts, and the last count before them may be short of the
+    /// total (the containerd image store, Docker's default since 29, polls the download every
+    /// 100 ms and sends no count at its end), so without them a finished pull stood below 100 %.
+    pub fn note(&mut self, info: CreateImageInfo) -> Option<String> {
+        if let Some(status) = info.status {
+            if let Some(id) = info.id.as_deref() {
+                if matches!(status.as_str(), "Download complete" | "Pull complete" | "Already exists") {
+                    if let Some((current, total)) = self.layers.get_mut(id) {
+                        *current = Some(*total);
+                    }
+                }
+            }
+            self.status = status;
+        }
+        if let (Some(id), Some(detail)) = (info.id, info.progress_detail) {
+            self.note_layer(id, detail.current, detail.total);
+        }
+        let error = info.error_detail.and_then(|d| d.message)?;
+        self.error = Some(error.clone());
+        Some(error)
+    }
+
     /// Overall fraction (0 to 1) over the layers with a known total and known bytes done, or
     /// `None` (an indeterminate bar) when no layer has both yet.
     pub fn fraction(&self) -> Option<f32> {
@@ -539,15 +563,7 @@ pub async fn pull(docker: &Docker, image: &str, progress: Arc<Mutex<PullProgress
     while let Some(item) = stream.next().await {
         match item {
             Ok(info) => {
-                let mut p = lock(&progress);
-                if let Some(status) = info.status {
-                    p.status = status;
-                }
-                if let (Some(id), Some(detail)) = (info.id, info.progress_detail) {
-                    p.note_layer(id, detail.current, detail.total);
-                }
-                if let Some(message) = info.error_detail.and_then(|d| d.message) {
-                    p.error = Some(message.clone());
+                if let Some(message) = lock(&progress).note(info) {
                     return Err(message);
                 }
             }
@@ -800,6 +816,95 @@ mod tests {
         assert_eq!(p.layers["g"], (None, 500), "a negative count is none");
         p.note_layer("f".into(), Some(1200), Some(1000));
         assert_eq!((p.layers["f"], p.layers_done()), ((Some(1000), 1000), 1), "more than the total is the total");
+    }
+
+    /// Feeds a pull stream, written as the engine writes it (one JSON message a line), and returns
+    /// the bar's fraction and the layers done after each message.
+    fn feed(stream: &str) -> (PullProgress, Vec<(Option<f32>, usize)>) {
+        let mut p = PullProgress::default();
+        let mut seen = Vec::new();
+        for line in stream.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let info: CreateImageInfo = serde_json::from_str(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(p.note(info), None);
+            seen.push((p.fraction(), p.layers_done()));
+        }
+        (p, seen)
+    }
+
+    /// Rule 69 on a whole pull with the graph-driver image store (Docker before 29, and engines
+    /// that keep it): a layer that is there already, two that download and extract, the digest and
+    /// status lines. The bar never leaves 0-100 %, ends at 100 % with every layer done, and the
+    /// layer that was there already is not counted.
+    #[test]
+    fn a_classic_pull_ends_at_100_percent() {
+        let (p, seen) = feed(
+            r#"{"status":"Pulling from library/nginx","id":"latest"}
+            {"status":"Already exists","progressDetail":{},"id":"a1"}
+            {"status":"Pulling fs layer","progressDetail":{},"id":"b2"}
+            {"status":"Pulling fs layer","progressDetail":{},"id":"c3"}
+            {"status":"Waiting","progressDetail":{},"id":"c3"}
+            {"status":"Downloading","progressDetail":{"current":32768,"total":1000000},"progress":"[>   ]  32.77kB/1MB","id":"b2"}
+            {"status":"Downloading","progressDetail":{"current":1000000,"total":1000000},"id":"b2"}
+            {"status":"Verifying Checksum","progressDetail":{},"id":"b2"}
+            {"status":"Download complete","progressDetail":{},"id":"b2"}
+            {"status":"Downloading","progressDetail":{"current":500,"total":4000},"id":"c3"}
+            {"status":"Extracting","progressDetail":{"current":32768,"total":1000000},"id":"b2"}
+            {"status":"Downloading","progressDetail":{"current":4000,"total":4000},"id":"c3"}
+            {"status":"Download complete","progressDetail":{},"id":"c3"}
+            {"status":"Extracting","progressDetail":{"current":1000000,"total":1000000},"id":"b2"}
+            {"status":"Pull complete","progressDetail":{},"id":"b2"}
+            {"status":"Extracting","progressDetail":{"current":4000,"total":4000},"id":"c3"}
+            {"status":"Pull complete","progressDetail":{},"id":"c3"}
+            {"status":"Digest: sha256:0d17b565c37bcbd895e9d92315a05c1c3c9a29f762b011a10c54a66cd53c9b31"}
+            {"status":"Status: Downloaded newer image for nginx:latest"}"#,
+        );
+        assert!(seen.iter().all(|(f, _)| f.is_none_or(|f| (0.0..=1.0).contains(&f))), "{seen:?}");
+        assert_eq!(seen[4], (None, 0), "no byte count yet: a spinner, not 0 %");
+        assert_eq!((p.fraction(), p.layers_done(), p.layers.len()), (Some(1.0), 2, 2));
+        assert_eq!(p.status, "Status: Downloaded newer image for nginx:latest");
+    }
+
+    /// The same with the containerd image store (Docker's default since 29): it polls each download
+    /// every 100 ms, so its last count is short of the total, and "Download complete" and "Pull
+    /// complete" carry no count; "Extracting" counts seconds, with no total. Those messages complete
+    /// the layer, so a pull that finished is at 100 % with every layer done (it stood at 93 % and
+    /// "Layers 0 of 2" before), and the seconds never move the bar.
+    #[test]
+    fn a_containerd_pull_ends_at_100_percent() {
+        let (p, seen) = feed(
+            r#"{"status":"Pulling from library/nginx","id":"latest"}
+            {"status":"Pulling fs layer","progressDetail":{},"id":"b2"}
+            {"status":"Pulling fs layer","progressDetail":{},"id":"c3"}
+            {"status":"Already exists","progressDetail":{"hidecounts":true},"id":"a1"}
+            {"status":"Downloading","progressDetail":{"current":300000,"total":1000000},"id":"b2"}
+            {"status":"Downloading","progressDetail":{"current":1500,"total":4000},"id":"c3"}
+            {"status":"Downloading","progressDetail":{"current":930000,"total":1000000},"id":"b2"}
+            {"status":"Download complete","progressDetail":{"hidecounts":true},"id":"c3"}
+            {"status":"Download complete","progressDetail":{"hidecounts":true},"id":"b2"}
+            {"status":"Extracting","progressDetail":{"current":1,"units":"s"},"id":"b2"}
+            {"status":"Extracting","progressDetail":{"current":2,"units":"s"},"id":"b2"}
+            {"status":"Pull complete","progressDetail":{"hidecounts":true},"id":"b2"}
+            {"status":"Extracting","progressDetail":{"current":1,"units":"s"},"id":"c3"}
+            {"status":"Pull complete","progressDetail":{"hidecounts":true},"id":"c3"}
+            {"status":"Digest: sha256:0d17b565c37bcbd895e9d92315a05c1c3c9a29f762b011a10c54a66cd53c9b31"}
+            {"status":"Status: Downloaded newer image for nginx:latest"}"#,
+        );
+        assert!(seen.iter().all(|(f, _)| f.is_none_or(|f| (0.0..=1.0).contains(&f))), "{seen:?}");
+        let before_complete = seen[6].0.unwrap();
+        assert!((before_complete - 931_500.0 / 1_004_000.0).abs() < 1e-6, "{before_complete}");
+        assert_eq!(seen[8], (Some(1.0), 2), "both downloads complete");
+        assert_eq!(seen[9], seen[8], "seconds of extracting are no bytes");
+        assert_eq!((p.fraction(), p.layers_done(), p.layers.len()), (Some(1.0), 2, 2));
+        assert_eq!(p.error, None);
+    }
+
+    /// An error message of the stream is the pull's error.
+    #[test]
+    fn a_pull_error_is_reported() {
+        let mut p = PullProgress::default();
+        let info: CreateImageInfo = serde_json::from_str(r#"{"errorDetail":{"message":"manifest unknown"},"error":"manifest unknown"}"#).unwrap();
+        assert_eq!(p.note(info).as_deref(), Some("manifest unknown"));
+        assert_eq!(p.error.as_deref(), Some("manifest unknown"));
     }
 
     /// Rule 69: a search result without a star count has none: it is not a 0-star result, and it
