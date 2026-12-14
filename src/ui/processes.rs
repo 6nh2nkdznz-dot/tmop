@@ -1663,7 +1663,7 @@ impl App {
                 let spark_w = (main_w - 44.0 - 3.0 * 20.0) / 4.0;
                 // Placed by the time of each sample (#210), as is the span in the title.
                 let sel_clock = self.proc.sel_times.clock();
-                let inner = kit::section_card(&p, res, &pal, &format!("Resources \u{b7} last {}", sel_span(spark_w, self.proc.sel_cpu.as_ref(), sel_clock, interval)), "");
+                let inner = kit::section_card(&p, res, &pal, &format!("Resources \u{b7} last {}", sel_span(spark_w, self.proc.sel_cpu.as_ref(), sel_clock, interval)), unread_note(r));
                 // GPU only where the system has per-process GPU figures (#243): not on macOS.
                 let gpu_col = self.caps.proc.gpu_details;
                 let cols = kit::hsplit(inner, if gpu_col { &[1.0; 4] } else { &[1.0; 3] }, 20.0);
@@ -2315,6 +2315,18 @@ fn chevron(ui: &mut egui::Ui, r: &ProcessRow, pal: &Palette, center: egui::Pos2,
     resp.clicked()
 }
 
+/// Why a process's figures are dashes, said once in its details (#243, rule 46): another
+/// account's process TMOP may not read all of without root. Empty for a process read in full; a
+/// rate of the first sample is not a reason (the counters it checks are no rates).
+fn unread_note(r: &ProcessRow) -> &'static str {
+    let unread = r.cpu_total().value().is_none() || r.memory().value().is_none() || r.handle_count().value().is_none();
+    match (unread, OS) {
+        (false, _) => "",
+        (true, Os::Windows) => "Some figures need administrator rights",
+        (true, _) => "Some figures need root to read",
+    }
+}
+
 pub fn cell(r: &ProcessRow, c: Column) -> String {
     let denied = || if r.pid <= 4 { String::new() } else { "Access denied".to_string() };
     match c {
@@ -2472,6 +2484,18 @@ mod tests {
     fn row(pid: u32, ppid: u32, ct: i64, name: &str) -> ProcessRow {
         // A process read in full that uses nothing (the figures 0, not "no reading").
         ProcessRow { pid, parent_pid: ppid, create_time: ct, name: name.into(), cpu_pct: Some(0.0), private_working_set: Some(0), read_bps: Some(0.0), write_bps: Some(0.0), io_bps: Some(0.0), ..Default::default() }
+    }
+
+    /// The details say once why another account's process shows dashes; a process read in full,
+    /// the first sample's missing rates and the System Idle Process's missing share say nothing.
+    #[test]
+    fn the_details_say_why_figures_are_missing() {
+        let full = ProcessRow { cpu_time: Some(1), handles: Some(3), ..row(10, 1, 1, "a") };
+        assert_eq!(unread_note(&full), "");
+        assert_eq!(unread_note(&ProcessRow { cpu_pct: None, io_bps: None, read_bps: None, ..full.clone() }), "");
+        let other = ProcessRow { handles: None, ..full.clone() };
+        assert!(unread_note(&other).starts_with("Some figures need"));
+        assert!(unread_note(&ProcessRow { pid: 50, name: "launchd".into(), ..Default::default() }).starts_with("Some figures need"));
     }
 
     /// The CSV of the Processes table lists the data columns in the order shown (no trends), a

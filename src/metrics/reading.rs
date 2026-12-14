@@ -116,7 +116,8 @@
 //!     figure only when each has it, and their time left is all their energy at their combined
 //!     rate. A machine without a battery shows no battery figures, only the power source. The
 //!     low-power mode's "on battery" takes no battery figure: it follows the power source alone,
-//!     and an unknown source counts as mains, so a missing reading never switches it on. Checked in [`crate::pro::power`] and [`crate::dump`].
+//!     and an unknown source counts as mains, so a missing reading never switches it on. Checked
+//!     in [`crate::pro::power`] and [`crate::dump`].
 
 /// The text for no reading.
 pub const NONE_TEXT: &str = "\u{2014}";
