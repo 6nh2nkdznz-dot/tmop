@@ -23,13 +23,21 @@
 //! 64. Each sample is placed by the engine's `read` stamp, on an axis that never goes back (rule
 //!     60). A gap lies before it when it is the first of a new stream (the container started,
 //!     restarted or was unpaused; the engine reconnected), when a message was missed (its
-//!     `preread` is not the `read` of the one before), when it is late (more than 1.5 intervals
-//!     plus [`GAP_SLACK`] after the one before: a stalled engine, the PC asleep) and when the
-//!     engine's clock went back. A container that stops or pauses keeps its history while it
-//!     exists, so its graphs continue after a gap.
-//! 65. A total over the containers (CPU, memory, rates) is a reading only when every tracked
-//!     container has that reading; with none running it is 0. Totals are placed by when they were
-//!     summed, on TMOP's sample clock, a gap after a late poll.
+//!     `preread` lies between the `read` of the one before and its own: the engine took one in
+//!     between), when it is late (more than 1.5 typical intervals plus [`GAP_SLACK`] after the
+//!     one before: a stalled engine, the PC asleep) and when the engine's clock went back. The
+//!     typical interval is the median of the container's last [`INTERVALS_KEPT`] intervals, at
+//!     least [`STATS_STEP`]: an engine that streams more slowly (Podman: every 5 s; Docker under
+//!     load: 1 s plus the time to collect every container) is not a gap at every sample, and a
+//!     `preread` that does not chain (an engine that sends none, or another time) never breaks
+//!     the line. A container that stops or pauses keeps its history while it exists, so its
+//!     graphs continue after a gap.
+//! 65. A total over the containers (CPU, memory, rates) is the sum over the tracked containers
+//!     that have that reading; it is no reading only when none of them has it, and 0 with none
+//!     running. (A container without networking, or without block I/O figures, has none of them
+//!     for good, and one that just started has no CPU share for a second: a total that waited
+//!     for every container would be "—" for good, or at every start.) Totals are placed by when
+//!     they were summed, on TMOP's sample clock, a gap after a late poll.
 
 use super::client::{self, Connection};
 use super::context::Context;
@@ -122,36 +130,80 @@ pub struct StampState {
     /// Its time on the graph's axis.
     t: f64,
     source: StampSource,
+    /// The last intervals between two samples of the container on the same clock (seconds,
+    /// oldest first; `0.0` where there is none yet), for the typical interval.
+    intervals: [f64; INTERVALS_KEPT],
+}
+
+/// How many intervals between samples decide a container's typical interval (rule 64).
+pub const INTERVALS_KEPT: usize = 5;
+
+impl StampState {
+    /// The median of the kept intervals, at least [`STATS_STEP`]; `None` before the first.
+    fn typical(&self) -> Option<f64> {
+        let mut v: Vec<f64> = self.intervals.iter().copied().filter(|d| *d > 0.0).collect();
+        if v.is_empty() {
+            return None;
+        }
+        v.sort_unstable_by(f64::total_cmp);
+        Some(v[v.len() / 2].max(STATS_STEP as f64))
+    }
+
+    fn with_interval(mut self, dt: f64) -> Self {
+        self.intervals.rotate_left(1);
+        self.intervals[INTERVALS_KEPT - 1] = dt;
+        self
+    }
 }
 
 /// The stamp of a stats sample taken at the engine's `read` (else at `arrival.local`), after the
 /// sample of `prev` (rules 60 and 64). Its time on the axis follows the engine's clock and never
 /// goes back: a step back of that clock, or a change between the engine's clock and the local one,
 /// puts it one [`STATS_STEP`] after the one before, after a gap. A gap also lies before it when it
-/// is the first of a new stream, when a message was missed (its `preread` is not the `read` of the
-/// one before), or when it is late (more than 1.5 steps plus [`GAP_SLACK`] after the one before).
+/// is the first of a new stream, when a message was missed (its `preread` lies strictly between the
+/// `read` of the one before and its own), or when it is late (more than 1.5 typical intervals plus
+/// [`GAP_SLACK`] after the one before; before the container's first interval is known, the typical
+/// interval is taken as [`SLOWEST_STREAM`]).
 pub fn stats_stamp(prev: Option<&StampState>, read: Option<f64>, arrival: Arrival) -> (Stamp, StampState) {
     let source = match read {
         Some(r) if r.is_finite() => StampSource::Engine(r),
         _ => StampSource::Local(arrival.local),
     };
+    let fresh_state = |t: f64| StampState { t, source, intervals: [0.0; INTERVALS_KEPT] };
     let Some(p) = prev else {
         let t = match source {
             StampSource::Engine(v) | StampSource::Local(v) => v,
         };
-        return (Stamp { t, gap: false }, StampState { t, source });
+        return (Stamp { t, gap: false }, fresh_state(t));
     };
     let step = STATS_STEP as f64;
-    let (t, gap) = match (p.source, source) {
+    match (p.source, source) {
         (StampSource::Engine(a), StampSource::Engine(b)) | (StampSource::Local(a), StampSource::Local(b)) if b > a && (b - a).is_finite() => {
             let dt = b - a;
-            let missed = matches!((p.source, arrival.preread), (StampSource::Engine(a), Some(pre)) if (pre - a).abs() > 1e-3);
-            (p.t + dt, arrival.fresh || missed || dt > 1.5 * step + GAP_SLACK)
+            // The engine took a message between the one before and this one (1 ms of slack for
+            // the rounding of the stamps). A `preread` outside that span (none, the zero time, a
+            // stamp that does not chain) says nothing.
+            let missed = matches!((p.source, arrival.preread), (StampSource::Engine(a), Some(pre)) if pre > a + 1e-3 && pre < b - 1e-3);
+            let late = dt > 1.5 * p.typical().unwrap_or(SLOWEST_STREAM) + GAP_SLACK;
+            let t = p.t + dt;
+            (Stamp { t, gap: arrival.fresh || missed || late }, StampState { t, source, ..p.with_interval(dt) })
         }
-        _ => (p.t + step, true),
-    };
-    (Stamp { t, gap }, StampState { t, source })
+        // A change of clock: the intervals kept say nothing about the new one.
+        (StampSource::Engine(_), StampSource::Local(_)) | (StampSource::Local(_), StampSource::Engine(_)) => {
+            let t = p.t + step;
+            (Stamp { t, gap: true }, fresh_state(t))
+        }
+        // The clock went back (or stood still).
+        _ => {
+            let t = p.t + step;
+            (Stamp { t, gap: true }, StampState { t, source, ..*p })
+        }
+    }
 }
+
+/// The typical interval of a container whose first interval is not known yet, in seconds: the
+/// slowest stats stream of a known engine (Podman's compat API streams every 5 s).
+pub const SLOWEST_STREAM: f64 = 5.0;
 
 /// Slack on top of 1.5 stats intervals before a sample counts as late (a gap).
 pub const GAP_SLACK: f64 = 0.25;
@@ -2107,14 +2159,51 @@ mod tests {
         assert_eq!(steady.iter().map(|s| s.t).collect::<Vec<_>>(), [100.0, 101.0, 102.02]);
         let missed = run(&[eng(100.0, None, true), eng(102.0, Some(101.0), false)]);
         assert!(missed[1].gap, "the message of 101 s never came");
-        let late = run(&[eng(100.0, None, true), eng(101.9, Some(100.0), false)]);
-        assert!(late[1].gap, "1.9 s after the one before");
+        let late = run(&[eng(100.0, None, true), eng(101.0, Some(100.0), false), eng(102.0, Some(101.0), false), eng(103.9, Some(102.0), false)]);
+        assert_eq!(late.iter().map(|s| s.gap).collect::<Vec<_>>(), [false, false, false, true], "1.9 s after the one before, in a stream of 1 s");
         let restarted = run(&[eng(100.0, None, true), eng(101.0, None, true)]);
         assert!(restarted[1].gap, "a new stream");
         let back = run(&[eng(100.0, None, true), eng(50.0, Some(100.0), false), eng(51.0, Some(50.0), false)]);
         assert_eq!(back.iter().map(|s| (s.t, s.gap)).collect::<Vec<_>>(), [(100.0, false), (101.0, true), (102.0, false)], "one step on, after a gap");
         let switched = run(&[eng(100.0, None, true), (None, Arrival { preread: None, fresh: false, local: 7.0 }), (None, Arrival { preread: None, fresh: false, local: 8.0 })]);
         assert_eq!(switched.iter().map(|s| (s.t, s.gap)).collect::<Vec<_>>(), [(100.0, false), (101.0, true), (102.0, false)], "the local clock, without engine stamps");
+    }
+
+    /// Rule 64 for engines that do not stream like a local Docker: Podman sends a message every
+    /// 5 s, Docker under load every 1 s plus the time it takes to collect all containers, and
+    /// some engines send a `preread` that does not chain (none, the zero time, another clock).
+    /// None of them is a gap at every sample (a graph of dots); a real hole still is.
+    #[test]
+    fn slow_or_unchained_streams_are_one_line() {
+        let run = |msgs: &[(f64, Option<f64>)]| {
+            let mut st: Option<StampState> = None;
+            msgs.iter()
+                .enumerate()
+                .map(|(k, (r, pre))| {
+                    let (s, next) = stats_stamp(st.as_ref(), Some(*r), Arrival { preread: *pre, fresh: k == 0, local: 0.0 });
+                    st = Some(next);
+                    s.gap
+                })
+                .collect::<Vec<_>>()
+        };
+        // Podman: every 5 s, `preread` the `read` before; a 30 s hole.
+        let mut podman: Vec<(f64, Option<f64>)> = (0..8).map(|k| (5.0 * k as f64, (k > 0).then(|| 5.0 * (k - 1) as f64))).collect();
+        podman.push((65.0, Some(35.0)));
+        podman.push((70.0, Some(65.0)));
+        assert_eq!(run(&podman), [false, false, false, false, false, false, false, false, true, false]);
+        // Docker with 80 containers: 1.9 s between two messages of one container, with jitter.
+        let busy: Vec<(f64, Option<f64>)> = (0..30).map(|k| (1.9 * k as f64 + 0.2 * ((k * 7) % 3) as f64, None)).collect();
+        assert_eq!(run(&busy).iter().filter(|g| **g).count(), 0, "a busy engine's steady stream");
+        // An engine whose `preread` is always the zero time (parsed as none), or never the `read`
+        // before (another clock, rounding): no gap from it.
+        let unchained: Vec<(f64, Option<f64>)> = (0..10).map(|k| (k as f64, Some(k as f64 - 1.0 - 0.37))).collect();
+        assert_eq!(run(&unchained).iter().filter(|g| **g).count(), 0);
+        let equal: Vec<(f64, Option<f64>)> = (0..10).map(|k| (k as f64, Some(k as f64))).collect();
+        assert_eq!(run(&equal).iter().filter(|g| **g).count(), 0, "preread = read");
+        // The speed of a stream changes (1 s to 5 s): a few gaps while it changes, then one line.
+        let change: Vec<(f64, Option<f64>)> = (0..10).map(|k| (k as f64, None)).chain((1..12).map(|k| (9.0 + 5.0 * k as f64, None))).collect();
+        let gaps = run(&change);
+        assert!(gaps[..13].iter().filter(|g| **g).count() <= 3 && !gaps[13..].iter().any(|g| *g), "{gaps:?}");
     }
 
     /// Rules 63, 64 and the graph rules together: a container's CPU graph, fed message by message,
@@ -2167,27 +2256,48 @@ mod tests {
         #![proptest_config(crate::metrics::props::config(256))]
 
         /// Rule 64 for any stream: the axis rises strictly; a sample is after a gap exactly when it
-        /// is the first of a new stream, a message before it was missed, it came more than 1.5
-        /// steps + 0.25 s after the one before, or the engine's clock went back (worked out here
-        /// from the stamps, the oracle); and a gap never moves a sample by more than one step.
+        /// is the first of a new stream, the engine took a message between it and the one before
+        /// (its `preread` strictly between their `read`s), it came more than 1.5 typical intervals
+        /// + 0.25 s after the one before (the median of the last five forward intervals, at least
+        /// 1 s; 5 s before the first), or the engine's clock went back (worked out here from the
+        /// stamps, the oracle); a `preread` that is missing or does not chain is never a gap by
+        /// itself; and a gap never moves a sample by more than one step.
         #[test]
-        fn stats_stamps_follow_the_engines_clock(steps in proptest::collection::vec((-3.0..4.0f64, proptest::bool::weighted(0.1), proptest::bool::weighted(0.1)), 1..60)) {
+        fn stats_stamps_follow_the_engines_clock(
+            steps in proptest::collection::vec((-3.0..4.0f64, proptest::bool::weighted(0.1), 0u8..8), 1..60),
+            scale in proptest::sample::select(vec![1.0f64, 1.9, 5.0]),
+        ) {
             let mut st: Option<StampState> = None;
             let mut read = 1_800_000_000.0;
             let mut last: Option<(f64, f64)> = None; // (engine read, axis t)
-            for (dt, fresh, skip) in steps {
+            let mut forward: Vec<f64> = Vec::new();
+            for (dt, fresh, how) in steps {
+                let dt = dt * scale;
                 let prev_read = read;
                 read += dt;
-                // A skipped message: the engine took one in between that never came.
-                let pre = if skip { prev_read + dt / 2.0 } else { prev_read };
-                let (s, next) = stats_stamp(st.as_ref(), Some(read), Arrival { preread: Some(pre), fresh, local: 0.0 });
+                let pre = match how {
+                    // A skipped message: the engine took one in between that never came.
+                    0 => Some(prev_read + dt / 2.0),
+                    // No `preread`, or one that does not chain.
+                    1 => None,
+                    2 => Some(prev_read - 0.37),
+                    _ => Some(prev_read),
+                };
+                let (s, next) = stats_stamp(st.as_ref(), Some(read), Arrival { preread: pre, fresh, local: 0.0 });
                 if let Some((r0, t0)) = last {
                     proptest::prop_assert!(s.t > t0, "the axis goes on: {} after {}", s.t, t0);
                     let d = read - r0;
-                    let want_gap = fresh || d <= 0.0 || (pre - r0).abs() > 1e-3 || d > 1.5 + GAP_SLACK;
-                    proptest::prop_assert_eq!(s.gap, want_gap, "step {} pre {} fresh {}", d, pre - r0, fresh);
+                    let typical = {
+                        let mut v: Vec<f64> = forward.iter().rev().take(5).copied().collect();
+                        v.sort_by(f64::total_cmp);
+                        v.get(v.len() / 2).map_or(5.0, |m| m.max(1.0))
+                    };
+                    let between = pre.is_some_and(|p| p > r0 + 1e-3 && p < read - 1e-3);
+                    let want_gap = fresh || d <= 0.0 || between || d > 1.5 * typical + GAP_SLACK;
+                    proptest::prop_assert_eq!(s.gap, want_gap, "step {} pre {:?} fresh {} typical {}", d, pre.map(|p| p - r0), fresh, typical);
                     if d > 0.0 {
                         proptest::prop_assert!((s.t - t0 - d).abs() < 1e-6, "x follows the engine's time");
+                        forward.push(d);
                     } else {
                         proptest::prop_assert_eq!(s.t - t0, STATS_STEP as f64, "back: one step on");
                     }
