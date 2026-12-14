@@ -1146,6 +1146,9 @@ mod tests {
         assert_eq!((e.cpu_time.value(), e.cpu_time.complete()), (Some(530.0), true));
         assert_eq!(e.running, 1);
         assert!((e.io_bytes.value().unwrap() - 400.0).abs() < 1e-6);
+        // The peak memory is the largest reading seen, exact: never "≥" because several processes
+        // or samples had memory (the GPU's lower bound of rule 47 is not a peak's).
+        assert_eq!((e.peak_memory.value(), e.peak_memory.partial(), e.peak_memory.text(|b| format!("{b} B"))), (Some(10.0), false, "10 B".to_string()));
         // A process of another account TMOP cannot read: the app's figures are lower bounds.
         h.update(&[row(11, "A.exe", 2, 90), ProcessRow { pid: 12, name: "a.exe".into(), create_time: 3, ..Default::default() }], 1.0);
         let e = &h.apps["a.exe"];

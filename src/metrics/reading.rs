@@ -105,15 +105,20 @@
 //!     figure of the members with a reading: their sum ([`Total::sum`]). When some member has no
 //!     reading it is a lower bound and marked so ([`LOWER_BOUND_MARK`]: "≥ 1.2 GB"); when no
 //!     member has one it is no reading. GPU use is not a sum: a process's figure is the share of
-//!     its busiest engine on its busiest GPU (Windows and Linux alike, as Task Manager counts
-//!     it); two members on one engine add up, two on different engines (3D and video decode) do
-//!     not, and a member's figure does not say which engine it is. So the group's figure is the
-//!     busiest member's ([`Total::max`]), which the group certainly uses, and when more than one
-//!     member used the GPU (above 0) it is a lower bound, marked as such (their sum, capped at
-//!     100 %, could overstate it). Every surface takes it this way: group rows, apps on the
-//!     Summary and "What is my PC doing?". A figure never exceeds what its known members give,
-//!     and it is unmarked only when it is exact. Checked below, in [`crate::metrics::common`] and
-//!     in [`crate::ui`] (processes, health).
+//!     its busiest engine type on its busiest GPU (Windows and Linux alike; Task Manager also
+//!     takes the busiest engine across all GPUs, but does not add up engines of one type on a
+//!     GPU as TMOP does); two members on one engine add up, two on different engines (3D and
+//!     video decode) do not, and a member's figure does not say which engine it is. So the
+//!     group's figure is the busiest member's ([`Total::busiest`]), which the group certainly
+//!     uses (their sum, capped at 100 %, could overstate it). It is a lower bound, marked as
+//!     such, when the other members together used [`BUSIEST_SLACK`] (0.05 points) or more: less
+//!     cannot change the figure as the finest column shows it (0.1 %), and a Chromium-style app
+//!     whose GPU process does the work stays unmarked when the others show only traces. Every
+//!     surface takes it this way: group rows, apps on the Summary and "What is my PC doing?". A
+//!     peak ([`Total::max`]: App history's peak memory) is exact and never marked for having
+//!     several members or samples. A figure never exceeds what its known members give, and it is
+//!     unmarked only when it is exact to within the step shown. Checked below, in
+//!     [`crate::metrics::common`] and in [`crate::ui`] (processes, health, App history).
 //! 48. Sorting by a figure puts no reading after every value, whichever the direction (a list
 //!     sorted to find the smallest does not open on a screen of dashes); a group sorts by what
 //!     its row shows (a lower bound by its known part). The order is total, and equal figures
@@ -284,6 +289,12 @@ impl<T: Value> Reading<T> {
 /// figure of the others, a lower bound (rule 47).
 pub const LOWER_BOUND_MARK: &str = "\u{2265} ";
 
+/// How much the members other than the busiest must have used together before a busiest-member
+/// figure ([`Total::busiest`]: GPU use, in percentage points) is a lower bound: half the 0.1 %
+/// step of the finest GPU column. Less cannot change the figure as shown, so a group whose one GPU
+/// process does the work (a browser, a Chromium app) shows a plain figure (rule 47).
+pub const BUSIEST_SLACK: f64 = 0.05;
+
 /// A figure of several processes (a group, a user, an app), some of which may have no reading
 /// (rule 47): the sum (or maximum) of the members with one, whether any has one, and whether any
 /// has none. Copy and allocation free, so a table of hundreds of rows can build one per row.
@@ -293,17 +304,17 @@ pub struct Total {
     value: f64,
     known: bool,
     missing: bool,
-    /// Busiest-member figure ([`Total::max`]) of more than one member that used something: the
-    /// true figure may be higher, so it is a lower bound as well.
-    bound: bool,
+    /// [`Total::busiest`]: what the members other than the busiest used, added up. When it could
+    /// change the figure shown ([`BUSIEST_SLACK`] or more) the figure is a lower bound as well.
+    spare: f64,
 }
 
 impl Total {
     /// One member's figure: `None` or a value that is not finite is a member without a reading.
     pub fn of(v: Option<f64>) -> Self {
         match v.filter(|v| v.is_finite()) {
-            Some(value) => Self { value, known: true, missing: false, bound: false },
-            None => Self { value: 0.0, known: false, missing: true, bound: false },
+            Some(value) => Self { value, known: true, missing: false, spare: 0.0 },
+            None => Self { value: 0.0, known: false, missing: true, spare: 0.0 },
         }
     }
 
@@ -326,12 +337,11 @@ impl Total {
     /// Both together, added up.
     #[must_use]
     pub fn sum(self, o: Self) -> Self {
-        Self { value: self.value + o.value, known: self.known || o.known, missing: self.missing || o.missing, bound: self.bound || o.bound }
+        Self { value: self.value + o.value, known: self.known || o.known, missing: self.missing || o.missing, spare: self.spare + o.spare }
     }
 
-    /// Both together, the larger figure (GPU use: the busiest member's, rule 47). When both used
-    /// something (above 0) the larger is a lower bound: they may add up (on one engine) or not
-    /// (on two), which their figures do not say.
+    /// Both together, the larger figure, exact: a peak (the largest reading seen), never marked
+    /// for having several members.
     #[must_use]
     pub fn max(self, o: Self) -> Self {
         let value = match (self.known, o.known) {
@@ -339,8 +349,22 @@ impl Total {
             (true, false) => self.value,
             _ => o.value,
         };
-        let both = self.known && o.known && self.value > 0.0 && o.value > 0.0;
-        Self { value, known: self.known || o.known, missing: self.missing || o.missing, bound: self.bound || o.bound || both }
+        Self { value, known: self.known || o.known, missing: self.missing || o.missing, spare: 0.0 }
+    }
+
+    /// Both together, the busiest member's figure (GPU use, rule 47). Two members' figures may add
+    /// up (on one engine) or not (on two), which the figures do not say, so what the others used
+    /// is kept: when it could raise the figure by [`BUSIEST_SLACK`] or more (within 100 %), the
+    /// figure is a lower bound.
+    #[must_use]
+    pub fn busiest(self, o: Self) -> Self {
+        let smaller = if self.known && o.known { self.value.min(o.value).max(0.0) } else { 0.0 };
+        Self { spare: self.spare + o.spare + smaller, ..self.max(o) }
+    }
+
+    /// The busiest member's figure could be higher by at least [`BUSIEST_SLACK`].
+    fn bound(self) -> bool {
+        (self.value + self.spare).min(100.0) - self.value >= BUSIEST_SLACK
     }
 
     /// The figure of the members with a reading; `None` when none has one.
@@ -349,9 +373,9 @@ impl Total {
     }
 
     /// The value is a lower bound: some members have no reading, or it is the busiest of
-    /// several members that used something ([`Total::max`]).
+    /// members whose others used enough to raise it ([`Total::busiest`]).
     pub fn partial(self) -> bool {
-        self.known && (self.missing || self.bound)
+        self.known && (self.missing || self.bound())
     }
 
     /// Every member has a reading (or there are none).
@@ -370,7 +394,7 @@ impl Total {
     pub fn words(self, fmt: impl FnOnce(f64) -> String) -> String {
         match self.value() {
             None => NONE_TEXT.to_string(),
-            Some(v) if self.missing || self.bound => format!("at least {}", fmt(v)),
+            Some(v) if self.missing || self.bound() => format!("at least {}", fmt(v)),
             Some(v) => fmt(v),
         }
     }
@@ -379,7 +403,7 @@ impl Total {
     pub fn plain(self, fmt: impl FnOnce(f64) -> String) -> String {
         match self.value() {
             None => NONE_PLAIN.to_string(),
-            Some(v) if self.missing || self.bound => format!(">={}", fmt(v)),
+            Some(v) if self.missing || self.bound() => format!(">={}", fmt(v)),
             Some(v) => fmt(v),
         }
     }
@@ -409,7 +433,7 @@ impl Total {
     fn with(self, none: &str, fmt: impl FnOnce(f64) -> String) -> String {
         match self.value() {
             None => none.to_string(),
-            Some(v) if self.missing || self.bound => format!("{LOWER_BOUND_MARK}{}", fmt(v)),
+            Some(v) if self.missing || self.bound() => format!("{LOWER_BOUND_MARK}{}", fmt(v)),
             Some(v) => fmt(v),
         }
     }
@@ -588,10 +612,14 @@ mod props {
             let missing = members.len() - known.len();
             let sum: Total = members.iter().map(|m| Total::of(*m)).sum();
             let max = members.iter().map(|m| Total::of(*m)).fold(Total::default(), Total::max);
+            let busiest = members.iter().map(|m| Total::of(*m)).fold(Total::default(), Total::busiest);
             let fmt = |v: f64| format!("{v:.1} B");
-            // The busiest of several members that used something is a lower bound too.
-            let users = known.iter().filter(|v| **v > 0.0).count();
-            for (t, want, bound) in [(sum, known.iter().sum::<f64>(), false), (max, known.iter().copied().fold(0.0, f64::max), users > 1)] {
+            // The busiest member is a lower bound too when the others could raise it by
+            // BUSIEST_SLACK or more (within 100); a peak (`max`) never is.
+            let top = known.iter().copied().fold(0.0, f64::max);
+            let others = known.iter().sum::<f64>() - top;
+            let raised = (top + others).min(100.0) - top >= BUSIEST_SLACK;
+            for (t, want, bound) in [(sum, known.iter().sum::<f64>(), false), (max, top, false), (busiest, top, raised)] {
                 match (known.is_empty(), missing > 0 || bound) {
                     (true, _) => {
                         prop_assert_eq!(t.value(), None);

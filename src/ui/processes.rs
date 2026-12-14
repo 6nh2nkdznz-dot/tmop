@@ -193,7 +193,7 @@ impl Agg {
 
     /// Both together: the sums, and the busiest member's GPU use.
     fn add(self, b: Self) -> Self {
-        Self { cpu: self.cpu.sum(b.cpu), mem: self.mem.sum(b.mem), read: self.read.sum(b.read), write: self.write.sum(b.write), net: self.net.sum(b.net), gpu: self.gpu.max(b.gpu), power: self.power.sum(b.power) }
+        Self { cpu: self.cpu.sum(b.cpu), mem: self.mem.sum(b.mem), read: self.read.sum(b.read), write: self.write.sum(b.write), net: self.net.sum(b.net), gpu: self.gpu.busiest(b.gpu), power: self.power.sum(b.power) }
     }
 
     /// Read plus write.
@@ -3663,10 +3663,11 @@ mod props {
         }
 
         /// Rule 47 for GPU use: a group row (Processes) and an app (Summary, "What is my PC
-        /// doing?") give the same figure: the busiest member's, a lower bound when more than one
-        /// member used the GPU or one has no reading.
+        /// doing?") give the same figure: the busiest member's, a lower bound when one has no
+        /// reading or the others together used enough to raise it (`BUSIEST_SLACK`), never for
+        /// traces (a Chromium app's renderers beside its GPU process).
         #[test]
-        fn a_group_gpu_figure_is_the_same_everywhere(gpus in proptest::collection::vec(prop_oneof![1 => Just(None), 2 => Just(Some(0.0f32)), 3 => (0.0..100.0f32).prop_map(Some)], 1..8)) {
+        fn a_group_gpu_figure_is_the_same_everywhere(gpus in proptest::collection::vec(prop_oneof![1 => Just(None), 2 => Just(Some(0.0f32)), 2 => (0.0..0.02f32).prop_map(Some), 3 => (0.0..100.0f32).prop_map(Some)], 1..8)) {
             let rows: Vec<ProcessRow> = gpus.iter().enumerate().map(|(i, g)| ProcessRow { pid: 100 + i as u32, parent_pid: if i == 0 { 1 } else { 100 }, name: "app.exe".into(), gpu_pct: *g, cpu_pct: Some(1.0), ..Default::default() }).collect();
             let row = rows.iter().map(Agg::own).fold(Agg::default(), Agg::add).gpu;
             let groups = crate::ui::health::app_groups(&rows, true);
@@ -3675,10 +3676,12 @@ mod props {
             prop_assert_eq!(row.value(), app.value());
             prop_assert_eq!(row.partial(), app.partial());
             let known: Vec<f32> = gpus.iter().flatten().copied().collect();
-            let users = known.iter().filter(|g| **g > 0.0).count();
+            let top = known.iter().map(|g| *g as f64).fold(0.0, f64::max);
+            let others = known.iter().map(|g| *g as f64).sum::<f64>() - top;
+            let raised = (top + others).min(100.0) - top >= crate::metrics::reading::BUSIEST_SLACK;
             if let Some(v) = row.value() {
                 prop_assert_eq!(v as f32, known.iter().copied().fold(0.0, f32::max), "the busiest member's");
-                prop_assert_eq!(row.partial(), users > 1 || known.len() < gpus.len());
+                prop_assert_eq!(row.partial(), raised || known.len() < gpus.len());
             }
         }
 

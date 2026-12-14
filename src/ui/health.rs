@@ -183,7 +183,7 @@ pub fn app_groups(rows: &[ProcessRow], show_self: bool) -> Vec<AppGroup> {
         e.cpu = e.cpu.sum(Total::of_reading(r.cpu()));
         e.memory = e.memory.sum(Total::of_reading(r.memory()));
         e.io_bps = e.io_bps.sum(Total::of_reading(r.disk()));
-        e.gpu = e.gpu.max(Total::of_reading(r.gpu()));
+        e.gpu = e.gpu.busiest(Total::of_reading(r.gpu()));
         e.has_window |= r.has_window;
         if e.icon.is_none() && r.path.is_some() {
             e.icon = Some(i);
