@@ -296,14 +296,15 @@ pub fn disk_firmware(raw: &str) -> String {
 pub type EngineUse = (u32, String, String, f64);
 
 /// System GPU % = busiest (adapter, engine type) summed over processes; per-process GPU % = that
-/// process's busiest engine type. The engines listed are the busiest adapter's. No engine
+/// process's busiest engine type on its busiest GPU (Linux counts it so too: a process busy on
+/// two GPUs is not their sum, #243 rule 47). The engines listed are the busiest adapter's. No engine
 /// reading at all is no utilisation (`None`), never 0 (#243, rule 42).
 pub fn fold_gpu(items: impl IntoIterator<Item = EngineUse>) -> (GpuSample, HashMap<u32, f32>) {
     let mut by_engine: HashMap<(String, String), f64> = HashMap::new();
-    let mut by_pid: HashMap<u32, HashMap<String, f64>> = HashMap::new();
+    let mut by_pid: HashMap<u32, HashMap<(String, String), f64>> = HashMap::new();
     for (pid, adapter, eng, v) in items {
-        *by_engine.entry((adapter, eng.clone())).or_default() += v;
-        *by_pid.entry(pid).or_default().entry(eng).or_default() += v;
+        *by_engine.entry((adapter.clone(), eng.clone())).or_default() += v;
+        *by_pid.entry(pid).or_default().entry((adapter, eng)).or_default() += v;
     }
     let mut gpu = GpuSample::default();
     let busiest = by_engine.iter().max_by(|a, b| a.1.total_cmp(b.1)).map(|((l, _), _)| l.clone());
@@ -770,6 +771,15 @@ mod tests {
         assert_eq!((procs[0].dedicated, procs[0].shared), (Some(5), Some(2)));
         assert_eq!(procs[1].dedicated, None, "no memory row is unknown, not zero");
         assert!(fold_adapters(&known, &uses, &mem, false).1.is_empty());
+    }
+
+    /// A process's GPU use is its busiest engine on its busiest GPU, as on Linux: the same engine
+    /// type on two GPUs is not added up (#243, rule 47); two instances of one engine are.
+    #[test]
+    fn a_process_counts_its_busiest_engine_on_one_gpu() {
+        let e = |p: u32, a: &str, n: &str, v: f64| (p, a.to_string(), n.to_string(), v);
+        let (_, per) = fold_gpu([e(1, "igpu", "3D", 30.0), e(1, "dgpu", "3D", 45.0), e(2, "dgpu", "3D", 20.0), e(2, "dgpu", "3D", 15.0), e(2, "dgpu", "VideoDecode", 30.0)]);
+        assert_eq!((per[&1], per[&2]), (45.0, 35.0));
     }
 
     #[test]

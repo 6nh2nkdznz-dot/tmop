@@ -168,7 +168,7 @@ struct Agg {
     write: Total,
     /// Network send + receive.
     net: Total,
-    /// GPU use (%): the busiest member's, as one engine's share is not added to another's.
+    /// GPU use (%): the busiest member's, a lower bound when several used the GPU (rule 47).
     gpu: Total,
     /// Estimated watts (#226).
     power: Total,
@@ -3637,6 +3637,26 @@ mod props {
             for w in a[..known].windows(2) {
                 let (x, y) = (key(w[0]), key(w[1]));
                 prop_assert!(if desc { x >= y } else { x <= y }, "{} then {}", x, y);
+            }
+        }
+
+        /// Rule 47 for GPU use: a group row (Processes) and an app (Summary, "What is my PC
+        /// doing?") give the same figure: the busiest member's, a lower bound when more than one
+        /// member used the GPU or one has no reading.
+        #[test]
+        fn a_group_gpu_figure_is_the_same_everywhere(gpus in proptest::collection::vec(prop_oneof![1 => Just(None), 2 => Just(Some(0.0f32)), 3 => (0.0..100.0f32).prop_map(Some)], 1..8)) {
+            let rows: Vec<ProcessRow> = gpus.iter().enumerate().map(|(i, g)| ProcessRow { pid: 100 + i as u32, parent_pid: if i == 0 { 1 } else { 100 }, name: "app.exe".into(), gpu_pct: *g, cpu_pct: Some(1.0), ..Default::default() }).collect();
+            let row = rows.iter().map(Agg::own).fold(Agg::default(), Agg::add).gpu;
+            let groups = crate::ui::health::app_groups(&rows, true);
+            prop_assert_eq!(groups.len(), 1);
+            let app = groups[0].gpu;
+            prop_assert_eq!(row.value(), app.value());
+            prop_assert_eq!(row.partial(), app.partial());
+            let known: Vec<f32> = gpus.iter().flatten().copied().collect();
+            let users = known.iter().filter(|g| **g > 0.0).count();
+            if let Some(v) = row.value() {
+                prop_assert_eq!(v as f32, known.iter().copied().fold(0.0, f32::max), "the busiest member's");
+                prop_assert_eq!(row.partial(), users > 1 || known.len() < gpus.len());
             }
         }
 
