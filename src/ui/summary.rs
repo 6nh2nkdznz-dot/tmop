@@ -34,10 +34,6 @@ pub struct SummaryState {
     pub explain: bool,
     /// "This is expected": the hero stays neutral until then.
     pub dismissed_until: Option<Instant>,
-    /// When the verdict became Critical.
-    pub since: Option<Instant>,
-    /// Level of CPU, memory, disk and GPU, and since when it has been that.
-    levels: [(Level, Option<Instant>); 4],
     /// App groups averaged over a few samples, in a calm order.
     /// Shared with the Performance page's top CPU consumers.
     pub(super) steady: health::Steady,
@@ -113,7 +109,8 @@ impl App {
         self.go(go, fd, now);
     }
 
-    /// The verdict, with the bookkeeping of how long each level has lasted.
+    /// The verdict. How long each level has lasted is [`FrameData::lasting`], timed by sample
+    /// stamps (rule 52), not by the frame clock.
     fn verdict(&mut self, fd: &FrameData<'_>, busiest: Option<(String, Total)>, now: Instant) -> Verdict {
         let s = fd.snap;
         let levels = [
@@ -124,17 +121,7 @@ impl App {
             s.gpu.utilization().value().map_or(Level::Good, |g| level_of(g, GPU_LEVELS)),
         ];
         let st = &mut self.summary;
-        for (slot, level) in st.levels.iter_mut().zip(levels) {
-            if slot.0 != level || slot.1.is_none() {
-                *slot = (level, Some(now));
-            }
-        }
-        let health = health::health_with(s, busiest, st.since, fd.lasting);
-        if health.level == Level::Critical {
-            st.since.get_or_insert(now);
-        } else {
-            st.since = None;
-        }
+        let health = health::health_with(s, busiest, fd.lasting);
         if st.dismissed_until.is_some_and(|t| now >= t) {
             st.dismissed_until = None;
         }
@@ -848,9 +835,9 @@ impl App {
                 // Nothing read this sample is not "Normal" (#243, rule 41).
                 Level::Good if value == crate::metrics::reading::NONE_TEXT => (crate::metrics::reading::NONE_CAPTION.to_string(), pal.text_faint, false),
                 Level::Good => ("Normal".to_string(), pal.text_faint, false),
-                Level::Elevated => (format!("Elevated \u{b7} {}", age(self.summary.levels[*li].1)), st.warn, false),
+                Level::Elevated => (format!("Elevated \u{b7} {}", age(fd.lasting.at_level[*li])), st.warn, false),
                 Level::Critical if !free_text.is_empty() => (format!("Critical \u{b7} {free_text}"), st.danger_text, true),
-                Level::Critical => (format!("Critical \u{b7} {}", age(self.summary.levels[*li].1)), st.danger_text, true),
+                Level::Critical => (format!("Critical \u{b7} {}", age(fd.lasting.at_level[*li])), st.danger_text, true),
             };
             let ly = r.bottom() - 18.0 - 7.0;
             let mut lx = r.left() + 18.0;
@@ -991,9 +978,9 @@ fn split_unit(s: &str) -> (String, String) {
     }
 }
 
-/// "24 s" or "6 min" since `t`.
-fn age(t: Option<Instant>) -> String {
-    let s = t.map_or(0, |t| t.elapsed().as_secs());
+/// "24 s" or "6 min" for a level that has held for `held` (rule 52).
+fn age(held: Duration) -> String {
+    let s = held.as_secs();
     if s < 60 {
         format!("{s} s")
     } else {

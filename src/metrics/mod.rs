@@ -1374,7 +1374,11 @@ impl Sampler {
                     let since_last = |last: Option<Instant>| last.map_or(Duration::MAX, |t| t.elapsed());
                     while !stop.load(Ordering::Relaxed) {
                         let ms = interval_ms.load(Ordering::Relaxed);
-                        let due = (ms > 0 && since_last(last) >= Duration::from_millis(ms)) || refresh_now.swap(false, Ordering::Relaxed);
+                        // Taken every time, not only when the interval did not already make a sample due: a
+                        // `||` that stopped at "due" left the start-up request pending, and a second sample
+                        // came about 12 ms after the first, a rate over a span too short to measure (#253).
+                        let refresh = refresh_now.swap(false, Ordering::Relaxed);
+                        let due = refresh || (ms > 0 && since_last(last) >= Duration::from_millis(ms));
                         if !due {
                             // Until the next sample is due, or a refresh, a new interval or the end.
                             let ready = || stop.load(Ordering::Relaxed) || refresh_now.load(Ordering::Relaxed) || interval_ms.load(Ordering::Relaxed) != ms;
@@ -1465,7 +1469,7 @@ mod tests {
 
     /// Each sample carries when it was taken on the rates' clock (#250), the clock the sampler
     /// schedules by: it moves on with every sample, and samples due at a 50 ms interval are that
-    /// far apart on it (one of the first may be a refresh, which comes at once).
+    /// far apart on it.
     #[test]
     fn samples_carry_their_time_on_the_rates_clock() {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1479,6 +1483,49 @@ mod tests {
         assert!(ts.windows(2).all(|w| w[1] > w[0]), "{ts:?}");
         assert!(ts[4] - ts[0] >= 3.0 * 0.05 - 1e-6, "{ts:?}");
     }
+
+    /// A source that notes when each sample is taken (real time, the clock the sampler schedules
+    /// by) and reads the sample clock as a fixed 1 s per sample.
+    struct Timed {
+        taken: std::sync::Arc<Mutex<Vec<Instant>>>,
+        seq: u64,
+    }
+
+    impl Source for Timed {
+        fn now(&mut self) -> Duration {
+            Duration::from_secs(self.seq)
+        }
+        fn collect(&mut self) -> (Snapshot, Vec<ProcessRow>) {
+            self.taken.lock().expect("lock").push(Instant::now());
+            self.seq += 1;
+            (Snapshot { seq: self.seq, ..Snapshot::default() }, Vec::new())
+        }
+    }
+
+    /// Start-up (#253): the first sample comes at once, the second one interval after it. The
+    /// sampler used to take a second one a few ms after the first, because the start-up refresh
+    /// request was still pending after a timed sample (the `||` skipped taking it): two samples
+    /// ~12 ms apart, the second a gap-free stamp far from the history's step.
+    #[test]
+    fn the_second_sample_comes_one_interval_after_the_first() {
+        let taken = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let source = Timed { taken: taken.clone(), seq: 0 };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let interval = Duration::from_millis(800);
+        let s = Sampler::start_with(Some(interval), 8, move || source, move |snap, _| {
+            let _ = tx.lock().map(|t| t.send(snap.seq));
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(1), "the first sample");
+        assert!(rx.recv_timeout(Duration::from_millis(400)).is_err(), "no sample right after the first");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(2), "the second one, when it is due");
+        let hist = s.shared.lock().expect("lock").history.clone();
+        drop(s);
+        let taken = taken.lock().expect("lock").clone();
+        assert!(taken[1] - taken[0] >= interval - Duration::from_millis(20), "{:?} between the first two samples", taken[1] - taken[0]);
+        assert_eq!(hist.times.len(), 2, "two samples in the history");
+    }
+
 
     /// Dropping the sampler ends its thread, also while it sleeps: the thread owns the callback,
     /// so the callback's channel disconnects once the thread is gone.

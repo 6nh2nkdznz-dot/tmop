@@ -94,7 +94,7 @@ test time on a laptop, the whole job under 15 minutes). It never gates a pull re
 be started by hand (Actions, Nightly properties, Run workflow) with a seed and a number of cases.
 
 - **Which tests.** `scripts/property-tests.sh` runs every test whose path contains `props::` (the
-  `props` modules: `metrics::props`, `metrics::reading::props`, `ui::graph_map::props`) plus the
+  `props` modules: `metrics::props`, `metrics::reading::props`, `ui::graph_map::props`, `ui::health::props`) plus the
   four property tests that sit in the `tests` module of `alerts.rs`, `pro/recorder.rs` and
   `ui/mod.rs` (listed by name in the script). Put a new property test in a module named `props`
   and it is picked up; the script warns when a file with a `proptest!` block is not known to it.
@@ -224,8 +224,18 @@ spellings it replaced ("N/A" anywhere in a literal, "no sensor", "not reported",
 reason. Rule 51: the placeholder before the first sample (sample 0) carries no readings: memory in
 use, the up time and the process and thread counts are `None` there (and after a failed read),
 so no page shows "RAM 0%", "0 B" or "0 processes" (`the_placeholder_carries_no_readings`;
-how the pages draw it is not tested, only looked at in renders). They are checked with generated inputs in `reading.rs`,
-`src/metrics/props.rs`, `src/ui/mod.rs`, `src/ui/health.rs`, `src/ui/processes.rs`,
+how the pages draw it is not tested, only looked at in renders).
+Rule 52 (#253): how long a level has lasted ("This has lasted 3 min", "Elevated · 3 min") is
+timed by the stamps of the samples (`Stretch`, `Pressure` in `src/ui/health.rs`), never by the frame
+clock: a stretch starts at the first sample with its level, ends at a sample after a gap (the
+history's rule, so a sleep, a pause longer than a late sample, a stalled sampler) and at more than
+`MAX_MISSING` samples in a row without a reading (fewer change nothing: a missing reading is neither
+busy nor calm), and its length is the time from its first sample to the newest one with a reading,
+so it never exceeds the time since its first sample and never goes down while it continues. A
+changed refresh interval and the slow samples of low-power mode are no gap. The sampler's start-up
+takes one sample, then the next one interval later (`the_second_sample_comes_one_interval_after_the_first`).
+They are checked with generated inputs in `reading.rs`,
+`src/metrics/props.rs`, `src/ui/mod.rs`, `src/ui/health.rs`, `src/ui/health/props.rs`, `src/ui/processes.rs`,
 `src/pro/recorder.rs`, `src/pro/power/parse.rs`, `src/alerts.rs` and `src/dump.rs`.
 
 `TMOP --dump` is written by a pure function of one sample (`src/dump.rs`). Its golden tests print
