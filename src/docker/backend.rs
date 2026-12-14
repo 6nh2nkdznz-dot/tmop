@@ -55,6 +55,17 @@
 //!     loads as no reading and never drops the row; a 0 an older TMOP wrote stays 0; a nothing
 //!     running total is 0, a real reading (and never "-0.00"). TMOP 0.24.0 reads an empty cell
 //!     as 0 and keeps the row. Checked in [`crate::pro::recorder`].
+//! 68. A figure the engine's info or lists leave out is no reading, never 0 (and never 1970 for
+//!     a time): the CPU count, the memory size (0 of either is none too), the counts of
+//!     containers (by state and in all) and images, a container's creation time and restart
+//!     count are `None`, shown "—" in the Engine and Local Docker pages and the containers
+//!     table; a row that is only counts of what the engine did not give is left out. The text of
+//!     a prune names a count only where the engine listed what it removed and a size only where
+//!     it gave one: "Pruned 3 containers", never "reclaimed 0 B" for a size it did not say; a
+//!     size it did say as 0 is "reclaimed 0 B". Checked here and in `docker::props`.
+//! 71. Starting a container that is running, or stopping one that is stopped, is information
+//!     ([`NoticeKind::Info`]: "name is already running", "name is already stopped"), not an error
+//!     and not "Could not start name: " with no reason; any other failure keeps the engine's words.
 
 use super::client::{self, Connection};
 use super::context::Context;
@@ -977,7 +988,7 @@ async fn run_and_report(docker: Docker, notify: Arc<Notify>, inner: Arc<Inner>, 
             s.busy.remove(&k);
         }
         match result {
-            Ok(text) => push_notice(&mut s, NoticeKind::Success, text),
+            Ok((kind, text)) => push_notice(&mut s, kind, text),
             Err(text) => push_notice(&mut s, NoticeKind::Error, text),
         }
     }
@@ -1013,9 +1024,19 @@ fn progress_label(cmd: &Command) -> String {
     .to_string()
 }
 
-async fn run(docker: &Docker, cmd: &Command) -> Result<String, String> {
+/// What a command reports: the kind of message and its text, or the reason it failed.
+pub(super) type Outcome = Result<(NoticeKind, String), String>;
+
+async fn run(docker: &Docker, cmd: &Command) -> Outcome {
     match cmd {
         Command::Container { id, name, action } => container_action(docker, id, name, action).await,
+        other => run_plain(docker, other).await.map(|text| (NoticeKind::Success, text)),
+    }
+}
+
+async fn run_plain(docker: &Docker, cmd: &Command) -> Result<String, String> {
+    match cmd {
+        Command::Container { .. } => Err("not a plain action".into()),
         Command::RemoveImage { id, name, force } => {
             let opts = RemoveImageOptions { force: *force, noprune: true, platforms: None };
             docker
@@ -1038,7 +1059,46 @@ async fn run(docker: &Docker, cmd: &Command) -> Result<String, String> {
     }
 }
 
-async fn container_action(docker: &Docker, id: &str, name: &str, action: &ContainerAction) -> Result<String, String> {
+/// What a container action did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Effect {
+    /// The container changed state (or the action ran).
+    Done,
+    /// It was in that state already (bollard 0.22 reports the engine's 304 as a result).
+    Already,
+}
+
+async fn container_action(docker: &Docker, id: &str, name: &str, action: &ContainerAction) -> Outcome {
+    let result: Result<Effect, BollardError> = match action {
+        ContainerAction::Start => docker.start_container(id, None::<StartContainerOptions>).await.map(|r| match r {
+            StartContainerResult::Started => Effect::Done,
+            StartContainerResult::AlreadyStarted => Effect::Already,
+        }),
+        ContainerAction::Stop => {
+            let opts = StopContainerOptions { t: Some(STOP_TIMEOUT_SECS), signal: None };
+            docker.stop_container(id, Some(opts)).await.map(|r| match r {
+                StopContainerResult::Stopped => Effect::Done,
+                StopContainerResult::AlreadyStopped => Effect::Already,
+            })
+        }
+        ContainerAction::Restart => {
+            let opts = RestartContainerOptions { t: Some(STOP_TIMEOUT_SECS), signal: None };
+            docker.restart_container(id, Some(opts)).await.map(|_| Effect::Done)
+        }
+        ContainerAction::Kill => docker.kill_container(id, None).await.map(|_| Effect::Done),
+        ContainerAction::Pause => docker.pause_container(id).await.map(|_| Effect::Done),
+        ContainerAction::Unpause => docker.unpause_container(id).await.map(|_| Effect::Done),
+        ContainerAction::Remove { force, volumes } => {
+            let opts = RemoveContainerOptions { v: *volumes, force: *force, link: false };
+            docker.remove_container(id, Some(opts)).await.map(|_| Effect::Done)
+        }
+    };
+    action_outcome(action, name, result)
+}
+
+/// The message of a container action (rule 71): done, failed with the engine's reason, or, for a
+/// start or stop of a container already in that state, information: "name is already running".
+pub(super) fn action_outcome(action: &ContainerAction, name: &str, result: Result<Effect, BollardError>) -> Outcome {
     let (verb, done) = match action {
         ContainerAction::Start => ("start", "Started"),
         ContainerAction::Stop => ("stop", "Stopped"),
@@ -1048,48 +1108,30 @@ async fn container_action(docker: &Docker, id: &str, name: &str, action: &Contai
         ContainerAction::Unpause => ("resume", "Resumed"),
         ContainerAction::Remove { .. } => ("remove", "Removed"),
     };
-    let result: Result<(), BollardError> = match action {
-        ContainerAction::Start => {
-            let started = docker.start_container(id, None::<StartContainerOptions>).await;
-            started.and_then(|r| match r {
-                StartContainerResult::Started => Ok(()),
-                StartContainerResult::AlreadyStarted => Err(not_modified()),
-            })
+    match result {
+        Ok(Effect::Done) => Ok((NoticeKind::Success, format!("{done} {name}"))),
+        Ok(Effect::Already) => {
+            let state = if matches!(action, ContainerAction::Start) { "running" } else { "stopped" };
+            Ok((NoticeKind::Info, format!("{name} is already {state}")))
         }
-        ContainerAction::Stop => {
-            let opts = StopContainerOptions { t: Some(STOP_TIMEOUT_SECS), signal: None };
-            let stopped = docker.stop_container(id, Some(opts)).await;
-            stopped.and_then(|r| match r {
-                StopContainerResult::Stopped => Ok(()),
-                StopContainerResult::AlreadyStopped => Err(not_modified()),
-            })
-        }
-        ContainerAction::Restart => {
-            let opts = RestartContainerOptions { t: Some(STOP_TIMEOUT_SECS), signal: None };
-            docker.restart_container(id, Some(opts)).await
-        }
-        ContainerAction::Kill => docker.kill_container(id, None).await,
-        ContainerAction::Pause => docker.pause_container(id).await,
-        ContainerAction::Unpause => docker.unpause_container(id).await,
-        ContainerAction::Remove { force, volumes } => {
-            let opts = RemoveContainerOptions { v: *volumes, force: *force, link: false };
-            docker.remove_container(id, Some(opts)).await
-        }
-    };
-    result.map(|_| format!("{done} {name}")).map_err(|e| fail(verb, name, &e))
+        Err(e) => Err(fail(verb, name, &e)),
+    }
 }
 
 async fn prune(docker: &Docker, kind: &PruneKind) -> Result<String, String> {
+    fn removed<T>(v: &Option<Vec<T>>) -> Option<usize> {
+        v.as_ref().map(Vec::len)
+    }
     match kind {
         PruneKind::Containers => docker
             .prune_containers(None::<PruneContainersOptions>)
             .await
-            .map(|r| pruned("containers", r.containers_deleted.map_or(0, |v| v.len()), r.space_reclaimed))
+            .map(|r| pruned("containers", removed(&r.containers_deleted), r.space_reclaimed))
             .map_err(|e| fail("prune", "containers", &e)),
         PruneKind::Images => docker
             .prune_images(None::<PruneImagesOptions>)
             .await
-            .map(|r| pruned("images", r.images_deleted.map_or(0, |v| v.len()), r.space_reclaimed))
+            .map(|r| pruned("images", removed(&r.images_deleted), r.space_reclaimed))
             .map_err(|e| fail("prune", "images", &e)),
         PruneKind::ImagesAll => {
             let filters = HashMap::from([("dangling".to_string(), vec!["false".to_string()])]);
@@ -1097,36 +1139,41 @@ async fn prune(docker: &Docker, kind: &PruneKind) -> Result<String, String> {
             docker
                 .prune_images(Some(opts))
                 .await
-                .map(|r| pruned("images", r.images_deleted.map_or(0, |v| v.len()), r.space_reclaimed))
+                .map(|r| pruned("images", removed(&r.images_deleted), r.space_reclaimed))
                 .map_err(|e| fail("prune", "images", &e))
         }
         PruneKind::Volumes => docker
             .prune_volumes(None::<PruneVolumesOptions>)
             .await
-            .map(|r| pruned("volumes", r.volumes_deleted.map_or(0, |v| v.len()), r.space_reclaimed))
+            .map(|r| pruned("volumes", removed(&r.volumes_deleted), r.space_reclaimed))
             .map_err(|e| fail("prune", "volumes", &e)),
         PruneKind::Networks => docker
             .prune_networks(None::<PruneNetworksOptions>)
             .await
-            .map(|r| format!("Pruned {} networks", r.networks_deleted.map_or(0, |v| v.len())))
+            .map(|r| pruned("networks", removed(&r.networks_deleted), None))
             .map_err(|e| fail("prune", "networks", &e)),
         PruneKind::BuildCache => docker
             .prune_build(None::<PruneBuildOptions>)
             .await
-            .map(|r| pruned("build cache entries", r.caches_deleted.map_or(0, |v| v.len()), r.space_reclaimed))
+            .map(|r| pruned("build cache entries", removed(&r.caches_deleted), r.space_reclaimed))
             .map_err(|e| fail("prune", "build cache", &e)),
     }
 }
 
-fn pruned(what: &str, count: usize, reclaimed: Option<i64>) -> String {
-    let bytes = reclaimed.unwrap_or(0).max(0) as u64;
-    format!("Pruned {count} {what}, reclaimed {}", super::model::format_bytes(bytes))
-}
-
-/// bollard 0.22 reports the engine's 304 ("already in that state") as a result, not an error.
-/// A single start or stop keeps failing on it as before, with the same error.
-fn not_modified() -> BollardError {
-    BollardError::DockerResponseServerError { status_code: 304, message: String::new() }
+/// The result of a prune (rule 68): what was removed and how much space it freed, each only
+/// where the engine said. A list the engine left out is an unknown count (never "0 containers"),
+/// and a size it did not give (or a negative one) is not "reclaimed 0 B": the text then says
+/// only what was removed.
+pub(super) fn pruned(what: &str, removed: Option<usize>, reclaimed: Option<i64>) -> String {
+    let size = reclaimed.and_then(|b| u64::try_from(b).ok()).map(super::model::format_bytes);
+    match (removed, size) {
+        (Some(0), None) => format!("No {what} to prune"),
+        (Some(0), Some(s)) => format!("No {what} removed, reclaimed {s}"),
+        (Some(n), Some(s)) => format!("Pruned {n} {what}, reclaimed {s}"),
+        (Some(n), None) => format!("Pruned {n} {what}"),
+        (None, Some(s)) => format!("Pruned {what}, reclaimed {s}"),
+        (None, None) => format!("Pruned {what}; the engine did not say what was removed"),
+    }
 }
 
 fn fail(verb: &str, name: &str, e: &BollardError) -> String {
@@ -1665,7 +1712,7 @@ pub fn map_container(c: &api::ContainerSummary, inspect: Option<&api::ContainerI
         image: c.image.clone().unwrap_or_default(),
         image_id: c.image_id.clone().unwrap_or_default(),
         command: c.command.clone().unwrap_or_default(),
-        created: c.created.unwrap_or(0),
+        created: c.created.filter(|t| *t > 0),
         state,
         status: c.status.clone().unwrap_or_default(),
         ports,
@@ -1680,7 +1727,7 @@ pub fn map_container(c: &api::ContainerSummary, inspect: Option<&api::ContainerI
     if let Some(i) = inspect {
         out.exit_code = i.state.as_ref().and_then(|s| s.exit_code);
         out.oom_killed = i.state.as_ref().and_then(|s| s.oom_killed).unwrap_or(false);
-        out.restart_count = i.restart_count.unwrap_or(0).max(0) as u64;
+        out.restart_count = i.restart_count.and_then(|n| u64::try_from(n).ok());
     }
     out
 }
@@ -1740,6 +1787,11 @@ pub fn map_network(n: &api::Network, attached: &[String]) -> Network {
     }
 }
 
+/// A count or size the engine gave: `None` where it left it out or gave a negative one (rule 68).
+fn count(v: Option<i64>) -> Option<u64> {
+    v.and_then(|n| u64::try_from(n).ok())
+}
+
 /// Maps engine info and version into [`EngineInfo`].
 pub fn map_info(info: &api::SystemInfo, version: Option<&api::SystemVersion>) -> EngineInfo {
     EngineInfo {
@@ -1754,13 +1806,13 @@ pub fn map_info(info: &api::SystemInfo, version: Option<&api::SystemVersion>) ->
         os_type: info.os_type.clone().unwrap_or_default(),
         arch: info.architecture.clone().unwrap_or_default(),
         kernel: info.kernel_version.clone().unwrap_or_default(),
-        cpus: info.ncpu.unwrap_or(0).max(0) as u64,
-        mem_total: info.mem_total.unwrap_or(0).max(0) as u64,
-        containers: info.containers.unwrap_or(0).max(0) as u64,
-        containers_running: info.containers_running.unwrap_or(0).max(0) as u64,
-        containers_paused: info.containers_paused.unwrap_or(0).max(0) as u64,
-        containers_stopped: info.containers_stopped.unwrap_or(0).max(0) as u64,
-        images: info.images.unwrap_or(0).max(0) as u64,
+        cpus: count(info.ncpu).filter(|n| *n > 0),
+        mem_total: count(info.mem_total).filter(|n| *n > 0),
+        containers: count(info.containers),
+        containers_running: count(info.containers_running),
+        containers_paused: count(info.containers_paused),
+        containers_stopped: count(info.containers_stopped),
+        images: count(info.images),
         driver: info.driver.clone().unwrap_or_default(),
         docker_root: info.docker_root_dir.clone().unwrap_or_default(),
         cgroup_version: info.cgroup_version.as_ref().map(ToString::to_string).unwrap_or_default(),
@@ -1964,7 +2016,7 @@ mod tests {
         assert_eq!(m.compose_dir.as_deref(), Some("/src/shop"));
         assert_eq!(m.exit_code, Some(137));
         assert!(m.oom_killed);
-        assert_eq!(m.restart_count, 4);
+        assert_eq!((m.restart_count, m.created), (Some(4), Some(1_700_000_000)));
         assert_eq!(m.ports[0].proto, "tcp");
         assert_eq!(m.ports[0].public_port, Some(80));
         assert_eq!(m.labels.len(), 4);
@@ -1984,7 +2036,56 @@ mod tests {
         assert_eq!(m.state, ContainerState::Unknown);
         assert_eq!(m.stack, None, "empty label value is ignored");
         assert_eq!(m.exit_code, None);
-        assert_eq!(m.restart_count, 0);
+        assert_eq!((m.restart_count, m.created), (None, None), "no inspect data and no time: no reading, never 0 and never 1970");
+    }
+
+    /// Rule 68: what the engine's info leaves out is no reading, not 0 (and a CPU count or memory
+    /// size of 0, which no host that runs this has, is none too); a count of 0 is a count.
+    #[test]
+    fn engine_info_without_a_field_is_no_reading() {
+        let m = map_info(&api::SystemInfo::default(), None);
+        assert_eq!((m.cpus, m.mem_total, m.containers, m.containers_running, m.containers_paused, m.containers_stopped, m.images), (None, None, None, None, None, None, None));
+        assert_eq!((m.containers_by_state(), m.containers_running_of_all()), (None, None), "no row without a count");
+        assert_eq!((m.cpus().text(|v| v.to_string()), m.mem_total().text(crate::docker::model::format_bytes), m.images().text(|v| v.to_string())), ("\u{2014}".into(), "\u{2014}".into(), "\u{2014}".into()));
+        let info = api::SystemInfo { ncpu: Some(0), mem_total: Some(0), containers: Some(0), containers_running: Some(0), images: Some(-1), ..Default::default() };
+        let m = map_info(&info, None);
+        assert_eq!((m.cpus, m.mem_total, m.containers, m.containers_running, m.images), (None, None, Some(0), Some(0), None));
+        assert_eq!(m.containers_running_of_all().as_deref(), Some("0 running of 0"));
+        assert_eq!(m.containers_by_state().as_deref(), Some("0 running"), "only the parts the engine gave");
+        let full = api::SystemInfo { ncpu: Some(8), mem_total: Some(16 << 30), containers: Some(5), containers_running: Some(3), containers_paused: Some(0), containers_stopped: Some(2), images: Some(12), ..Default::default() };
+        let m = map_info(&full, None);
+        assert_eq!((m.cpus, m.mem_total, m.images), (Some(8), Some(16 << 30), Some(12)));
+        assert_eq!(m.containers_by_state().as_deref(), Some("3 running, 0 paused, 2 stopped"));
+        assert_eq!(m.containers_running_of_all().as_deref(), Some("3 running of 5"));
+        let half = api::SystemInfo { containers: Some(5), ..Default::default() };
+        assert_eq!(map_info(&half, None).containers_running_of_all().as_deref(), Some("5 in all"));
+    }
+
+    /// Rule 68: the text of a prune says only what the engine said.
+    #[test]
+    fn a_prune_says_only_what_the_engine_said() {
+        let mib = Some(5 << 20);
+        assert_eq!(pruned("containers", Some(3), mib), "Pruned 3 containers, reclaimed 5.0 MB");
+        assert_eq!(pruned("containers", Some(3), None), "Pruned 3 containers", "no size given: no \"reclaimed 0 B\"");
+        assert_eq!(pruned("containers", Some(3), Some(-1)), "Pruned 3 containers", "a size that cannot be: not given");
+        assert_eq!(pruned("images", None, mib), "Pruned images, reclaimed 5.0 MB", "no list: no count");
+        assert_eq!(pruned("images", None, None), "Pruned images; the engine did not say what was removed");
+        assert_eq!(pruned("volumes", Some(0), None), "No volumes to prune");
+        assert_eq!(pruned("volumes", Some(0), Some(0)), "No volumes removed, reclaimed 0 B", "the engine said 0: a reading");
+    }
+
+    /// Rule 71: a start or stop of a container that is in that state already is information,
+    /// "name is already running", not a failure with an empty reason.
+    #[test]
+    fn a_container_already_in_that_state_is_information() {
+        let ok = |a: &ContainerAction, r| action_outcome(a, "web", Ok(r));
+        assert_eq!(ok(&ContainerAction::Start, Effect::Already), Ok((NoticeKind::Info, "web is already running".to_string())));
+        assert_eq!(ok(&ContainerAction::Stop, Effect::Already), Ok((NoticeKind::Info, "web is already stopped".to_string())));
+        assert_eq!(ok(&ContainerAction::Start, Effect::Done), Ok((NoticeKind::Success, "Started web".to_string())));
+        assert_eq!(ok(&ContainerAction::Stop, Effect::Done), Ok((NoticeKind::Success, "Stopped web".to_string())));
+        assert_eq!(ok(&ContainerAction::Restart, Effect::Done), Ok((NoticeKind::Success, "Restarted web".to_string())));
+        let refused = BollardError::DockerResponseServerError { status_code: 409, message: " conflict: removal in progress \n".into() };
+        assert_eq!(action_outcome(&ContainerAction::Start, "web", Err(refused)), Err("Could not start web: conflict: removal in progress".to_string()), "a real failure is still one");
     }
 
     #[test]

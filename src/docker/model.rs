@@ -16,18 +16,59 @@ pub struct EngineInfo {
     pub os_type: String,
     pub arch: String,
     pub kernel: String,
-    pub cpus: u64,
-    pub mem_total: u64,
-    pub containers: u64,
-    pub containers_running: u64,
-    pub containers_paused: u64,
-    pub containers_stopped: u64,
-    pub images: u64,
+    /// The engine's host figures and counts are what its info says; one it leaves out is `None`,
+    /// shown "—" (or its row left out), never 0 (#269, rule 68). A CPU count or a memory size of 0
+    /// is no figure of a host that runs anything.
+    pub cpus: Option<u64>,
+    pub mem_total: Option<u64>,
+    pub containers: Option<u64>,
+    pub containers_running: Option<u64>,
+    pub containers_paused: Option<u64>,
+    pub containers_stopped: Option<u64>,
+    pub images: Option<u64>,
     pub driver: String,
     pub docker_root: String,
     pub cgroup_version: String,
     pub swarm: String,
     pub warnings: Vec<String>,
+}
+
+impl EngineInfo {
+    /// The host's logical CPUs: measured.
+    pub fn cpus(&self) -> Reading<u64> {
+        Reading::measured(self.cpus)
+    }
+
+    /// The host's memory, in bytes: measured.
+    pub fn mem_total(&self) -> Reading<u64> {
+        Reading::measured(self.mem_total)
+    }
+
+    /// The images the engine holds: measured.
+    pub fn images(&self) -> Reading<u64> {
+        Reading::measured(self.images)
+    }
+
+    /// "3 running, 0 paused, 2 stopped" with the parts the engine gave; `None` (no row) when it
+    /// gave none of them.
+    pub fn containers_by_state(&self) -> Option<String> {
+        let parts: Vec<String> = [(self.containers_running, "running"), (self.containers_paused, "paused"), (self.containers_stopped, "stopped")]
+            .into_iter()
+            .filter_map(|(n, what)| n.map(|n| format!("{n} {what}")))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    /// "3 running of 5", "3 running" or "5 in all" with what the engine gave; `None` (no row)
+    /// when it gave neither the running nor the total count.
+    pub fn containers_running_of_all(&self) -> Option<String> {
+        match (self.containers_running, self.containers) {
+            (Some(r), Some(all)) => Some(format!("{r} running of {all}")),
+            (Some(r), None) => Some(format!("{r} running")),
+            (None, Some(all)) => Some(format!("{all} in all")),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Container lifecycle state.
@@ -99,8 +140,8 @@ pub struct Container {
     pub image: String,
     pub image_id: String,
     pub command: String,
-    /// Creation time, unix seconds.
-    pub created: i64,
+    /// Creation time, unix seconds; `None` when the engine gave none (#269, rule 68), shown "—".
+    pub created: Option<i64>,
     pub state: ContainerState,
     pub status: String,
     pub ports: Vec<PortMapping>,
@@ -115,7 +156,8 @@ pub struct Container {
     pub compose_dir: Option<String>,
     pub exit_code: Option<i64>,
     pub oom_killed: bool,
-    pub restart_count: u64,
+    /// Times the engine restarted it, from its inspect data; `None` without (rule 68).
+    pub restart_count: Option<u64>,
 }
 
 /// A local image.
@@ -136,6 +178,11 @@ pub struct Image {
 }
 
 impl Image {
+    /// The containers that use the image; no reading where the engine did not work it out (-1).
+    pub fn container_count(&self) -> Reading<u64> {
+        Reading::measured(u64::try_from(self.containers).ok())
+    }
+
     /// First real tag, or `<none>` when the image has none.
     pub fn display_name(&self) -> String {
         self.repo_tags

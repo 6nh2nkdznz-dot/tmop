@@ -56,27 +56,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: Rect, fd: &FrameData<'_>) {
         Some(info) => {
             let or_dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.to_string() };
             // Versions, paths and counts read as code.
-            let items = vec![
+            let mut items = vec![
                 ("Name".to_string(), or_dash(&info.name), false, None),
                 ("Server version".to_string(), or_dash(&info.server_version), true, None),
                 ("API version".to_string(), or_dash(&info.api_version), true, None),
                 ("OS".to_string(), or_dash(&info.os), false, None),
                 ("Architecture".to_string(), or_dash(&info.arch), true, None),
                 ("Kernel".to_string(), or_dash(&info.kernel), true, None),
-                ("CPUs".to_string(), info.cpus.to_string(), true, None),
-                ("Memory".to_string(), format_bytes(info.mem_total), true, None),
+                ("CPUs".to_string(), info.cpus().text(|v| v.to_string()), true, None),
+                ("Memory".to_string(), info.mem_total().text(format_bytes), true, None),
                 ("Storage driver".to_string(), or_dash(&info.driver), true, None),
                 ("Docker root".to_string(), or_dash(&info.docker_root), true, None),
                 ("Cgroup version".to_string(), or_dash(&info.cgroup_version), true, None),
-                (
-                    "Containers".to_string(),
-                    format!("{} running, {} paused, {} stopped", info.containers_running, info.containers_paused, info.containers_stopped),
-                    true,
-                    None,
-                ),
-                ("Images".to_string(), info.images.to_string(), true, None),
+                ("Images".to_string(), info.images().text(|v| v.to_string()), true, None),
                 ("Swarm".to_string(), or_dash(&info.swarm), false, None),
             ];
+            // The row of the counts by state is left out when the engine gave none of them (rule 68).
+            if let Some(text) = info.containers_by_state() {
+                let at = items.iter().position(|r| r.0 == "Images").unwrap_or(items.len());
+                items.insert(at, ("Containers".to_string(), text, true, None));
+            }
             let bottom = kit::kv_grid(&p, left, &pal, &items, 130.0, 22.0);
             let mut y = bottom + 8.0;
             for w in &info.warnings {

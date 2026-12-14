@@ -659,7 +659,7 @@ fn facts(subject: &Subject, snap: &Snap) -> Vec<(String, String, bool, Option<Co
                     row("Id", i.short_id.clone()),
                     row("Tags", or_dash(tags.join(", "))),
                     row("Size", format_bytes(i.size)),
-                    row("Containers", if i.containers < 0 { "-".into() } else { i.containers.to_string() }),
+                    row("Containers", i.container_count().text(|n| n.to_string())),
                     row("Created", format_age(i.created, now_unix())),
                     row("Dangling", yes_no(i.dangling)),
                 ]

@@ -96,3 +96,65 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #![proptest_config(crate::metrics::props::config(256))]
+
+    /// Rule 68: each count and size of the engine's info is there exactly when the engine gave it
+    /// (not negative; a CPU count or memory size also not 0), as the same number; one it left out
+    /// is never 0.
+    #[test]
+    fn the_engines_info_keeps_what_it_gave(
+        given in proptest::collection::vec(proptest::option::of(-3i64..1 << 40), 7),
+    ) {
+        let info = api::SystemInfo {
+            ncpu: given[0], mem_total: given[1], containers: given[2], containers_running: given[3],
+            containers_paused: given[4], containers_stopped: given[5], images: given[6], ..Default::default()
+        };
+        let m = super::backend::map_info(&info, None);
+        let count = |v: Option<i64>| v.and_then(|n| u64::try_from(n).ok());
+        prop_assert_eq!(m.cpus, count(given[0]).filter(|n| *n > 0));
+        prop_assert_eq!(m.mem_total, count(given[1]).filter(|n| *n > 0));
+        prop_assert_eq!((m.containers, m.containers_running, m.containers_paused, m.containers_stopped, m.images),
+            (count(given[2]), count(given[3]), count(given[4]), count(given[5]), count(given[6])));
+        // A row of counts is there exactly when one of its parts is.
+        prop_assert_eq!(m.containers_by_state().is_some(), given[3..6].iter().any(|v| count(*v).is_some()));
+        prop_assert_eq!(m.containers_running_of_all().is_some(), count(given[2]).is_some() || count(given[3]).is_some());
+    }
+
+    /// Rule 68: a prune's text names a count only when the engine listed what it removed, and a
+    /// size only when it gave one that is not negative; "reclaimed" never stands before a size
+    /// that was not given.
+    #[test]
+    fn a_prune_text_names_only_what_was_given(removed in proptest::option::of(0usize..1000), reclaimed in proptest::option::of(-5i64..1 << 45)) {
+        let text = super::backend::pruned("images", removed, reclaimed);
+        let size = reclaimed.filter(|b| *b >= 0);
+        prop_assert_eq!(text.contains("reclaimed"), size.is_some(), "{}", text);
+        match removed {
+            Some(n) if n > 0 => prop_assert!(text.starts_with(&format!("Pruned {n} images")), "{}", text),
+            Some(_) => prop_assert!(text.starts_with("No images"), "{}", text),
+            None => prop_assert!(!text.chars().any(|c| c.is_ascii_digit()) || size.is_some(), "no count without a list: {}", text),
+        }
+        if size.is_none() {
+            prop_assert!(!text.contains(" B"), "no size: {}", text);
+        }
+    }
+
+    /// Rule 71: only a start or a stop of a container in that state already is information; every
+    /// other result is a success or an error, and an error keeps the engine's words.
+    #[test]
+    fn only_an_already_state_is_information(which in 0usize..7, already in proptest::bool::ANY, failed in proptest::bool::weighted(0.3)) {
+        use super::backend::{action_outcome, ContainerAction, Effect, NoticeKind};
+        let action = [ContainerAction::Start, ContainerAction::Stop, ContainerAction::Restart, ContainerAction::Kill, ContainerAction::Pause, ContainerAction::Unpause, ContainerAction::Remove { force: false, volumes: false }].into_iter().nth(which).unwrap();
+        let result = if failed {
+            Err(bollard::errors::Error::DockerResponseServerError { status_code: 500, message: "boom".into() })
+        } else {
+            Ok(if already && which < 2 { Effect::Already } else { Effect::Done })
+        };
+        match action_outcome(&action, "c", result) {
+            Ok((NoticeKind::Info, text)) => prop_assert!(which < 2 && already && !failed && text.starts_with("c is already "), "{}", text),
+            Ok((kind, _)) => prop_assert!(kind == NoticeKind::Success && !failed),
+            Err(text) => prop_assert!(failed && text.ends_with(": boom")),
+        }
+    }
+}
