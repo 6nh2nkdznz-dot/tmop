@@ -41,7 +41,17 @@ jobs:
 
       - name: Test
         if: matrix.test
+        env:
+          TMOP_TEST_REQUIRE_WINDOWS_SERVICE: '1'
+          TMOP_TEST_REQUIRE_RESTART_MANAGER: '1'
+          TMOP_TEST_REPORT: ${{ runner.temp }}/test-report.txt
         run: cargo test --locked --target ${{ matrix.target }}
+
+      # How many tests with a precondition (src/testenv.rs) really ran, in the job summary.
+      - name: Tests that ran
+        if: always() && matrix.test
+        shell: bash
+        run: scripts/test-report.sh "$RUNNER_TEMP/test-report.txt" "Tests with a precondition (Windows)" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Clippy
         run: |
@@ -113,7 +123,16 @@ jobs:
           test -s "$RUNNER_TEMP/x11.png"
 
       # The full suite, including the docker_* integration tests against the runner's engine.
+      # The TMOP_TEST_REQUIRE_* variables turn a missing precondition into a failure instead of a
+      # skip (src/testenv.rs); TMOP_TEST_REPORT collects what ran for the summary at the end.
       - name: Test
+        env:
+          TMOP_TEST_REQUIRE_DOCKER: '1'
+          TMOP_TEST_REQUIRE_X11: '1'
+          TMOP_TEST_REQUIRE_SHM: '1'
+          TMOP_TEST_REQUIRE_BLOCK_ROOT: '1'
+          TMOP_TEST_REQUIRE_SYSTEMD: '1'
+          TMOP_TEST_REPORT: ${{ runner.temp }}/test-report.txt
         run: cargo test --locked
 
       - name: Clippy
@@ -140,14 +159,21 @@ jobs:
       - name: Test delete safety as root
         run: |
           bin=$(cargo test --locked --lib --no-run --message-format=json | jq -r 'select(.profile.test == true and .target.kind[0] == "lib") | .executable')
-          sudo TMOP_TEST_REQUIRE_MOUNT=1 "$bin" pro::trash pro::diskdelete
+          sudo TMOP_TEST_REQUIRE_MOUNT=1 TMOP_TEST_REQUIRE_ROOT=1 TMOP_TEST_REPORT="$RUNNER_TEMP/test-report-root.txt" "$bin" pro::trash pro::diskdelete
 
       # Starting and stopping system units needs root: the service-control test runs once more
       # as root, on a throwaway unit of its own in /run/systemd/system (sudo drops the variable).
       - name: Test service control as root
         run: |
           bin=$(cargo test --locked --lib --no-run --message-format=json | jq -r 'select(.profile.test == true and .target.kind[0] == "lib") | .executable')
-          sudo GITHUB_ACTIONS=true "$bin" pro::drivers::control
+          sudo GITHUB_ACTIONS=true TMOP_TEST_REQUIRE_SYSTEMD=1 TMOP_TEST_REPORT="$RUNNER_TEMP/test-report-root.txt" "$bin" pro::drivers::control
+
+      # How many tests with a precondition (src/testenv.rs) really ran, in the job summary.
+      - name: Tests that ran
+        if: always()
+        run: |
+          scripts/test-report.sh "$RUNNER_TEMP/test-report.txt" "Tests with a precondition: cargo test" | tee -a "$GITHUB_STEP_SUMMARY"
+          scripts/test-report.sh "$RUNNER_TEMP/test-report-root.txt" "Tests with a precondition: as root" | tee -a "$GITHUB_STEP_SUMMARY"
 
   linux-arm64:
     name: Build and test (aarch64-unknown-linux-gnu)
@@ -167,7 +193,16 @@ jobs:
 
       # The Docker suites run in the x86_64 job only.
       - name: Test
+        env:
+          TMOP_TEST_REQUIRE_SHM: '1'
+          TMOP_TEST_REQUIRE_BLOCK_ROOT: '1'
+          TMOP_TEST_REQUIRE_SYSTEMD: '1'
+          TMOP_TEST_REPORT: ${{ runner.temp }}/test-report.txt
         run: cargo test --locked --lib --bins
+
+      - name: Tests that ran
+        if: always()
+        run: scripts/test-report.sh "$RUNNER_TEMP/test-report.txt" "Tests with a precondition (aarch64 Linux)" | tee -a "$GITHUB_STEP_SUMMARY"
 
   macos:
     name: Build, test and lint (macOS)
@@ -190,7 +225,14 @@ jobs:
 
       # The runner has no Docker engine; the docker_* suites run in the Linux job.
       - name: Test (aarch64)
+        env:
+          TMOP_TEST_REQUIRE_LAUNCHD: '1'
+          TMOP_TEST_REPORT: ${{ runner.temp }}/test-report.txt
         run: cargo test --locked --target aarch64-apple-darwin --lib --bins
+
+      - name: Tests that ran
+        if: always()
+        run: scripts/test-report.sh "$RUNNER_TEMP/test-report.txt" "Tests with a precondition (macOS)" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Clippy (aarch64)
         run: cargo clippy --locked --target aarch64-apple-darwin --all-targets -- -D warnings

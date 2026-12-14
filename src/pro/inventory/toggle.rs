@@ -777,9 +777,10 @@ mod tests {
         report(&format!("launchctl: uid {uid}, print-disabled {domain} before: {:?}", state()));
         let mut app = StartupApp { name: label.clone(), enabled: true, switch: Switch::Launchd { label: label.clone(), system: false }, ..Default::default() };
         if let Err(e) = set_enabled(&app, false) {
-            report(&format!("launchctl: SKIPPED, the runner refused `launchctl disable {domain}/{label}`: {e}"));
+            crate::testenv::skipped(crate::testenv::LAUNCHD, &format!("the runner refused `launchctl disable {domain}/{label}`: {e}"));
             return;
         }
+        crate::testenv::ran(crate::testenv::LAUNCHD);
         let off = state();
         report(&format!("launchctl: after disable: {off:?}"));
         assert_eq!(off, Ok(Some(true)), "print-disabled shows the label as disabled");

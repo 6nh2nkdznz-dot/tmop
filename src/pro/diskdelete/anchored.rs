@@ -427,9 +427,9 @@ mod tests {
         let (a, b) = (cstr(from.as_os_str().as_bytes()).unwrap(), cstr(to.as_os_str().as_bytes()).unwrap());
         // SAFETY: two NUL-terminated paths; no file system type or data for a bind mount.
         let ok = unsafe { libc::mount(a.as_ptr(), b.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) == 0 };
-        // CI runs these tests in a mount namespace and sets this, so a skip there is a failure.
-        assert!(ok || std::env::var_os("TMOP_TEST_REQUIRE_MOUNT").is_none(), "bind mount failed: {}", std::io::Error::last_os_error());
-        ok
+        // CI runs these tests as root with TMOP_TEST_REQUIRE_MOUNT set, so a skip there is a failure.
+        let why = (!ok).then(|| format!("bind mount failed: {}", std::io::Error::last_os_error()));
+        crate::testenv::check(crate::testenv::MOUNT, why.as_deref())
     }
 
     #[cfg(target_os = "linux")]

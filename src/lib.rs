@@ -21,6 +21,8 @@ pub mod skin;
 pub mod startup;
 pub mod taskmgr;
 pub mod terminal;
+#[doc(hidden)]
+pub mod testenv;
 pub mod tray;
 pub mod ui;
 pub mod update;

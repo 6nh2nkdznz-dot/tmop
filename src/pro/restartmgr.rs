@@ -85,7 +85,7 @@ mod tests {
         drop(f);
         let _ = std::fs::remove_file(&p);
         // Restart Manager can be unavailable (service disabled, session 0): then nothing is reported.
-        if got.is_empty() {
+        if !crate::testenv::check(crate::testenv::RESTART_MANAGER, got.is_empty().then_some("Restart Manager reported no holder")) {
             return;
         }
         assert!(got.iter().any(|g| g.pid == std::process::id() && g.start.is_some()), "{got:?}");

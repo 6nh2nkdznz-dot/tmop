@@ -1,7 +1,8 @@
 //! Helpers for tests that need a reachable Docker engine.
 //!
-//! Tests return early (skip) when no local engine answers, so `cargo test` passes on
-//! machines without Docker. Test objects are named `tmop-test-*` and removed afterwards.
+//! Tests return early (skip, with a line on the terminal) when no local engine answers, so
+//! `cargo test` passes on machines without Docker; with `TMOP_TEST_REQUIRE_DOCKER` set they fail
+//! instead (see `tmop::testenv`). Test objects are named `tmop-test-*` and removed afterwards.
 
 #![allow(dead_code)]
 
@@ -15,27 +16,46 @@ use tmop::docker::{client, context};
 pub const TEST_IMAGE: &str = "busybox:stable";
 
 /// Connects to the first reachable local context running Linux containers ([`TEST_IMAGE`]
-/// is a Linux image), or returns `None` (test skipped).
+/// is a Linux image) the way TMOP does (connect, negotiate the API version), or returns `None`:
+/// the test skips, and says why on the terminal. With `TMOP_TEST_REQUIRE_DOCKER` set (the Linux
+/// CI job) it fails instead, naming what each context answered.
 pub fn engine() -> Option<(tokio::runtime::Runtime, Docker)> {
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().ok()?;
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    let mut tried = Vec::new();
     for ctx in context::default_contexts() {
         if ctx.is_remote() {
+            tried.push(format!("{}: remote, not used", ctx.name));
             continue;
         }
-        let Ok(conn) = client::connect(&ctx.endpoint) else { continue };
-        let docker = conn.docker.clone();
-        let probe = docker.clone();
-        let os = rt.block_on(async {
-            let info = tokio::time::timeout(Duration::from_secs(3), probe.info()).await.ok()?.ok()?;
-            info.os_type
+        let conn = match client::connect(&ctx.endpoint) {
+            Ok(c) => c,
+            Err(e) => {
+                tried.push(format!("{} ({}): {e}", ctx.name, ctx.host_label()));
+                continue;
+            }
+        };
+        let answer = rt.block_on(async {
+            let docker = tokio::time::timeout(Duration::from_secs(5), client::negotiate(conn.docker.clone()))
+                .await
+                .map_err(|_| "no answer within 5 s".to_string())?
+                .map_err(|e| client::connect_error(&ctx.endpoint, &e))?;
+            let info = tokio::time::timeout(Duration::from_secs(5), docker.info())
+                .await
+                .map_err(|_| "info: no answer within 5 s".to_string())?
+                .map_err(|e| format!("info: {e}"))?;
+            Ok::<_, String>((docker, info.os_type))
         });
-        match os.as_deref() {
-            Some("linux") => return Some((rt, docker)),
-            Some(other) => eprintln!("skipped context {}: engine runs {other} containers", ctx.name),
-            None => {}
+        match answer {
+            Ok((docker, os)) if os.as_deref() == Some("linux") => {
+                tmop::testenv::ran(tmop::testenv::DOCKER);
+                return Some((rt, docker));
+            }
+            Ok((_, os)) => tried.push(format!("{} ({}): engine runs {} containers", ctx.name, ctx.host_label(), os.unwrap_or_default())),
+            Err(e) => tried.push(format!("{} ({}): {e}", ctx.name, ctx.host_label())),
         }
     }
-    eprintln!("skipped: no Docker engine with Linux containers reachable");
+    let why = format!("no Docker engine with Linux containers reachable [{}]", tried.join("; "));
+    tmop::testenv::skipped(tmop::testenv::DOCKER, &why);
     None
 }
 

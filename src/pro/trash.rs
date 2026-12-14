@@ -1077,7 +1077,12 @@ mod tests {
         let home_root = sandbox("other");
         let home = home_root.join("Trash");
         let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
-        if dev(shm).is_none() || dev(shm) == dev(&home_root) || !writable(shm) {
+        let missing = if dev(shm).is_none() || dev(shm) == dev(&home_root) || !writable(shm) {
+            Some("/dev/shm is not a separate, writable file system")
+        } else {
+            None
+        };
+        if !crate::testenv::check(crate::testenv::SHM, missing) {
             let _ = std::fs::remove_dir_all(&home_root);
             return;
         }
@@ -1111,9 +1116,9 @@ mod tests {
         let (a, b) = (c(from), c(to));
         // SAFETY: two NUL-terminated paths; no file system type or data for a bind mount.
         let ok = unsafe { libc::mount(a.as_ptr(), b.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) == 0 };
-        // CI runs these tests in a mount namespace and sets this, so a skip there is a failure.
-        assert!(ok || std::env::var_os("TMOP_TEST_REQUIRE_MOUNT").is_none(), "bind mount failed: {}", std::io::Error::last_os_error());
-        ok
+        // CI runs these tests as root with TMOP_TEST_REQUIRE_MOUNT set, so a skip there is a failure.
+        let why = (!ok).then(|| format!("bind mount failed: {}", std::io::Error::last_os_error()));
+        crate::testenv::check(crate::testenv::MOUNT, why.as_deref())
     }
 
     #[cfg(target_os = "linux")]
