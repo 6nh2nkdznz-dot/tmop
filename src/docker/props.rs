@@ -122,18 +122,20 @@ proptest! {
         prop_assert_eq!(m.containers_running_of_all().is_some(), count(given[2]).is_some() || count(given[3]).is_some());
     }
 
-    /// Rule 68: a prune's text names a count only when the engine listed what it removed, and a
-    /// size only when it gave one that is not negative; "reclaimed" never stands before a size
-    /// that was not given.
+    /// Rule 68: a prune's text names the count removed, and a size only when the engine gave one
+    /// that is not negative; "reclaimed" never stands before a size that was not given, and
+    /// nothing removed with nothing freed is "No images to prune".
     #[test]
-    fn a_prune_text_names_only_what_was_given(removed in proptest::option::of(0usize..1000), reclaimed in proptest::option::of(-5i64..1 << 45)) {
+    fn a_prune_text_names_only_what_was_given(removed in prop_oneof![Just(0usize), 0usize..1000], reclaimed in proptest::option::of(prop_oneof![Just(0i64), -5i64..1 << 45])) {
         let text = super::backend::pruned("images", removed, reclaimed);
         let size = reclaimed.filter(|b| *b >= 0);
-        prop_assert_eq!(text.contains("reclaimed"), size.is_some(), "{}", text);
-        match removed {
-            Some(n) if n > 0 => prop_assert!(text.starts_with(&format!("Pruned {n} images")), "{}", text),
-            Some(_) => prop_assert!(text.starts_with("No images"), "{}", text),
-            None => prop_assert!(!text.chars().any(|c| c.is_ascii_digit()) || size.is_some(), "no count without a list: {}", text),
+        prop_assert_eq!(text.contains("reclaimed"), size.is_some_and(|b| removed > 0 || b > 0), "{}", text);
+        if removed > 0 {
+            prop_assert!(text.starts_with(&format!("Pruned {removed} images")), "{}", text);
+        } else if size.unwrap_or(0) == 0 {
+            prop_assert_eq!(text.as_str(), "No images to prune");
+        } else {
+            prop_assert!(text.starts_with("No images removed, reclaimed "), "{}", text);
         }
         if size.is_none() {
             prop_assert!(!text.contains(" B"), "no size: {}", text);

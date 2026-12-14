@@ -60,9 +60,10 @@
 //!     containers (by state and in all) and images, a container's creation time and restart
 //!     count are `None`, shown "—" in the Engine and Local Docker pages and the containers
 //!     table; a row that is only counts of what the engine did not give is left out. The text of
-//!     a prune names a count only where the engine listed what it removed and a size only where
-//!     it gave one: "Pruned 3 containers", never "reclaimed 0 B" for a size it did not say; a
-//!     size it did say as 0 is "reclaimed 0 B". Checked here and in `docker::props`.
+//!     a prune names a size only where the engine gave one: "Pruned 3 networks", never
+//!     "reclaimed 0 B" for a size it did not say; a size it did say as 0 is "reclaimed 0 B". Its
+//!     list of what it removed is `null` when it removed nothing (Go's nil slice), so no list is
+//!     "No containers to prune", not an unknown count. Checked here and in `docker::props`.
 //! 69. A header field a file listing or a pull does not give is no reading ("—"), never "0 B",
 //!     "----------" or 1970: an archive entry's mode (unreadable), its time (unreadable, or 0 for
 //!     "never set") and an `ls` line's size (unreadable) are `None`; a pull layer whose message
@@ -1172,10 +1173,14 @@ pub(super) fn action_outcome(action: &ContainerAction, name: &str, result: Resul
     }
 }
 
+/// How many a prune removed. The engine writes the list as `null` when it removed nothing (a Go
+/// nil slice: its prune reports have no `omitempty` and no other way to say "none"), so a list
+/// that is not there is an empty one, not an unknown count (rule 68).
+fn removed<T>(v: &Option<Vec<T>>) -> usize {
+    v.as_ref().map_or(0, Vec::len)
+}
+
 async fn prune(docker: &Docker, kind: &PruneKind) -> Result<String, String> {
-    fn removed<T>(v: &Option<Vec<T>>) -> Option<usize> {
-        v.as_ref().map(Vec::len)
-    }
     match kind {
         PruneKind::Containers => docker
             .prune_containers(None::<PruneContainersOptions>)
@@ -1214,19 +1219,17 @@ async fn prune(docker: &Docker, kind: &PruneKind) -> Result<String, String> {
     }
 }
 
-/// The result of a prune (rule 68): what was removed and how much space it freed, each only
-/// where the engine said. A list the engine left out is an unknown count (never "0 containers"),
-/// and a size it did not give (or a negative one) is not "reclaimed 0 B": the text then says
-/// only what was removed.
-pub(super) fn pruned(what: &str, removed: Option<usize>, reclaimed: Option<i64>) -> String {
-    let size = reclaimed.and_then(|b| u64::try_from(b).ok()).map(super::model::format_bytes);
+/// The result of a prune (rule 68): how many were removed and how much space it freed, the size
+/// only where the engine gave one (the networks' prune has none; a negative one is none): then the
+/// text says only what was removed, never "reclaimed 0 B". Nothing removed and nothing freed is
+/// "No containers to prune".
+pub(super) fn pruned(what: &str, removed: usize, reclaimed: Option<i64>) -> String {
+    let size = reclaimed.and_then(|b| u64::try_from(b).ok());
     match (removed, size) {
-        (Some(0), None) => format!("No {what} to prune"),
-        (Some(0), Some(s)) => format!("No {what} removed, reclaimed {s}"),
-        (Some(n), Some(s)) => format!("Pruned {n} {what}, reclaimed {s}"),
-        (Some(n), None) => format!("Pruned {n} {what}"),
-        (None, Some(s)) => format!("Pruned {what}, reclaimed {s}"),
-        (None, None) => format!("Pruned {what}; the engine did not say what was removed"),
+        (0, None | Some(0)) => format!("No {what} to prune"),
+        (0, Some(b)) => format!("No {what} removed, reclaimed {}", super::model::format_bytes(b)),
+        (n, Some(b)) => format!("Pruned {n} {what}, reclaimed {}", super::model::format_bytes(b)),
+        (n, None) => format!("Pruned {n} {what}"),
     }
 }
 
@@ -2127,13 +2130,28 @@ mod tests {
     #[test]
     fn a_prune_says_only_what_the_engine_said() {
         let mib = Some(5 << 20);
-        assert_eq!(pruned("containers", Some(3), mib), "Pruned 3 containers, reclaimed 5.0 MB");
-        assert_eq!(pruned("containers", Some(3), None), "Pruned 3 containers", "no size given: no \"reclaimed 0 B\"");
-        assert_eq!(pruned("containers", Some(3), Some(-1)), "Pruned 3 containers", "a size that cannot be: not given");
-        assert_eq!(pruned("images", None, mib), "Pruned images, reclaimed 5.0 MB", "no list: no count");
-        assert_eq!(pruned("images", None, None), "Pruned images; the engine did not say what was removed");
-        assert_eq!(pruned("volumes", Some(0), None), "No volumes to prune");
-        assert_eq!(pruned("volumes", Some(0), Some(0)), "No volumes removed, reclaimed 0 B", "the engine said 0: a reading");
+        assert_eq!(pruned("containers", 3, mib), "Pruned 3 containers, reclaimed 5.0 MB");
+        assert_eq!(pruned("containers", 3, Some(0)), "Pruned 3 containers, reclaimed 0 B", "the engine said 0: a reading");
+        assert_eq!(pruned("networks", 3, None), "Pruned 3 networks", "no size given: no \"reclaimed 0 B\"");
+        assert_eq!(pruned("containers", 3, Some(-1)), "Pruned 3 containers", "a size that cannot be: not given");
+        assert_eq!(pruned("volumes", 0, Some(0)), "No volumes to prune", "what the engine says when there was nothing");
+        assert_eq!(pruned("networks", 0, None), "No networks to prune");
+        assert_eq!(pruned("images", 0, mib), "No images removed, reclaimed 5.0 MB");
+    }
+
+    /// Rule 68 on the engine's own reply: a prune that removed nothing sends its list as `null`
+    /// (`{"ContainersDeleted":null,"SpaceReclaimed":0}`, a Go nil slice without `omitempty`): that
+    /// is "nothing to prune", not a prune of an unknown number ("Pruned containers, reclaimed 0 B",
+    /// or for networks "the engine did not say what was removed", as the first take of #269 read it).
+    #[test]
+    fn an_empty_prune_reply_is_nothing_to_prune() {
+        let r: api::ContainerPruneResponse = serde_json::from_str(r#"{"ContainersDeleted":null,"SpaceReclaimed":0}"#).unwrap();
+        assert_eq!(r.containers_deleted, None, "bollard reads the engine's null as no list");
+        assert_eq!(pruned("containers", removed(&r.containers_deleted), r.space_reclaimed), "No containers to prune");
+        let r: api::NetworkPruneResponse = serde_json::from_str(r#"{"NetworksDeleted":null}"#).unwrap();
+        assert_eq!(pruned("networks", removed(&r.networks_deleted), None), "No networks to prune");
+        let r: api::VolumePruneResponse = serde_json::from_str(r#"{"VolumesDeleted":["a","b"],"SpaceReclaimed":1024}"#).unwrap();
+        assert_eq!(pruned("volumes", removed(&r.volumes_deleted), r.space_reclaimed), "Pruned 2 volumes, reclaimed 1.0 KB");
     }
 
     /// Rule 71: a start or stop of a container that is in that state already is information,
