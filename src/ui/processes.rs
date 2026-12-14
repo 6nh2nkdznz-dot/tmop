@@ -3566,7 +3566,7 @@ mod tests {
 /// Sorting with figures TMOP could not read (#243, rule 48) and group figures from members some
 /// of which have none (rule 47), for any mix of readings.
 #[cfg(test)]
-mod reading_props {
+mod props {
     use super::*;
     use proptest::prelude::*;
 

@@ -194,7 +194,7 @@ text line for line, so a change in what is printed is always deliberate: change 
 text in the same commit.
 
 ```sh
-cargo test --locked --lib -- metrics::reading dump:: pro::recorder pro::power alerts:: ui::processes::reading_props   # the readings
+cargo test --locked --lib -- metrics::reading dump:: pro::recorder pro::power alerts:: ui::processes::props   # the readings
 ```
 
 ## Measuring coverage
