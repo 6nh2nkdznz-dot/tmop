@@ -7,12 +7,13 @@
 use super::terminal_tab::{body_rect, terminal_tab, TerminalSessions};
 use super::tables::{self, Act, Intent};
 use super::{now_unix, DockerUi, Snap, Tab};
-use crate::docker::backend::{err_text, Backend, Engine, NoticeKind, Task};
+use crate::docker::backend::{err_text, Backend, Engine, NoticeKind, Task, STATS_STEP};
 use crate::docker::exec::ExecOptions;
 use crate::docker::files::{self, Entry, Target, VolumeBrowser};
 use crate::docker::logs::{self, LogBuffer, LogSession, Stream, DEFAULT_TAIL};
 use crate::docker::model::{format_age, format_bytes, Container, EngineStatus, StatsSample};
-use crate::metrics::Series;
+use crate::metrics::{Clock, Series, Stamp};
+use crate::ui::graph_map;
 use crate::process::format_rate;
 use crate::ui::icons::IconCache;
 use crate::ui::kit;
@@ -24,7 +25,7 @@ use crate::ui::{App, FrameData};
 use eframe::egui::{self, pos2, text::LayoutJob, text::TextFormat, vec2, Align, Align2, Color32, Layout, Rect, RichText, Stroke};
 use crate::ui::widgets::ScrollArea029 as _;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -129,7 +130,7 @@ struct InspectState {
     error: Option<String>,
 }
 
-/// Graph history of one container, copied from the worker.
+/// Graph history of one container, copied from the worker, and when each sample was taken.
 struct StatsGraphs {
     cpu: Series,
     mem: Series,
@@ -137,6 +138,14 @@ struct StatsGraphs {
     tx: Series,
     read: Series,
     write: Series,
+    times: VecDeque<Stamp>,
+}
+
+impl StatsGraphs {
+    /// Where the samples sit in time (#256): by the engine's stamps, a gap where samples are missing.
+    fn clock(&self) -> Option<Clock<'_>> {
+        Clock::new(&self.times, STATS_STEP)
+    }
 }
 
 #[derive(Default)]
@@ -969,6 +978,7 @@ fn stats_graphs(state: &mut StatsState, backend: Option<&Backend>, id: &str) -> 
                 tx: s.net_tx.clone(),
                 read: s.blk_read.clone(),
                 write: s.blk_write.clone(),
+                times: s.times.clone(),
             })
         });
         state.id = id.to_string();
@@ -986,15 +996,18 @@ fn stats_tab(app: &App, ui: &egui::Ui, rect: Rect, fd: &FrameData<'_>, running: 
         kit::empty_state(&p, rect, &pal, text);
         return;
     };
+    // A figure the engine did not send, and the rates and CPU share of the first message, are no
+    // reading: a dash, never 0 (#256).
+    let pct = |v: f32| format!("{v:.1} %");
     let items: Vec<(String, String, bool, Option<egui::Color32>)> = vec![
-        ("CPU".to_string(), format!("{:.1} %", s.cpu_pct)),
-        ("Memory".to_string(), format!("{} / {}", format_bytes(s.mem_used), format_bytes(s.mem_limit))),
-        ("Memory %".to_string(), format!("{:.1} %", s.mem_pct)),
-        ("Net rx".to_string(), format_rate(s.net_rx_bps)),
-        ("Net tx".to_string(), format_rate(s.net_tx_bps)),
-        ("Block read".to_string(), format_rate(s.blk_read_bps)),
-        ("Block write".to_string(), format_rate(s.blk_write_bps)),
-        ("PIDs".to_string(), s.pids.to_string()),
+        ("CPU".to_string(), s.cpu().text(pct)),
+        ("Memory".to_string(), format!("{} / {}", s.mem_used().text(format_bytes), s.mem_limit().text(format_bytes))),
+        ("Memory %".to_string(), s.mem_pct().text(pct)),
+        ("Net rx".to_string(), s.net_rx().text(format_rate)),
+        ("Net tx".to_string(), s.net_tx().text(format_rate)),
+        ("Block read".to_string(), s.blk_read().text(format_rate)),
+        ("Block write".to_string(), s.blk_write().text(format_rate)),
+        ("PIDs".to_string(), s.pids().text(|v| v.to_string())),
     ]
     .into_iter()
     .map(|(k, v)| (k, v, true, None))
@@ -1018,38 +1031,44 @@ fn stats_tab(app: &App, ui: &egui::Ui, rect: Rect, fd: &FrameData<'_>, running: 
     let top = kit::hsplit(rows[0], &[1.0, 1.0], 16.0);
     let bottom = kit::hsplit(rows[1], &[1.0, 1.0], 16.0);
 
+    // The value above each graph is its newest drawn sample (rule 31), a dash without a reading.
+    let now = |s: &Series| graph_map::current(&s.values);
+    let pct_now = |s: &Series| now(s).map_or_else(|| crate::metrics::reading::NONE_TEXT.to_string(), pct);
+    let rate_now = |s: &Series| now(s).map_or_else(|| crate::metrics::reading::NONE_TEXT.to_string(), |v| format_rate(v as f64));
+    let clock = g.clock();
     let cpu = [GraphLine { series: &g.cpu, color: fd.metric("cpu"), range: (0.0, 100.0) }];
-    graph_cell(app, ui, top[0], fd, "CPU %", &format!("{:.1} %", s.cpu_pct), cpu.into());
+    graph_cell(app, ui, top[0], fd, "CPU %", &pct_now(&g.cpu), cpu.into(), clock);
     let mem = [GraphLine { series: &g.mem, color: fd.metric("memory"), range: (0.0, 100.0) }];
-    graph_cell(app, ui, top[1], fd, "Memory %", &format!("{:.1} %", s.mem_pct), mem.into());
+    graph_cell(app, ui, top[1], fd, "Memory %", &pct_now(&g.mem), mem.into(), clock);
 
-    let net_max = g.rx.max().max(g.tx.max()).max(1024.0);
+    let net_max = graph_map::peak(&g.rx.values, 0.0).max(graph_map::peak(&g.tx.values, 0.0)).max(1024.0);
     let net_color = fd.metric("network");
     let net = [
         GraphLine { series: &g.rx, color: net_color, range: (0.0, net_max) },
         GraphLine { series: &g.tx, color: theme::lighten(net_color, 0.35), range: (0.0, net_max) },
     ];
-    graph_cell(app, ui, bottom[0], fd, "Network rx / tx", &format!("{} / {}", format_rate(s.net_rx_bps), format_rate(s.net_tx_bps)), net.into());
+    graph_cell(app, ui, bottom[0], fd, "Network rx / tx", &format!("{} / {}", rate_now(&g.rx), rate_now(&g.tx)), net.into(), clock);
 
-    let disk_max = g.read.max().max(g.write.max()).max(1024.0);
+    let disk_max = graph_map::peak(&g.read.values, 0.0).max(graph_map::peak(&g.write.values, 0.0)).max(1024.0);
     let disk_color = fd.metric("disk");
     let disk = [
         GraphLine { series: &g.read, color: disk_color, range: (0.0, disk_max) },
         GraphLine { series: &g.write, color: theme::lighten(disk_color, 0.35), range: (0.0, disk_max) },
     ];
-    graph_cell(app, ui, bottom[1], fd, "Block read / write", &format!("{} / {}", format_rate(s.blk_read_bps), format_rate(s.blk_write_bps)), disk.into());
+    graph_cell(app, ui, bottom[1], fd, "Block read / write", &format!("{} / {}", rate_now(&g.read), rate_now(&g.write)), disk.into(), clock);
 }
 
 /// One graph with a title and the current value above it.
-fn graph_cell(app: &App, ui: &egui::Ui, rect: Rect, fd: &FrameData<'_>, title: &str, value: &str, lines: Vec<GraphLine<'_>>) {
+#[allow(clippy::too_many_arguments)]
+fn graph_cell(app: &App, ui: &egui::Ui, rect: Rect, fd: &FrameData<'_>, title: &str, value: &str, lines: Vec<GraphLine<'_>>, clock: Option<Clock<'_>>) {
     let p = ui.painter().clone();
     p.text(pos2(rect.left(), rect.top()), Align2::LEFT_TOP, title, theme::ui(12.0), fd.pal.text_dim);
     p.text(pos2(rect.right(), rect.top()), Align2::RIGHT_TOP, value, theme::mono(12.0), fd.pal.text);
     let area = Rect::from_min_max(pos2(rect.left(), rect.top() + 18.0), rect.max);
-    // The stats arrive from the engine on their own clock: not moved by the sampler's phase.
-    // TODO(#242): place them by the time each stats sample came (stamps beside `StatsGraphs`);
-    // until then they sit one update apart, as before.
-    let g: Graph<'_> = app.graph(lines, fd).unsynced();
+    // The stats arrive from the engine on their own clock: not moved by the sampler's phase, and
+    // placed by when the engine took each sample (#256), with a gap where samples are missing.
+    let mut g: Graph<'_> = app.graph(lines, fd).unsynced();
+    g.clock = clock;
     widgets::draw_graph(&p, area, &g);
 }
 

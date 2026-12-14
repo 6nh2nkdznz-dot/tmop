@@ -148,6 +148,25 @@ cargo test --locked --lib ui::graph_map                       # the graph rules,
 PROPTEST_RNG_SEED=7 PROPTEST_CASES=5000 cargo test --locked --lib ui::graph_map   # search further
 ```
 
+Rules 60-62 (#256) extend the list to samples taken on other clocks. A recording's rows are
+placed by the local time written in each row: the rows of one second spread over it, a gap where
+the spacing is more than twice the usual one plus a second (TMOP closed, the PC asleep,
+recording paused), a clock set back (the end of summer time) is a gap but never moves the axis
+back, and the time labels and the readout print the recorded time of the nearest row. A long
+recording is drawn dense: per pixel column at most four points (first, lowest, highest, last), so
+the drawing cost does not grow with the number of rows and no peak is lost. Rules 63-65, written
+out at the top of `src/docker/backend.rs`, cover the container stats: rates over the engine's own
+`read` stamps, the first message of a stream without a rate, a gap where a message was missed or
+came late (against the container's own typical interval, so Podman's 5 s stream or a busy engine
+is one line) or a new stream began, and totals over the containers that have the figure (a
+container without networking does not make the network total "—"). They are checked in `src/ui/graph_map/props.rs`, `src/docker/backend.rs`,
+`src/docker/model.rs` and `src/ui/recorder_page.rs` (a recording in the 0.24.0 format), and
+against a real engine in `tests/docker_stats.rs` (a Docker suite, see above).
+
+```sh
+cargo test --locked --lib -- ui::graph_map docker:: recorder_page   # rules 60-65
+```
+
 Settings, the regression file (`proptest-regressions/ui/graph_map/props.txt`) and the named
 regression tests work as for the core's rules above. What these tests do not see is the
 painting itself (line width, glow, fill, the easing of an auto-scaled top); for a change there,

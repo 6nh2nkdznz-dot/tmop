@@ -564,3 +564,241 @@ fn the_whole_chain_gives_the_expected_points_and_text() {
     assert_eq!(hover(&at, 8, 331.0).map(|h| h.age), Some(3));
     assert_eq!(hover(&at, 8, 329.0).map(|h| h.age), Some(4));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Rules 60-62: recordings by their wall-clock time, clocks that jump, dense series (#256)
+// ---------------------------------------------------------------------------------------------
+
+/// What happens between two stretches of a recording.
+#[derive(Clone, Copy, Debug)]
+enum Break {
+    /// Nothing: the sampling rate may change, the recording goes on.
+    None,
+    /// Interrupted for this many seconds (TMOP closed, a sleep, recording paused, the clock set
+    /// forward): at least 20 s, up to three days.
+    Pause(f64),
+    /// The clock went back by this many seconds (set back, the end of summer time).
+    Back(f64),
+}
+
+/// A recording as stretches of rows taken at a steady interval (with a little jitter), each
+/// at least six rows long, and what lies between them.
+#[derive(Clone, Debug)]
+struct Recording {
+    stretches: Vec<(f64, usize, Vec<f64>)>,
+    breaks: Vec<Break>,
+}
+
+fn recording() -> impl Strategy<Value = Recording> {
+    let interval = prop_oneof![Just(0.25f64), Just(0.5), Just(1.0), Just(2.0), Just(5.0)];
+    let stretch = (interval, 6..40usize).prop_flat_map(|(iv, n)| (Just(iv), Just(n), prop::collection::vec(0.0..0.3f64, n)));
+    let brk = prop_oneof![3 => Just(Break::None), 3 => (20.0..259_200.0f64).prop_map(Break::Pause), 1 => prop_oneof![Just(3600.0f64), 1.0..7200.0f64].prop_map(Break::Back)];
+    (prop::collection::vec(stretch, 1..5), prop::collection::vec(brk, 4)).prop_map(|(stretches, breaks)| Recording { stretches, breaks })
+}
+
+impl Recording {
+    /// The recorded times (to the second) and, for each row, what lies before it: `Some(break)`
+    /// for the first row of a stretch after the first.
+    fn rows(&self) -> (Vec<Option<i64>>, Vec<Option<Break>>) {
+        let mut t = 1_797_242_400.0; // 2026-12-14 10:00:00
+        let (mut secs, mut before) = (Vec::new(), Vec::new());
+        for (i, (iv, n, jitter)) in self.stretches.iter().enumerate() {
+            let brk = (i > 0).then(|| self.breaks[i - 1]);
+            match brk {
+                Some(Break::Pause(s)) => t += s,
+                Some(Break::Back(s)) => t -= s,
+                _ => {}
+            }
+            for (k, j) in jitter.iter().enumerate().take(*n) {
+                secs.push(Some((t + j * iv).floor() as i64));
+                before.push(if k == 0 { brk } else { None });
+                t += iv;
+            }
+        }
+        (secs, before)
+    }
+}
+
+/// Each row's recorded time spread over its second, as rule 61 says, worked out here row by row.
+fn spread(secs: &[Option<i64>]) -> Vec<f64> {
+    secs.iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let s = s.expect("a time");
+            let first = (0..=i).rev().take_while(|k| secs[*k] == Some(s)).count() - 1;
+            let count = secs[i - first..].iter().take_while(|x| **x == Some(s)).count();
+            s as f64 + first as f64 / count as f64
+        })
+        .collect()
+}
+
+/// A history of a dense series (values, NaN and gaps) for the decimation tests.
+fn dense_history(values: &[f32], gaps: &[bool]) -> History {
+    let mut h = History::new(values.len().max(2));
+    let mut t = 0.0;
+    for (v, g) in values.iter().zip(gaps) {
+        t += if *g { 30.0 } else { 1.0 };
+        let mut snap = Snapshot::default();
+        snap.cpu.total_pct = Some(*v);
+        h.push_at(&snap, t, Some(Duration::from_secs(1)));
+    }
+    h
+}
+
+proptest! {
+    #![proptest_config(config(CASES))]
+
+    /// Rules 60 and 61 on a recording: the axis rises; a row sits after the row before by just
+    /// as long as their recorded times (spread over the second) say; there is a gap exactly where
+    /// the recording was interrupted or the clock went back, never inside a stretch, also where
+    /// the sampling rate changes; after a step back the axis goes on by one typical spacing.
+    #[test]
+    fn recorded_rows_sit_at_their_time(rec in recording()) {
+        let (secs, before) = rec.rows();
+        let w = wall_times(&secs);
+        let wall = spread(&secs);
+        prop_assert_eq!(w.stamps.len(), secs.len());
+        prop_assert!(!w.stamps[0].gap);
+        for k in 1..secs.len() {
+            let (a, b) = (w.stamps[k - 1], w.stamps[k]);
+            prop_assert!(b.t > a.t, "the axis rises at row {}: {} then {}", k, a.t, b.t);
+            let d = wall[k] - wall[k - 1];
+            match before[k] {
+                Some(Break::Back(_)) if d <= 0.0 => {
+                    prop_assert!(b.gap, "row {}: the clock went back by {}", k, -d);
+                    // The longest interval is 5 s; with jitter and the rounding to the second, two
+                    // rows lie at most 7 s apart.
+                    prop_assert!(b.t - a.t <= 7.0 + 1e-9, "a step back adds one typical spacing, not {}", b.t - a.t);
+                }
+                Some(Break::Pause(_)) => {
+                    prop_assert!(b.gap, "row {}: interrupted for {} s", k, d);
+                    prop_assert!((b.t - a.t - d).abs() < 1e-6, "the interruption keeps its length");
+                }
+                _ => {
+                    prop_assert!(!b.gap, "row {}: no gap inside a recording ({} s after the one before)", k, d);
+                    prop_assert!((b.t - a.t - d).abs() < 1e-6, "row {}: {} s on the axis for {} s recorded", k, b.t - a.t, d);
+                }
+            }
+        }
+    }
+
+    /// Rule 60 for the labels: a label anywhere on the graph, printed as the nearest row's time
+    /// plus the distance to it, lies between the recorded times of the rows on either side (where
+    /// the clock did not go back between them), and at a row it is that row's time.
+    #[test]
+    fn time_labels_agree_with_the_rows(rec in recording(), width in 40.0..1600.0f32, f in 0.0..=1.0f32) {
+        let (secs, _) = rec.rows();
+        let w = wall_times(&secs);
+        let wall = spread(&secs);
+        let n = secs.len();
+        let clock = w.clock().expect("a clock");
+        let rect = Rect::from_min_size(pos2(10.0, 0.0), egui::vec2(width, 100.0));
+        let at = Placement { clock: Some(clock), axis: TimeAxis::new(rect.right(), width, fit_px(width, n, Some(clock)), 1), offset: 0.0 };
+        let x = rect.left() + f * width;
+        let (age, off) = time_at(&at, n, x).expect("inside the recording");
+        let label = wall[n - 1 - age] + off;
+        // The rows on either side of x on the axis.
+        let u = (rect.right() - x) as f64 / at.axis.px_per_update() as f64 * clock.step() as f64;
+        let t_x = w.stamps[n - 1].t - u;
+        let right = w.stamps.iter().position(|s| s.t >= t_x - 1e-6).unwrap_or(n - 1);
+        let left = right.saturating_sub(1);
+        let forward = wall[right] >= wall[left];
+        if forward && right > 0 {
+            let tol = 1e-3 * (1.0 + (w.stamps[n - 1].t / width as f64));
+            prop_assert!(label >= wall[left] - tol && label <= wall[right] + tol, "label {} between rows {} and {}", label, wall[left], wall[right]);
+        }
+        // At a row, the label is its time.
+        let row_x = at.axis.x_of(clock.age(n - 1 - right));
+        if let Some((a2, off2)) = time_at(&at, n, row_x) {
+            if a2 == n - 1 - right {
+                prop_assert!(off2.abs() < 1e-2 * (1.0 + w.stamps[n - 1].t / width as f64), "at its row the label is that row's time ({} off)", off2);
+            }
+        }
+    }
+
+    /// Rule 62: drawn dense, each run keeps every column's highest and lowest value, at most four
+    /// points per column, each a point of the plain trace; the same runs and dots as the plain
+    /// trace (a gap stays a gap).
+    #[test]
+    fn a_dense_trace_keeps_every_peak(
+        values in prop::collection::vec(prop_oneof![10 => 0.0..100.0f32, 1 => Just(f32::NAN)], 1..2000),
+        gap_at in prop::collection::vec(prop::bool::weighted(0.01), 2000),
+        width in 4.0..400.0f32,
+    ) {
+        let h = dense_history(&values, &gap_at[..values.len()]);
+        let rect = Rect::from_min_size(pos2(-50.0, 0.0), egui::vec2(width, 80.0));
+        let clock = h.sample_clock();
+        let n = h.cpu.values.len();
+        let at = Placement { clock, axis: TimeAxis::new(rect.right(), width, fit_px(width, n, clock), 1), offset: 0.0 };
+        let scale = YScale::new((0.0, 100.0));
+        let (mut plain, mut dense) = (Trace::default(), Trace::default());
+        trace(&mut plain, &h.cpu.values, &at, rect, scale, false);
+        trace_dense(&mut dense, &h.cpu.values, &at, rect, scale);
+        prop_assert_eq!(plain.runs.len(), dense.runs.len(), "the same runs");
+        for ((pp, pr), (dp, dr)) in plain.iter().zip(dense.iter()) {
+            prop_assert_eq!((pr.dot, pr.current), (dr.dot, dr.current));
+            let mut cols: std::collections::BTreeMap<i64, (Vec<f32>, usize)> = Default::default();
+            for q in pp {
+                cols.entry(q.x.floor() as i64).or_default().0.push(q.y);
+            }
+            for q in dp {
+                prop_assert!(pp.contains(q), "{:?} is a point of the plain trace", q);
+                let c = cols.get_mut(&(q.x.floor() as i64)).expect("a column of the plain trace");
+                c.1 += 1;
+            }
+            for (col, (ys, drawn)) in &cols {
+                prop_assert!(*drawn >= 1 && *drawn <= 4, "column {}: {} points", col, drawn);
+                let in_col = |y: &f32| dp.iter().any(|q| q.x.floor() as i64 == *col && q.y == *y);
+                let hi = ys.iter().copied().fold(f32::INFINITY, f32::min);
+                let lo = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                prop_assert!(in_col(&hi) && in_col(&lo), "column {}: the peak and the dip are drawn", col);
+            }
+        }
+        let cols = width.ceil() as usize + 2;
+        prop_assert!(dense.pts.len() <= 4 * cols * dense.runs.len().max(1), "{} points for {} columns", dense.pts.len(), cols);
+    }
+}
+
+/// Rule 60 at a named case: the end of summer time (the clock goes back an hour) in the middle of
+/// a recording at 1 s. The line breaks there but the axis goes on by one second, the hour is not
+/// drawn twice, and the labels on each side print the time the rows were written with.
+#[test]
+fn the_end_of_summer_time_is_a_gap_not_an_hour_back() {
+    let start = 1_797_242_400i64; // 10:00:00
+    let mut secs: Vec<Option<i64>> = (0..10).map(|k| Some(start + k)).collect();
+    secs.extend((0..10).map(|k| Some(start - 3600 + 10 + k)));
+    let w = wall_times(&secs);
+    assert!(w.stamps[10].gap && !w.stamps[9].gap && !w.stamps[11].gap);
+    assert_eq!(w.stamps[10].t - w.stamps[9].t, 1.0, "one typical step on");
+    assert_eq!(w.stamps[19].t, 19.0);
+    let clock = w.clock().expect("a clock");
+    let at = Placement { clock: Some(clock), axis: TimeAxis::new(190.0, 190.0, 10.0, 1), offset: 0.0 };
+    let label = |x: f32| time_at(&at, 20, x).map(|(age, off)| secs[19 - age].unwrap() + off.round() as i64);
+    assert_eq!(label(0.0), Some(start), "the first row: 10:00:00");
+    assert_eq!(label(90.0), Some(start + 9), "the last row before: 10:00:09");
+    assert_eq!(label(100.0), Some(start - 3600 + 10), "the first row after: 09:00:10");
+    assert_eq!(label(190.0), Some(start - 3600 + 19));
+}
+
+/// Rule 61 at named cases: a recording at 250 ms written to the second spreads each second's rows
+/// over it; a sleep of 20 minutes is a gap of 20 minutes; a pause of one sample's worth is not.
+#[test]
+fn rows_of_one_second_spread_and_a_sleep_is_a_gap() {
+    let s = 1_797_242_400i64;
+    let mut secs: Vec<Option<i64>> = (0..12).map(|k| Some(s + k / 4)).collect();
+    let w = wall_times(&secs);
+    assert_eq!(w.step, 0.25);
+    assert!(w.stamps.iter().all(|x| !x.gap));
+    assert_eq!(w.stamps.iter().map(|x| x.t).collect::<Vec<_>>(), (0..12).map(|k| k as f64 * 0.25).collect::<Vec<_>>());
+    secs.extend((0..8).map(|k| Some(s + 3 + 1200 + k / 4)));
+    let w = wall_times(&secs);
+    assert!(w.stamps[12].gap);
+    assert_eq!(w.stamps[12].t - w.stamps[11].t, 1200.25);
+    // At 1 s, one row missing (2 s apart) is not a gap; four missing (5 s) is.
+    let one: Vec<Option<i64>> = [0, 1, 2, 4, 5, 6, 7, 8, 13, 14, 15, 16].iter().map(|k| Some(s + k)).collect();
+    let w = wall_times(&one);
+    assert_eq!(w.stamps.iter().map(|x| x.gap).collect::<Vec<_>>(), [false, false, false, false, false, false, false, false, true, false, false, false]);
+    // A row whose time does not read: after a gap, one step on.
+    let w = wall_times(&[Some(s), Some(s + 1), None, Some(s + 3), Some(s + 4)]);
+    assert_eq!(w.stamps.iter().map(|x| (x.t, x.gap)).collect::<Vec<_>>(), [(0.0, false), (1.0, false), (2.0, true), (3.0, true), (4.0, false)]);
+}
