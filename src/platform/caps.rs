@@ -248,6 +248,8 @@ mod tests {
     fn windows_only_features_are_off_elsewhere_and_delete_needs_a_classifier() {
         for c in [Caps::LINUX, Caps::MACOS, Caps::OTHER] {
             assert!(!(c.taskmgr_replace || c.tray || c.engine || c.volcache || c.mft || c.elevate_relaunch || c.run_task_admin || c.screensaver || c.pawnio || c.proc.network));
+            // Only Windows has sign-in sessions: elsewhere no Session column or detail row shows 0 (#243).
+            assert!(!c.proc.session);
         }
         // Disk Space deletes where the protected-paths classifier, the Trash and the clean up
         // categories exist (Windows, Linux, macOS); never on a target without them.
