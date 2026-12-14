@@ -109,13 +109,14 @@
 //!     system may not give: its "unknown" values (Windows: a charge of 255, a rate of
 //!     `BATTERY_UNKNOWN_RATE`, capacities of `BATTERY_UNKNOWN_CAPACITY`; Linux: a missing
 //!     `capacity`, `power_now`/`current_now` or `energy_*`/`charge_*`; macOS: a missing charge or
-//!     amperage) and a charge outside 0-100 % are no reading, never 0 or 100 %: "—" in the
-//!     battery tile with no unit after it, `n/a` in `--dump`. A rate of 0 is shown only where
-//!     the system reported it (or said that no energy flows). Several batteries add up a figure
-//!     only when each has it. A machine without a battery shows no battery figures, only the
-//!     power source. The low-power mode's "on battery" takes no battery figure: it follows the
-//!     power source alone, and an unknown source counts as mains, so a missing reading never
-//!     switches it on. Checked in [`crate::pro::power`] and [`crate::dump`].
+//!     amperage) and a charge far outside 0-100 % are no reading, never 0 or 100 %: "—" in the
+//!     battery tile with no unit after it, `n/a` in `--dump`. A charge just over 100 % (up to
+//!     110: a fuel gauge past the full charge it learned) is 100 %. A rate of 0 is shown only
+//!     where the system reported it (or said that no energy flows). Several batteries add up a
+//!     figure only when each has it, and their time left is all their energy at their combined
+//!     rate. A machine without a battery shows no battery figures, only the power source. The
+//!     low-power mode's "on battery" takes no battery figure: it follows the power source alone,
+//!     and an unknown source counts as mains, so a missing reading never switches it on. Checked in [`crate::pro::power`] and [`crate::dump`].
 
 /// The text for no reading.
 pub const NONE_TEXT: &str = "\u{2014}";

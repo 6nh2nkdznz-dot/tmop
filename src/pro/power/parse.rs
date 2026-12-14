@@ -40,11 +40,10 @@ pub fn supply(attr: Attr) -> Supply {
         let watts = num("power_now").map(|v| v.unsigned_abs() as f64 / 1e6).or_else(|| Some(num("current_now")?.unsigned_abs() as f64 / 1e6 * volts?));
         let status = attr("status").unwrap_or_default();
         let charging = status == "Charging";
-        // A capacity out of 0-100 is no reading (#243, rule 49); without one, the charge from the
-        // energies (a gauge a little over its learned full reads 100).
+        // The capacity, else the charge from the energies, as `charge_percent` reads a percent.
         let percent = match num("capacity") {
-            Some(c) => u8::try_from(c).ok().filter(|c| *c <= 100),
-            None => now.zip(full.filter(|f| *f > 0.0)).map(|(n, f)| (n / f * 100.0).round().clamp(0.0, 100.0) as u8),
+            Some(c) => charge_percent(c),
+            None => now.zip(full.filter(|f| *f > 0.0)).and_then(|(n, f)| charge_percent((n / f * 100.0).round() as i64)),
         };
         let mw = watts.map(|w| (w * 1000.0).round() as i32);
         let rate_mw = match status.as_str() {
@@ -74,6 +73,21 @@ pub fn supply(attr: Attr) -> Supply {
     s
 }
 
+/// The most a fuel gauge may report over 100 % and still be read as full.
+pub const CHARGE_OVERSHOOT: i64 = 110;
+
+/// A battery charge in percent as a system reports it (#243, rule 49): 0-100 as it is; a little
+/// over 100 (up to [`CHARGE_OVERSHOOT`]: a fuel gauge just past the full charge it learned, which
+/// upower shows as 100 % and the energy figures give anyway) is 100; anything else (Windows' 255
+/// for "unknown", a negative or far-off value) is no reading.
+pub fn charge_percent(v: i64) -> Option<u8> {
+    match v {
+        0..=100 => u8::try_from(v).ok(),
+        101..=CHARGE_OVERSHOOT => Some(100),
+        _ => None,
+    }
+}
+
 /// The AC state and the combined battery of all supplies.
 pub fn combine(supplies: &[Supply]) -> (Option<bool>, Option<Battery>) {
     let batteries: Vec<&Battery> = supplies.iter().filter_map(|s| s.battery.as_ref()).collect();
@@ -91,14 +105,20 @@ pub fn combine(supplies: &[Supply]) -> (Option<bool>, Option<Battery>) {
                 (Some(n), Some(f)) if f > 0 => Some((n as u64 * 100 / f as u64).min(100) as u8),
                 _ => many.iter().map(|b| b.charge().value()).sum::<Option<u32>>().map(|s| (s / many.len() as u32) as u8),
             };
+            let rate_mw: Option<i32> = many.iter().map(|b| b.rate_mw).sum();
             Some(Battery {
                 percent,
                 charging: many.iter().any(|b| b.charging),
-                rate_mw: many.iter().map(|b| b.rate_mw).sum(),
+                rate_mw,
                 remaining_mwh: now,
                 full_mwh: full,
-                // The batteries that give a time (one discharging while the other waits).
-                seconds_left: many.iter().filter_map(|b| b.seconds_left).reduce(|a, b| a + b),
+                // All the energy at the combined rate, only when every battery gives both: a sum
+                // of the times some batteries give would pass for the whole (one discharging
+                // while the other waits has no time of its own; rule 49).
+                seconds_left: match (now, rate_mw) {
+                    (Some(e), Some(r)) if r < -50 => u32::try_from(u64::from(e) * 3600 / u64::from(r.unsigned_abs())).ok(),
+                    _ => None,
+                },
                 // Design capacities are summed like the full charges, but only when every
                 // battery reports one (a partial sum would understate the design and inflate
                 // the health). No single cycle count describes several batteries: none is shown.
@@ -179,13 +199,13 @@ pub fn parse_pmset_batt(text: &str) -> (Option<bool>, Option<Battery>) {
     let line = text.lines().find(|l| l.contains("InternalBattery") || (l.contains('%') && l.contains(';')));
     let Some(line) = line else { return (ac, None) };
     let parts: Vec<&str> = line.split(['\t', ';']).map(str::trim).collect();
-    // A charge pmset leaves out, or one out of 0-100, is no reading; the battery is still there
-    // (#243, rule 49).
+    // A charge pmset leaves out, or one `charge_percent` does not take, is no reading; the battery
+    // is still there (#243, rule 49).
     let percent = parts.iter().find_map(|p| p.strip_suffix('%').and_then(|n| n.rsplit(' ').next()?.parse::<u32>().ok()));
     if percent.is_none() && !line.contains("InternalBattery") {
         return (ac, None);
     }
-    let percent = percent.filter(|p| *p <= 100).map(|p| p as u8);
+    let percent = percent.and_then(|p| charge_percent(i64::from(p)));
     let state = parts.iter().find(|p| ["charging", "discharging", "charged", "finishing charge", "AC attached"].iter().any(|s| p.starts_with(s))).copied().unwrap_or("");
     let left = parts.iter().find_map(|p| {
         let t = p.split_whitespace().next()?;
@@ -317,7 +337,7 @@ pub const BATTERY_UNKNOWN_RATE: u32 = 0x8000_0000;
 
 /// The Windows battery from the two calls, `None` without a system battery (`BatteryFlag` 128 no
 /// battery, 255 unknown). Each of the system's "unknown" values is no reading (#243, rule 49):
-/// a `BatteryLifePercent` of 255 (or anything above 100), a rate of [`BATTERY_UNKNOWN_RATE`], a
+/// a `BatteryLifePercent` of 255 (or anything else [`charge_percent`] does not take), a rate of [`BATTERY_UNKNOWN_RATE`], a
 /// capacity of [`BATTERY_UNKNOWN`] (or 0 for the full charge), a `BatteryLifeTime` of
 /// 0xFFFFFFFF; without `SystemBatteryState` the rate and capacities are none and charging comes
 /// from `BatteryFlag` (8). A rate of 0 is the system's own figure and stays 0.
@@ -327,7 +347,7 @@ pub fn windows_battery(st: WinStatus, state: Option<WinState>) -> Option<Battery
     }
     let cap = |v: u32| (v != BATTERY_UNKNOWN).then_some(v);
     Some(Battery {
-        percent: (st.life_percent <= 100).then_some(st.life_percent),
+        percent: charge_percent(i64::from(st.life_percent)),
         charging: state.map_or(st.battery_flag & 8 != 0, |s| s.charging),
         rate_mw: state.and_then(|s| (s.rate != BATTERY_UNKNOWN_RATE).then_some(s.rate as i32)),
         remaining_mwh: state.and_then(|s| cap(s.remaining_capacity)),
@@ -562,8 +582,11 @@ mod tests {
         assert_eq!((b.percent, b.rate_mw, b.remaining_mwh, b.full_mwh, b.seconds_left), (None, None, None, None, None));
         assert_eq!(b.charge().value(), None);
         // A full charge of 0 is a driver that does not know it; a rate of 0 is the system's own.
-        let b = windows_battery(WinStatus { life_percent: 101, ..st }, Some(WinState { max_capacity: 0, remaining_capacity: 0, rate: 0, ..state })).unwrap();
+        let b = windows_battery(WinStatus { life_percent: 120, ..st }, Some(WinState { max_capacity: 0, remaining_capacity: 0, rate: 0, ..state })).unwrap();
         assert_eq!((b.percent, b.rate_mw, b.remaining_mwh, b.full_mwh), (None, Some(0), Some(0), None));
+        // A gauge just past its learned full reads 100, on every system alike.
+        assert_eq!(windows_battery(WinStatus { life_percent: 101, ..st }, None).unwrap().percent, Some(100));
+        assert_eq!([-1, 0, 100, 101, 110, 111, 255].map(charge_percent), [None, Some(0), Some(100), Some(100), Some(100), None, None]);
         // Discharging at 9.2 W, 0x...: the rate is signed.
         let b = windows_battery(WinStatus { life_percent: 64, life_time: 5400, ..st }, Some(WinState { rate: (-9200i32) as u32, max_capacity: 50_000, remaining_capacity: 32_000, ..state })).unwrap();
         assert_eq!((b.percent, b.rate_mw, b.remaining_mwh, b.full_mwh, b.seconds_left), (Some(64), Some(-9200), Some(32_000), Some(50_000), Some(5400)));
@@ -577,19 +600,31 @@ mod tests {
         // Linux: a battery without power_now/current_now, energy_* and capacity.
         let bare = supply(&sysfs(&[("type", "Battery"), ("status", "Discharging"), ("present", "1")])).battery.unwrap();
         assert_eq!((bare.percent, bare.rate_mw, bare.remaining_mwh, bare.full_mwh, bare.seconds_left), (None, None, None, None, None));
-        // A capacity out of 0-100 is no reading; "Full" or "Not charging" is a rate of 0.
+        // A capacity far out of 0-100 is no reading, one just over 100 (as some ThinkPads report
+        // after calibration) is full, as from the energies; "Full" or "Not charging" is a rate of 0.
         let odd = supply(&sysfs(&[("type", "Battery"), ("status", "Full"), ("capacity", "255")])).battery.unwrap();
         assert_eq!((odd.percent, odd.rate_mw), (None, Some(0)));
+        let over = supply(&sysfs(&[("type", "Battery"), ("status", "Full"), ("capacity", "103")])).battery.unwrap();
+        assert_eq!(over.percent, Some(100));
+        let over = supply(&sysfs(&[("type", "Battery"), ("status", "Full"), ("energy_now", "51000000"), ("energy_full", "50000000")])).battery.unwrap();
+        assert_eq!(over.percent, Some(100));
         let unknown = supply(&sysfs(&[("type", "Battery"), ("status", "Unknown"), ("capacity", "50"), ("power_now", "0")])).battery.unwrap();
         assert_eq!((unknown.percent, unknown.rate_mw), (Some(50), None));
         // A second battery without a rate or capacities: the sums are none, not partial.
         let full = supply(&sysfs(&[("type", "Battery"), ("status", "Discharging"), ("capacity", "80"), ("energy_now", "40000000"), ("energy_full", "50000000"), ("power_now", "12500000")]));
         let (_, both) = combine(&[full.clone(), Supply { kind: "Battery".into(), battery: Some(bare.clone()), ..Default::default() }]);
         let both = both.unwrap();
-        assert_eq!((both.percent, both.rate_mw, both.remaining_mwh, both.full_mwh), (None, None, None, None));
+        // Nor is the time left the first battery's alone (it was before).
+        assert_eq!((both.percent, both.rate_mw, both.remaining_mwh, both.full_mwh, both.seconds_left), (None, None, None, None, None));
         // The other battery's charge known as a percent only: the average of the percents.
-        let (_, both) = combine(&[full, Supply { kind: "Battery".into(), battery: Some(Battery { percent: Some(40), ..bare }), ..Default::default() }]);
+        let (_, both) = combine(&[full.clone(), Supply { kind: "Battery".into(), battery: Some(Battery { percent: Some(40), ..bare }), ..Default::default() }]);
         assert_eq!(both.unwrap().percent, Some(60));
+        // One discharging, the second waiting ("Not charging", no time of its own): all the
+        // energy at the combined rate, 70 Wh at 12.5 W.
+        let waiting = supply(&sysfs(&[("type", "Battery"), ("status", "Not charging"), ("energy_now", "30000000"), ("energy_full", "30000000")]));
+        assert_eq!(waiting.battery.as_ref().unwrap().seconds_left, None);
+        let both = combine(&[full, waiting]).1.unwrap();
+        assert_eq!((both.remaining_mwh, both.rate_mw, both.seconds_left), (Some(70_000), Some(-12_500), Some(20_160)));
 
         // macOS: a battery line without a charge keeps the battery, without the figure.
         let (ac, b) = parse_pmset_batt("Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t(no estimate) present: true\n");
