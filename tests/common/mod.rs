@@ -5,7 +5,7 @@
 
 #![allow(dead_code)]
 
-use bollard::query_parameters::{CreateImageOptionsBuilder, RemoveContainerOptionsBuilder};
+use bollard::query_parameters::{CreateImageOptionsBuilder, InspectImageOptions, RemoveContainerOptionsBuilder};
 use bollard::Docker;
 use futures_util::StreamExt;
 use std::time::Duration;
@@ -41,7 +41,7 @@ pub fn engine() -> Option<(tokio::runtime::Runtime, Docker)> {
 
 /// Pulls `TEST_IMAGE` through the engine when it is missing.
 pub async fn ensure_image(docker: &Docker) -> Result<(), String> {
-    if docker.inspect_image(TEST_IMAGE).await.is_ok() {
+    if docker.inspect_image(TEST_IMAGE, None::<InspectImageOptions>).await.is_ok() {
         return Ok(());
     }
     let opts = CreateImageOptionsBuilder::default().from_image(TEST_IMAGE).build();
