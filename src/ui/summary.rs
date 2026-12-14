@@ -694,7 +694,9 @@ impl App {
         let big = rich(&p, &parts, text_w, 31.0);
         let second = match v.health.bottleneck {
             Some(Bottleneck::Memory) if v.levels[2] != Level::Good => Some(format!("Disk activity is also high ({}); with memory this full, {} may be {}.", fd.smooth.disk_share().text(pct0), crate::platform::os_subject(), crate::platform::paging_word())),
-            None => Some("No resource is under pressure.".to_string()),
+            // Only of the inputs it has (#243, rule 41): "The disk has no reading." when one is
+            // missing, the first readings before the second sample.
+            None => Some(doing_note(fd.snap).to_string()),
             _ => None,
         };
         let para = second.as_deref().map(|t| rich(&p, &[(t, theme::ui(15.0), pal.text_dim)], text_w.min(820.0), 22.5));
@@ -897,6 +899,13 @@ fn read_mark(read: GpuRead) -> &'static str {
     }
 }
 
+/// The "What is my PC doing?" card's closing sentence when nothing is under pressure: the same
+/// as the verdict's, so it speaks only of the readings it has (#243, rule 41): "No resource is
+/// under pressure." with CPU and disk read, "The disk has no reading." without the disk.
+fn doing_note(s: &crate::metrics::Snapshot) -> &'static str {
+    super::health::good_verdict(s.cpu.total().value().is_some(), s.disk.active().value().is_some(), s.seq <= 1).2
+}
+
 /// A GPU card's memory footer: "VRAM 2.0 / 12.0 GB", "VRAM 12.0 GB total", "Unified 3.2 GB" (Apple
 /// Silicon, never "VRAM"); `None` when none is reported, never "0 B" (#243, rules 42 and 43).
 fn gpu_memory_footer(used: Option<u64>, total: Option<u64>, shared_used: Option<u64>, unified: bool) -> Option<String> {
@@ -1032,6 +1041,22 @@ pub fn proc_icon(p: &egui::Painter, r: Rect, app: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "What is my PC doing?" says nothing is under pressure only with every input it judges,
+    /// and names the one missing otherwise (#243, rule 41).
+    #[test]
+    fn the_doing_card_speaks_only_of_its_inputs() {
+        let mut s = crate::metrics::Snapshot { seq: 5, ..Default::default() };
+        s.cpu.total_pct = Some(10.0);
+        s.disk.active_pct = Some(2.0);
+        assert_eq!(doing_note(&s), "No resource is under pressure.");
+        s.disk.active_pct = None;
+        assert_eq!(doing_note(&s), "The disk has no reading.");
+        s.cpu.total_pct = None;
+        assert_eq!(doing_note(&s), "The CPU and the disk have no reading.");
+        s.seq = 1;
+        assert_eq!(doing_note(&s), "The CPU and the disk are measured from the next sample on.");
+    }
 
     /// A GPU card's footer (#243): the memory where reported, never "0 B"; unified memory as such,
     /// never "VRAM" (rule 43); a GPU asleep says so first (rule 44).
