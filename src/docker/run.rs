@@ -807,7 +807,7 @@ mod tests {
     #[test]
     fn a_search_hit_without_stars_has_none() {
         let hit = |n: &str, s: Option<i64>| SearchHit { name: n.into(), stars: s, ..Default::default() };
-        let mut hits = vec![hit("none", None), hit("zero", Some(0)), hit("many", Some(900)), hit("few", Some(3))];
+        let mut hits = [hit("none", None), hit("zero", Some(0)), hit("many", Some(900)), hit("few", Some(3))];
         hits.sort_by_key(|h| std::cmp::Reverse(h.stars));
         assert_eq!(hits.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["many", "few", "zero", "none"]);
     }
