@@ -755,6 +755,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// Rule 72: a load given up while its worker still finishes (with a result, here) neither
+    /// stores the result nor asks the window to repaint. The repaint closure lives in the worker
+    /// thread, so the channel it holds closes when the thread ends: a message on it is a repaint,
+    /// a closed channel without one is none; nothing sleeps.
+    #[test]
+    fn a_load_given_up_asks_for_no_repaint() {
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (repaint_tx, repaint_rx) = std::sync::mpsc::channel::<()>();
+        let load = PlaybackLoad::start_with("given-up.csv".into(), move || repaint_tx.send(()).unwrap(), move |_| {
+            go_rx.recv().unwrap();
+            Ok(Playback::new("given-up.csv".into(), Vec::new()))
+        });
+        let slot = Arc::clone(&load.slot);
+        drop(load);
+        go_tx.send(()).unwrap();
+        assert_eq!(repaint_rx.recv(), Err(std::sync::mpsc::RecvError), "the worker ended without asking for a repaint");
+        assert!(slot.lock().unwrap().is_none(), "and kept no result");
+    }
+
     /// Rule 72: picking another recording or closing the playback (dropping the load) tells the
     /// worker to give up, and its result never reaches the page; an error is the message the page
     /// showed before (the file's own error, "not a TMOP recording").
@@ -836,9 +855,8 @@ mod tests {
         // Pick b, and before it is read pick a: b's worker finishes last, and is never shown.
         let (load_b, go_b, _, end_b) = gated_load(&b);
         pro.loading = Some(load_b);
-        let (load_a, go_a, done_a, _) = gated_load(&a);
-        pro.loading = Some(load_a);
-        go_a.send(()).unwrap();
+        let (done_tx, done_a) = std::sync::mpsc::channel::<()>();
+        pro.open_recording(a.clone(), move || { let _ = done_tx.send(()); });
         done_a.recv_timeout(std::time::Duration::from_secs(30)).expect("a is read");
         go_b.send(()).unwrap();
         end_b.recv_timeout(std::time::Duration::from_secs(30)).expect("b's worker is done too");

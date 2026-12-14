@@ -613,8 +613,14 @@ pub async fn search(docker: &Docker, term: &str, limit: u32) -> Result<Vec<Searc
             automated: i.is_automated.unwrap_or(false),
         })
         .collect();
-    hits.sort_by_key(|h| std::cmp::Reverse(h.stars));
+    sort_hits(&mut hits);
     Ok(hits)
+}
+
+/// Sorts search results by stars, highest first; a result without a star count comes after every
+/// one with a count (rule 69).
+fn sort_hits(hits: &mut [SearchHit]) {
+    hits.sort_by_key(|h| std::cmp::Reverse(h.stars));
 }
 
 /// Creates and starts a container from the spec. Pulls the image first when it is missing
@@ -913,7 +919,7 @@ mod tests {
     fn a_search_hit_without_stars_has_none() {
         let hit = |n: &str, s: Option<i64>| SearchHit { name: n.into(), stars: s, ..Default::default() };
         let mut hits = [hit("none", None), hit("zero", Some(0)), hit("many", Some(900)), hit("few", Some(3))];
-        hits.sort_by_key(|h| std::cmp::Reverse(h.stars));
+        sort_hits(&mut hits);
         assert_eq!(hits.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["many", "few", "zero", "none"]);
     }
     #[test]
