@@ -992,11 +992,18 @@ fn draw_gauge(skin: &Skin, painter: &egui::Painter, cell: Rect, r: &Reading, acc
         let d = vec2(a.cos(), a.sin());
         painter.line_segment([center + d * (radius - 10.0), center + d * (radius - 7.0)], Stroke::new(1.0_f32, col("majorTick", p.secondary)));
     }
-    let a = (start + sweep * frac).to_radians();
-    painter.line_segment([center, center + vec2(a.cos(), a.sin()) * (radius - 9.0)], Stroke::new(2.0_f32, col("needle", p.primary)));
+    // No reading: no needle, which at the start of the scale would read as 0 (#243, rule 50).
+    if let Some(a) = needle_angle(r, start, sweep) {
+        painter.line_segment([center, center + vec2(a.cos(), a.sin()) * (radius - 9.0)], Stroke::new(2.0_f32, col("needle", p.primary)));
+    }
     painter.circle_filled(center, 3.0, col("cap", p.primary));
     painter.text(inner.center_top(), Align2::CENTER_TOP, r.quadrant.label(), label_f.clone(), p.secondary);
     painter.text(inner.center_bottom(), Align2::CENTER_BOTTOM, &r.text, value_f.clone(), col("text", p.primary));
+}
+
+/// The gauge needle's angle (radians) for a reading; none without a reading.
+fn needle_angle(r: &Reading, start: f32, sweep: f32) -> Option<f32> {
+    r.fraction.map(|f| (start + sweep * f).to_radians())
 }
 
 fn skin_color(c: Color32) -> Color {
@@ -1077,6 +1084,14 @@ mod tests {
         assert_eq!(thermal_caption(&h("\\_TZ.TZ00", "ACPI zone")), "ACPI zone");
         let held = crate::metrics::Hottest { held: true, ..h("GPU", "WDDM") };
         assert_eq!(thermal_caption(&held), "GPU \u{b7} WDDM \u{b7} held", "a held temperature says so (rule 44)");
+    }
+
+    /// A gauge tile without a reading has no needle (it would point at 0); one at 0 % has.
+    #[test]
+    fn a_gauge_without_a_reading_has_no_needle() {
+        let r = |fraction| Reading { quadrant: Quadrant::Gpu, fraction, text: String::new(), aux: String::new() };
+        assert_eq!(needle_angle(&r(None), 135.0, 270.0), None);
+        assert_eq!(needle_angle(&r(Some(0.0)), 135.0, 270.0), Some(135f32.to_radians()));
     }
 
     /// Only a held utilisation is marked: a GPU whose temperature alone is held, or a live GPU
