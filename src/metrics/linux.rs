@@ -250,7 +250,7 @@ impl Collector {
         // A GPU whose temperatures are the last reading of its sleepy hwmon chip (#243, rule 44).
         for (a, dev) in snap.gpu.adapters.iter_mut().zip(&card_devs) {
             if a.read == GpuRead::Now && dev.as_ref().is_some_and(|d| held.contains(d)) && !a.temps.is_empty() {
-                a.read = GpuRead::Held;
+                a.read = GpuRead::HeldTemps;
             }
         }
         snap.thermal = thermal_fold(&chips);
@@ -659,7 +659,7 @@ mod tests {
         assert!(nvme_stand_in(&cpu, std::slice::from_ref(&h)).is_empty());
         let zone = procfs::fold_thermal(&[], vec![("acpitz".into(), 30.0)]);
         assert!(nvme_stand_in(&zone, std::slice::from_ref(&h)).is_empty());
-        let gpu = super::super::ThermalSample { gpu: vec![super::super::GpuThermal { label: "GPU".into(), kind: super::super::GpuTempKind::Gpu, c: 40.0, source: "x" }], ..Default::default() };
+        let gpu = super::super::ThermalSample { gpu: vec![super::super::GpuThermal { label: "GPU".into(), kind: super::super::GpuTempKind::Gpu, c: 40.0, source: "x", held: false }], ..Default::default() };
         assert!(nvme_stand_in(&gpu, std::slice::from_ref(&h)).is_empty());
         let _ = fs::remove_dir_all(&root);
     }

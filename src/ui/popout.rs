@@ -73,8 +73,7 @@ pub fn reading(q: Quadrant, fd: &FrameData<'_>, fahrenheit: bool) -> Reading {
             } else {
                 s.gpu.utilization().text(pct0)
             },
-            // The memory in use where reported, never "0.0 GB"; unified memory says so (rule 43).
-            aux: if s.gpu.unified() { s.gpu.shared_used.map(|u| format!("{:.1} GB unified", u as f64 / 1073741824.0)) } else { s.gpu.dedicated_used.map(|u| format!("{:.1} GB", u as f64 / 1073741824.0)) }.unwrap_or_default(),
+            aux: gpu_aux(s, fd.gpus_separated),
         },
         // No reading (the first sample, counters that could not be read) is a dash with no meter
         // and no rates under it (#243, rule 39). Separated disks share the tile like separated
@@ -107,12 +106,29 @@ pub fn reading(q: Quadrant, fd: &FrameData<'_>, fahrenheit: bool) -> Reading {
 
 /// What the TEMP tile's reading is and where it comes from: "CPU · PawnIO", "GPU · WDDM"; a zone
 /// by its source alone ("ACPI zone"), as zone names are long.
+/// A held GPU temperature (its last reading) says so: "GPU · WDDM · held" (#243, rule 44).
 fn thermal_caption(h: &crate::metrics::Hottest) -> String {
-    if h.what == "CPU" || h.what == "GPU" {
-        format!("{} \u{b7} {}", h.what, h.source)
+    let caption = if h.what == "CPU" || h.what == "GPU" { format!("{} \u{b7} {}", h.what, h.source) } else { h.source.clone() };
+    if h.held {
+        format!("{caption} \u{b7} held")
     } else {
-        h.source.clone()
+        caption
     }
+}
+
+/// The GPU tile's second line: the memory in use where reported, never "0.0 GB"; unified memory
+/// says so (rule 43). When the utilisation above is a GPU's last reading it says "held" instead;
+/// separated GPUs name the one that is held ("GPU 2 held"), so a live figure is never marked
+/// (#243, rule 44).
+fn gpu_aux(s: &crate::metrics::Snapshot, separated: bool) -> String {
+    if separated {
+        if let Some(i) = s.gpu.adapters.iter().position(|a| a.read == crate::metrics::GpuRead::Held && a.utilization_pct.is_some()) {
+            return format!("GPU {} held", i + 1);
+        }
+    } else if s.gpu.utilization_held() {
+        return "held".into();
+    }
+    if s.gpu.unified() { s.gpu.shared_used.map(|u| format!("{:.1} GB unified", u as f64 / 1073741824.0)) } else { s.gpu.dedicated_used.map(|u| format!("{:.1} GB", u as f64 / 1073741824.0)) }.unwrap_or_default()
 }
 
 fn series_for<'a>(fd: &'a FrameData<'_>, q: Quadrant, scratch: &'a mut Series) -> (&'a Series, f32) {
@@ -1051,10 +1067,32 @@ mod tests {
 
     #[test]
     fn the_temp_tile_names_its_sensor_and_source() {
-        let h = |what: &str, source: &str| crate::metrics::Hottest { what: what.into(), c: 60.0, source: source.into() };
+        let h = |what: &str, source: &str| crate::metrics::Hottest { what: what.into(), c: 60.0, source: source.into(), held: false };
         assert_eq!(thermal_caption(&h("GPU", "WDDM")), "GPU \u{b7} WDDM");
         assert_eq!(thermal_caption(&h("CPU", "PawnIO")), "CPU \u{b7} PawnIO");
         assert_eq!(thermal_caption(&h("\\_TZ.TZ00", "ACPI zone")), "ACPI zone");
+        let held = crate::metrics::Hottest { held: true, ..h("GPU", "WDDM") };
+        assert_eq!(thermal_caption(&held), "GPU \u{b7} WDDM \u{b7} held", "a held temperature says so (rule 44)");
+    }
+
+    /// Only a held utilisation is marked: a GPU whose temperature alone is held, or a live GPU
+    /// beside a held one, is not (rule 44).
+    #[test]
+    fn the_gpu_tile_marks_only_a_held_utilisation() {
+        use crate::metrics::{GpuAdapter, GpuRead, Snapshot};
+        let a = |id: &str, u: f32, read| GpuAdapter { id: id.into(), utilization_pct: Some(u), dedicated_used: Some(1 << 30), read, ..Default::default() };
+        let mut s = Snapshot::default();
+        s.gpu.dedicated_used = Some(2 << 30);
+        for (adapters, grouped, separated) in [
+            (vec![a("i", 5.0, GpuRead::Now), a("d", 0.0, GpuRead::Held)], "2.0 GB", "GPU 2 held"),
+            (vec![a("i", 0.0, GpuRead::Now), a("d", 3.0, GpuRead::Held)], "held", "GPU 2 held"),
+            (vec![a("i", 3.0, GpuRead::Now), a("d", 3.0, GpuRead::Held)], "2.0 GB", "GPU 2 held"),
+            (vec![a("d", 3.0, GpuRead::HeldTemps)], "2.0 GB", "2.0 GB"),
+        ] {
+            s.gpu.utilization_pct = adapters.iter().filter_map(|a| a.utilization_pct).reduce(f32::max);
+            s.gpu.adapters = adapters;
+            assert_eq!((gpu_aux(&s, false), gpu_aux(&s, true)), (grouped.to_string(), separated.to_string()));
+        }
     }
 
     #[test]

@@ -806,7 +806,8 @@ impl App {
                 };
                 // Which reading the headline is: "GPU · WDDM", "CPU · PawnIO", "TZ00 · ACPI zone".
                 let hottest = s.thermal.hottest();
-                let side = hottest.as_ref().map(|h| format!("{} \u{b7} {}", h.what, h.source)).unwrap_or_default();
+                // A held GPU temperature (its last reading) is marked where it is shown (#243, rule 44).
+                let side = hottest.as_ref().map(|h| format!("{} \u{b7} {}{}", h.what, h.source, held_mark(h.held))).unwrap_or_default();
                 let hd = Head { title: "Thermals", sub: src, value, side };
                 cy += head(&p, &pal, ix, cy, iw, &hd) + 10.0;
                 let lines = [PlotLine::new(&fd.hist.thermal, c, (0.0, THERMAL_MAX_C))];
@@ -817,7 +818,7 @@ impl App {
                     let th = &s.thermal;
                     let zones = th.zones.len();
                     let labels = [
-                        ("Hottest now", dash_or(hottest.as_ref().map(|h| format!("{} {}", h.what, self.temp(h.c))))),
+                        ("Hottest now", dash_or(hottest.as_ref().map(|h| format!("{} {}{}", h.what, self.temp(h.c), held_mark(h.held))))),
                         ("Peak since start", dash_or(self.perf.thermal_peak.as_ref().map(|(t, at)| format!("{} at {at}", self.temp(*t))))),
                         ("CPU", dash_or(th.cpu.as_ref().map(|(l, c)| format!("{l} {}", self.temp(*c))))),
                         ("Zones", dash_or((zones > 0).then(|| format!("{zones} thermal zone{}", if zones == 1 { "" } else { "s" })))),
@@ -837,7 +838,7 @@ impl App {
                     let mut facts: Vec<(String, String)> = s.thermal.cpu.iter().map(|(l, c)| (l.clone(), self.temp(*c))).collect();
                     // Every GPU reading is listed; only the GPU's own (not hot spot or memory)
                     // counts toward the hottest figure above.
-                    facts.extend(s.thermal.gpu.iter().map(|g| (g.label.clone(), self.temp(g.c))));
+                    facts.extend(s.thermal.gpu.iter().map(|g| (g.label.clone(), format!("{}{}", self.temp(g.c), held_mark(g.held)))));
                     facts.extend(s.thermal.zones.iter().map(|(z, c)| (z.clone(), self.temp(*c))));
                     // The drives' own readings are listed too but, like a GPU's hot spot, neither
                     // count toward the hottest figure nor set off the temperature alert: a drive has
@@ -1603,6 +1604,15 @@ fn drive_level_tint(level: DriveLevel, pal: &Palette) -> Option<Color32> {
         DriveLevel::Normal => None,
         DriveLevel::Warning => Some(theme::status(pal).warn),
         DriveLevel::Critical => Some(theme::status(pal).danger),
+    }
+}
+
+/// What follows a held reading (a GPU's last one, rule 44): " \u{b7} held"; nothing for one read now.
+fn held_mark(held: bool) -> &'static str {
+    if held {
+        " \u{b7} held"
+    } else {
+        ""
     }
 }
 

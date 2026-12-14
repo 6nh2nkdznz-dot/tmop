@@ -720,10 +720,10 @@ impl Collector {
                     };
                     c
                 }
-                // The last reading, marked as held (#243, rule 44).
+                // The last reading, its temperature marked as held (#243, rule 44).
                 TempPoll::Keep => {
                     if last.is_some() {
-                        a.read = GpuRead::Held;
+                        a.read = GpuRead::HeldTemps;
                     }
                     last.map(|l| l.1)
                 }

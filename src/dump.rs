@@ -38,6 +38,7 @@ fn adapter_text(a: &GpuAdapter) -> String {
     };
     let read = match a.read {
         GpuRead::Now => "",
+        GpuRead::HeldTemps => "  read held temps",
         GpuRead::Held => "  read held",
         GpuRead::Asleep => "  read asleep",
     };
@@ -267,7 +268,7 @@ mod tests {
         s.gpu.adapters = vec![GpuAdapter { id: "g0".into(), name: "Card".into(), utilization_pct: Some(7.0), engines: vec![("3D".into(), 7.0)], dedicated_used: Some(1 << 20), temperature_c: Some(45.0), temps: vec![temp], ..Default::default() }];
         s.thermal.cpu = Some(("Package".into(), 55.0));
         s.thermal.cpu_source = Some("PawnIO".into());
-        s.thermal.gpu = vec![GpuThermal { label: "Card \u{b7} GPU (WDDM)".into(), kind: GpuTempKind::Gpu, c: 45.0, source: "WDDM" }];
+        s.thermal.gpu = vec![GpuThermal { label: "Card \u{b7} GPU (WDDM)".into(), kind: GpuTempKind::Gpu, c: 45.0, source: "WDDM", held: false }];
         s.thermal.sources = "PawnIO".into();
         s.process_count = 3;
         s.thread_count = 40;
@@ -536,6 +537,9 @@ GPU      0 processes
         (d.utilization_pct, d.dedicated_used, d.temperature_c, d.read) = (Some(0.0), Some(1 << 20), Some(38.0), GpuRead::Held);
         d.temps = vec![GpuTemp { kind: GpuTempKind::Gpu, c: 38.0, source: "NVML" }];
         assert!(text(&s, os, &src).contains("\nGPU 1    id d  name dGPU  utilization 0.0%  engines n/a  dedicated 1048576 / 8589934592 bytes  shared n/a / n/a bytes  temps GPU 38.0 C (NVML)  power n/a W  clock n/a MHz  read held\n"));
+        // Only its temperature held (Windows WDDM on battery): said apart (rule 44).
+        s.gpu.adapters[1].read = GpuRead::HeldTemps;
+        assert!(text(&s, os, &src).contains("clock n/a MHz  read held temps\n"));
 
         // Apple Silicon: the memory is unified, neither dedicated nor shared.
         let mut s = full();

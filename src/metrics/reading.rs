@@ -74,8 +74,15 @@
 //!     [`crate::metrics::mac_parse`] and [`crate::dump`].
 //! 44. A GPU's figures that are its last reading (an idle GPU that may power down, read only now
 //!     and then) are marked as held, and a GPU asleep is marked as asleep and has no figures:
-//!     a note on its card, "read held" / "read asleep" in `--dump`. Checked in
-//!     [`crate::metrics::procfs`] and [`crate::dump`].
+//!     a note on its card, "read held" / "read asleep" in `--dump`. What is held is told apart:
+//!     the temperature alone (Windows asks an idle laptop GPU for it only now and then; Linux
+//!     reads a sleepy GPU's hwmon chip seldom: [`crate::metrics::GpuRead::HeldTemps`], "read
+//!     held temps") or every figure (Linux reads a sleepy GPU seldom: `Held`). Each place marks
+//!     exactly the figures it shows that are held, and never a live one: the temperature in
+//!     Thermals ("· held" after it, and after the hottest reading's source), the popout's TEMP
+//!     tile and its GPU tile ("held" under a held utilisation), the header readout (drawn faint,
+//!     with a hover), the Summary GPU card ("Held ·" when its utilisation is held). Checked in
+//!     [`crate::metrics`], [`crate::metrics::procfs`], [`crate::ui`] (popout) and [`crate::dump`].
 //! 45. The estimate mark goes in a label (a card title, a tile label, a column header: "CPU
 //!     package power (est.)", "Power (est.)") or after the value in running text ("1 h 30 min
 //!     left (est.)"), never in a unit slot or a narrow cell: [`Reading::text_unit`] never marks,

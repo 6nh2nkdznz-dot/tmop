@@ -370,19 +370,33 @@ impl GpuSample {
         let reads = self.adapters.iter().map(|a| a.read);
         reads.filter(|r| *r != GpuRead::Now).max()
     }
+
+    /// Whether the utilisation shown for all GPUs together is a held reading: it is the figure of
+    /// a GPU whose figures are all its last reading ([`GpuRead::Held`]), and no GPU read now has
+    /// the same figure. A live figure is never called held (rule 44).
+    pub fn utilization_held(&self) -> bool {
+        let Some(shown) = self.utilization_pct else { return false };
+        let has = |a: &&GpuAdapter| a.utilization_pct == Some(shown);
+        self.adapters.iter().filter(has).any(|a| a.read == GpuRead::Held) && !self.adapters.iter().filter(has).any(|a| a.read != GpuRead::Held)
+    }
 }
 
 /// How this sample's figures of one GPU came about (#243). A GPU that may power down (the
 /// discrete GPU of a hybrid laptop) is not woken to be read: TMOP reads it seldom while it is
-/// idle and not at all while it sleeps.
+/// idle and not at all while it sleeps. Which figures are held is part of it, so each place marks
+/// only those (rule 44).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GpuRead {
     /// Read this sample.
     #[default]
     Now,
-    /// Some of its figures are its last reading, taken while it was idle: Linux reads such a GPU
-    /// every [`procfs::SLEEPY_GPU_PERIOD`]; Windows asks an idle laptop GPU for its temperature
-    /// again only after [`common::WDDM_TEMP_HOLD`]. Marked where they are shown (rule 44).
+    /// Its temperatures are their last reading; utilisation, memory, power and clock are read
+    /// now. Windows asks an idle laptop GPU for its temperature again only after
+    /// [`common::WDDM_TEMP_HOLD`]; Linux reads the hwmon chip of a GPU that may power down only
+    /// now and then. Marked on the temperatures only.
+    HeldTemps,
+    /// Every figure is its last reading, taken while it was idle: Linux reads such a GPU every
+    /// [`procfs::SLEEPY_GPU_PERIOD`]. Marked on each figure shown.
     Held,
     /// Powered down and not woken to be read: no utilisation, memory in use, temperature, power
     /// or clock this sample (no reading, never 0); its name and sizes stay.
@@ -394,9 +408,15 @@ impl GpuRead {
     pub fn note(self) -> Option<&'static str> {
         match self {
             GpuRead::Now => None,
-            GpuRead::Held => Some("Idle, so it is read only now and then and can power down: some figures are its last reading."),
+            GpuRead::HeldTemps => Some("Idle, so its temperature is read only now and then: the temperature is its last reading."),
+            GpuRead::Held => Some("Idle, so it is read only now and then and can power down: its figures are its last reading."),
             GpuRead::Asleep => Some("Asleep: TMOP does not wake it to read it, so it has no reading now."),
         }
+    }
+
+    /// Whether its temperatures are a held reading.
+    pub fn temps_held(self) -> bool {
+        matches!(self, GpuRead::HeldTemps | GpuRead::Held)
     }
 }
 
@@ -557,6 +577,9 @@ pub struct GpuThermal {
     pub kind: GpuTempKind,
     pub c: f32,
     pub source: &'static str,
+    /// The GPU's last reading, not one of this sample ([`GpuRead::HeldTemps`], [`GpuRead::Held`]):
+    /// marked where it is shown (rule 44).
+    pub held: bool,
 }
 
 /// The reading behind [`ThermalSample::max_c`]: what it is ("CPU", "GPU" or the zone's name),
@@ -566,6 +589,8 @@ pub struct Hottest {
     pub what: String,
     pub c: f32,
     pub source: String,
+    /// A held GPU temperature ([`GpuThermal::held`]): marked where it is shown (rule 44).
+    pub held: bool,
 }
 
 impl ThermalSample {
@@ -579,13 +604,13 @@ impl ThermalSample {
 
     /// What [`ThermalSample::max_c`] is, named.
     pub fn hottest(&self) -> Option<Hottest> {
-        let cpu = self.cpu.iter().map(|c| ("CPU".to_string(), c.1, self.cpu_source.clone().unwrap_or_else(|| SOURCES.sensor.to_string())));
-        let gpu = self.gpu.iter().filter(|g| g.kind == GpuTempKind::Gpu).map(|g| ("GPU".to_string(), g.c, g.source.to_string()));
-        let zones = self.zones.iter().map(|z| (z.0.clone(), z.1, SOURCES.sensor.to_string()));
+        let cpu = self.cpu.iter().map(|c| ("CPU".to_string(), c.1, self.cpu_source.clone().unwrap_or_else(|| SOURCES.sensor.to_string()), false));
+        let gpu = self.gpu.iter().filter(|g| g.kind == GpuTempKind::Gpu).map(|g| ("GPU".to_string(), g.c, g.source.to_string(), g.held));
+        let zones = self.zones.iter().map(|z| (z.0.clone(), z.1, SOURCES.sensor.to_string(), false));
         // The first of equals: CPU, then GPU, then the zones.
-        cpu.chain(gpu).chain(zones).fold(None::<Hottest>, |best, (what, c, source)| match best {
+        cpu.chain(gpu).chain(zones).fold(None::<Hottest>, |best, (what, c, source, held)| match best {
             Some(b) if b.c >= c => Some(b),
-            _ => Some(Hottest { what, c, source }),
+            _ => Some(Hottest { what, c, source, held }),
         })
     }
 
@@ -1739,18 +1764,39 @@ mod tests {
 
     #[test]
     fn only_the_gpu_core_counts_as_hottest_and_never_for_the_cpu() {
-        let g = |kind, c, source| GpuThermal { label: String::new(), kind, c, source };
+        let g = |kind, c, source| GpuThermal { label: String::new(), kind, c, source, held: false };
         let t = ThermalSample { zones: vec![("TZ00".into(), 45.0)], gpu: vec![g(GpuTempKind::Gpu, 80.0, "WDDM"), g(GpuTempKind::MemoryJunction, 96.0, "HWiNFO"), g(GpuTempKind::HotSpot, 92.0, "HWiNFO")], ..Default::default() };
         assert_eq!((t.max_c(), t.board_max_c()), (Some(80.0), Some(45.0)));
-        assert_eq!(t.hottest(), Some(Hottest { what: "GPU".into(), c: 80.0, source: "WDDM".into() }));
+        assert_eq!(t.hottest(), Some(Hottest { what: "GPU".into(), c: 80.0, source: "WDDM".into(), held: false }));
         // Hot spot and memory alone: no hottest reading at all, rather than an alarming one.
         let t = ThermalSample { gpu: vec![g(GpuTempKind::Memory, 90.0, "hwmon amdgpu")], ..Default::default() };
         assert_eq!((t.max_c(), t.hottest()), (None, None));
         // The CPU names its source and wins a tie; a zone is named by itself.
         let t = ThermalSample { cpu: Some(("CPU Package".into(), 70.0)), cpu_source: Some("PawnIO".into()), gpu: vec![g(GpuTempKind::Gpu, 70.0, "NVML")], zones: vec![("TZ00".into(), 30.0)], ..Default::default() };
-        assert_eq!(t.hottest(), Some(Hottest { what: "CPU".into(), c: 70.0, source: "PawnIO".into() }));
+        assert_eq!(t.hottest(), Some(Hottest { what: "CPU".into(), c: 70.0, source: "PawnIO".into(), held: false }));
         let t = ThermalSample { zones: vec![("TZ00".into(), 30.0), ("TZ01".into(), 31.0)], ..Default::default() };
         assert_eq!(t.hottest().map(|h| (h.what, h.source)), Some(("TZ01".to_string(), SOURCES.sensor.to_string())));
+    }
+
+    /// Rule 44: a held temperature stays marked through the thermal rows to the hottest reading,
+    /// and only a GPU whose figures are all held makes the utilisation held, never a live one.
+    #[test]
+    fn a_held_reading_is_marked_only_on_what_is_held() {
+        let temp = |c| vec![GpuTemp { kind: GpuTempKind::Gpu, c, source: "WDDM" }];
+        let a = |id: &str, u: f32, c: f32, read| GpuAdapter { id: id.into(), name: id.into(), utilization_pct: Some(u), temps: temp(c), read, ..Default::default() };
+        let rows = common::gpu_thermal(&[a("i", 20.0, 40.0, GpuRead::Now), a("d", 0.0, 50.0, GpuRead::HeldTemps)]);
+        assert_eq!(rows.iter().map(|r| r.held).collect::<Vec<_>>(), [false, true]);
+        let t = ThermalSample { gpu: rows, ..Default::default() };
+        assert!(t.hottest().is_some_and(|h| h.c == 50.0 && h.held), "the hottest is the held one");
+        let mut g = GpuSample { adapters: vec![a("i", 20.0, 40.0, GpuRead::Now), a("d", 0.0, 50.0, GpuRead::HeldTemps)], utilization_pct: Some(20.0), ..Default::default() };
+        assert!(!g.utilization_held(), "a held temperature leaves the utilisation live");
+        g.adapters[1].read = GpuRead::Held;
+        assert!(!g.utilization_held(), "the figure shown is the live GPU's");
+        g.adapters[1].utilization_pct = Some(30.0);
+        g.utilization_pct = Some(30.0);
+        assert!(g.utilization_held(), "the figure shown is the held GPU's");
+        assert_eq!(g.not_read_now(), Some(GpuRead::Held));
+        assert!(GpuRead::HeldTemps.temps_held() && GpuRead::Held.temps_held() && !GpuRead::Now.temps_held() && !GpuRead::Asleep.temps_held());
     }
 
     #[test]

@@ -523,7 +523,7 @@ pub fn gpu_thermal(adapters: &[GpuAdapter]) -> Vec<super::GpuThermal> {
         let name = if a.name.is_empty() { "GPU" } else { a.name.as_str() };
         let twin = adapters.iter().filter(|b| b.name == a.name).count() > 1;
         let name = if twin { format!("{name} #{}", i + 1) } else { name.to_string() };
-        out.extend(a.temps.iter().map(|t| super::GpuThermal { label: format!("{name} \u{b7} {} ({})", t.kind.label(), t.source), kind: t.kind, c: t.c, source: t.source }));
+        out.extend(a.temps.iter().map(|t| super::GpuThermal { label: format!("{name} \u{b7} {} ({})", t.kind.label(), t.source), kind: t.kind, c: t.c, source: t.source, held: a.read.temps_held() }));
     }
     out
 }

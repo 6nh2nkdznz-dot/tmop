@@ -332,6 +332,8 @@ impl App {
             (false, _) => crate::metrics::reading::NONE_CAPTION.to_string(),
             (true, _) => one_name.unwrap_or_else(|| crate::metrics::reading::NONE_TEXT.to_string()),
         });
+        // The utilisation is a GPU's last reading, not one of now (#243, rule 44).
+        let gpu_footer = if s.gpu.utilization_held() { format!("Held \u{b7} {gpu_footer}") } else { gpu_footer };
         // No reading: a dash and no unit (#243, rule 39).
         let (net_value, net_unit) = split_unit(&s.network.total().text(format_rate));
         let disk_value = fd.smooth.disk_share().text_unit(|v| format!("{v:.0}"), "%");
@@ -883,14 +885,15 @@ struct Res<'a> {
     one: Option<String>,
 }
 
-/// The start of a separate GPU card's footer for a GPU asleep (#243, rule 44), whose figures are
-/// all "\u{2014}". A held reading is not marked here: it can be the temperature alone (Windows asks
-/// an idle laptop GPU for it only now and then), which this card does not show; the GPU page
-/// says what is held.
+/// The start of a separate GPU card's footer: "Asleep" for a GPU asleep (#243, rule 44), whose
+/// figures are all "—"; "Held" for one whose figures are all its last reading. A held temperature
+/// alone (Windows asks an idle laptop GPU for it only now and then) is not marked here: this card
+/// shows no temperature, and its utilisation and memory are live.
 fn read_mark(read: GpuRead) -> &'static str {
     match read {
         GpuRead::Asleep => "Asleep \u{b7} ",
-        GpuRead::Now | GpuRead::Held => "",
+        GpuRead::Held => "Held \u{b7} ",
+        GpuRead::Now | GpuRead::HeldTemps => "",
     }
 }
 
@@ -1039,7 +1042,7 @@ mod tests {
         assert_eq!(gpu_memory_footer(Some(1 << 30), Some(8 << 30), None, false).as_deref(), Some(format!("VRAM {}", super::super::performance::bytes_pair(1 << 30, 8 << 30)).as_str()));
         assert_eq!(gpu_memory_footer(None, None, Some(3 << 30), true).as_deref(), Some("Unified 3.0 GB"));
         assert_eq!(gpu_memory_footer(Some(1), Some(2), None, true), None, "unified: no dedicated figure");
-        assert_eq!([GpuRead::Now, GpuRead::Held, GpuRead::Asleep].map(read_mark), ["", "", "Asleep \u{b7} "]);
+        assert_eq!([GpuRead::Now, GpuRead::HeldTemps, GpuRead::Held, GpuRead::Asleep].map(read_mark), ["", "", "Held \u{b7} ", "Asleep \u{b7} "]);
     }
 
     /// Whether the pages show a GPU (#243, rule 42): before the first sample, and from a sample

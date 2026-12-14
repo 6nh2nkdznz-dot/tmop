@@ -771,7 +771,7 @@ mod tests {
         let rule = Rule { enabled: true, limit: 90.0, hold: s(30), margin: MARGIN_C };
         assert_eq!(body(Metric::Temperature, &rule, false, &[], None), "Above 90\u{b0}C for 30 s.");
         assert_eq!(body(Metric::Temperature, &rule, true, &[], None), "Above 194\u{b0}F for 30 s.");
-        let gpu = Hottest { what: "GPU".into(), c: 92.0, source: "WDDM".into() };
+        let gpu = Hottest { what: "GPU".into(), c: 92.0, source: "WDDM".into(), held: false };
         assert_eq!(body(Metric::Temperature, &rule, false, &[], Some(&gpu)), "Above 90\u{b0}C for 30 s. Hottest: GPU 92\u{b0}C (WDDM)");
         assert_eq!(body(Metric::Temperature, &rule, true, &[], Some(&gpu)), "Above 194\u{b0}F for 30 s. Hottest: GPU 198\u{b0}F (WDDM)");
     }
@@ -783,7 +783,7 @@ mod tests {
         use crate::metrics::{GpuTempKind, GpuThermal};
         let a = Alerts { temperature_enabled: true, temperature_seconds: 1, ..Default::default() };
         let cfg = Config::from_settings(&a, false);
-        let g = |kind, c| GpuThermal { label: String::new(), kind, c, source: "HWiNFO" };
+        let g = |kind, c| GpuThermal { label: String::new(), kind, c, source: "HWiNFO", held: false };
         let mut warm = snap(0.0, 0.0, Some(50.0));
         warm.thermal.gpu = vec![g(GpuTempKind::Gpu, 70.0), g(GpuTempKind::MemoryJunction, 98.0), g(GpuTempKind::HotSpot, 95.0)];
         let mut m = Monitor::default();
