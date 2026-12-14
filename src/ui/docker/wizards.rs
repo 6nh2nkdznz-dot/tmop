@@ -10,6 +10,7 @@ use crate::docker::backend::{Command, Engine, NoticeKind, Task};
 use crate::docker::context::{default_contexts, Context, Endpoint};
 use crate::docker::files;
 use crate::docker::model::{format_bytes, Stack};
+use crate::metrics::reading::NONE_TEXT;
 use crate::docker::run::{self, PullProgress, Restart, RunSpec, SearchHit};
 use crate::docker::stack::{self, ComposeRun};
 use crate::settings::{DockerHost, Settings};
@@ -461,7 +462,7 @@ fn progress_view(ui: &mut egui::Ui, progress: &Mutex<PullProgress>, pal: &Palett
         label(ui, &p.status, pal);
     }
     if !p.layers.is_empty() {
-        let done = p.layers.values().filter(|(c, t)| c >= t).count();
+        let done = p.layers_done();
         label(ui, &format!("Layers {done} of {}", p.layers.len()), pal);
     }
 }
@@ -521,7 +522,7 @@ fn pull_body(app: &mut App, ui: &mut egui::Ui, pal: &Palette) {
                 ui.end_row();
                 for h in &hits {
                     text(ui, &h.name, pal);
-                    text(ui, &h.stars.to_string(), pal);
+                    text(ui, &h.stars.map_or_else(|| NONE_TEXT.to_string(), |s| s.to_string()), pal);
                     text(ui, if h.official { "yes" } else { "" }, pal);
                     ui.label(RichText::new(clip(&h.description, 50)).font(theme::ui(12.5)).color(pal.text_dim))
                         .on_hover_text(h.description.as_str());

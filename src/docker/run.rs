@@ -466,25 +466,41 @@ fn restart_policy(restart: Restart, retries: Option<i64>) -> RestartPolicy {
 #[derive(Clone, Debug, Default)]
 pub struct PullProgress {
     pub status: String,
-    /// Layer id to `(current, total)` bytes.
-    pub layers: BTreeMap<String, (u64, u64)>,
+    /// Layer id to `(current, total)` bytes of the layers that gave a total; the bytes done are
+    /// `None` where the engine's message had none (rule 69), which is not "0 bytes done".
+    pub layers: BTreeMap<String, (Option<u64>, u64)>,
     pub done: bool,
     pub error: Option<String>,
 }
 
 impl PullProgress {
-    /// Overall fraction (0 to 1) over the layers with a known total, or `None` when no
-    /// layer reports a total yet.
+    /// Notes what a message says of a layer (rule 69): a layer without a total (a message of
+    /// "Pulling fs layer" or "Waiting") is not listed; one with a total but without the bytes done
+    /// is listed with none, and a negative figure is none as well. Bytes done above the total (the
+    /// engine's last message of a layer) count as the total.
+    pub fn note_layer(&mut self, id: String, current: Option<i64>, total: Option<i64>) {
+        let Some(total) = total.and_then(|t| u64::try_from(t).ok()).filter(|t| *t > 0) else { return };
+        let current = current.and_then(|c| u64::try_from(c).ok()).map(|c| c.min(total));
+        self.layers.insert(id, (current, total));
+    }
+
+    /// Overall fraction (0 to 1) over the layers with a known total and known bytes done, or
+    /// `None` (an indeterminate bar) when no layer has both yet.
     pub fn fraction(&self) -> Option<f32> {
         let (cur, total) = self
             .layers
             .values()
-            .filter(|(_, t)| *t > 0)
+            .filter_map(|(c, t)| Some((((*c)?), *t)).filter(|(_, t)| *t > 0))
             .fold((0u64, 0u64), |(c, t), (cc, tt)| (c + cc, t + tt));
         if total == 0 {
             return None;
         }
         Some((cur as f64 / total as f64).min(1.0) as f32)
+    }
+
+    /// The layers whose download is complete.
+    pub fn layers_done(&self) -> usize {
+        self.layers.values().filter(|(c, t)| c.is_some_and(|c| c >= *t)).count()
     }
 }
 
@@ -528,10 +544,7 @@ pub async fn pull(docker: &Docker, image: &str, progress: Arc<Mutex<PullProgress
                     p.status = status;
                 }
                 if let (Some(id), Some(detail)) = (info.id, info.progress_detail) {
-                    if let Some(total) = detail.total.filter(|t| *t > 0) {
-                        let current = detail.current.unwrap_or(0).clamp(0, total);
-                        p.layers.insert(id, (current as u64, total as u64));
-                    }
+                    p.note_layer(id, detail.current, detail.total);
                 }
                 if let Some(message) = info.error_detail.and_then(|d| d.message) {
                     p.error = Some(message.clone());
@@ -556,7 +569,8 @@ pub async fn pull(docker: &Docker, image: &str, progress: Arc<Mutex<PullProgress
 pub struct SearchHit {
     pub name: String,
     pub description: String,
-    pub stars: i64,
+    /// Stars on the registry; `None` where the result carried none (shown "—", sorted last).
+    pub stars: Option<i64>,
     pub official: bool,
     pub automated: bool,
 }
@@ -578,7 +592,7 @@ pub async fn search(docker: &Docker, term: &str, limit: u32) -> Result<Vec<Searc
         .map(|i| SearchHit {
             name: i.name.unwrap_or_default(),
             description: i.description.unwrap_or_default(),
-            stars: i.star_count.unwrap_or(0),
+            stars: i.star_count,
             official: i.is_official.unwrap_or(false),
             automated: i.is_automated.unwrap_or(false),
         })
@@ -757,16 +771,46 @@ mod tests {
     fn pull_progress_fraction() {
         let mut p = PullProgress::default();
         assert_eq!(p.fraction(), None);
-        p.layers.insert("a".into(), (50, 100));
-        p.layers.insert("b".into(), (0, 300));
+        p.layers.insert("a".into(), (Some(50), 100));
+        p.layers.insert("b".into(), (Some(0), 300));
         assert_eq!(p.fraction(), Some(0.125));
-        p.layers.insert("c".into(), (0, 0));
+        p.layers.insert("c".into(), (Some(0), 0));
         assert_eq!(p.fraction(), Some(0.125), "layers without a total are ignored");
-        p.layers.insert("a".into(), (100, 100));
-        p.layers.insert("b".into(), (300, 300));
+        p.layers.insert("a".into(), (Some(100), 100));
+        p.layers.insert("b".into(), (Some(300), 300));
         assert_eq!(p.fraction(), Some(1.0));
     }
 
+    /// Rule 69: a message without a total adds no layer; one with a total and without bytes done
+    /// adds a layer with no progress yet, which is neither 0 % nor done, and an engine that gives
+    /// no byte counts at all leaves the bar indeterminate (a spinner), never at 0 %.
+    #[test]
+    fn pull_progress_without_figures_is_indeterminate() {
+        let mut p = PullProgress::default();
+        p.note_layer("a".into(), None, None);
+        p.note_layer("b".into(), Some(10), None);
+        p.note_layer("c".into(), Some(10), Some(0));
+        p.note_layer("d".into(), Some(10), Some(-5));
+        assert!(p.layers.is_empty(), "no total: not a layer");
+        p.note_layer("e".into(), None, Some(1000));
+        assert_eq!((p.layers["e"], p.fraction(), p.layers_done()), ((None, 1000), None, 0), "a layer with no bytes done: indeterminate, not 0 %");
+        p.note_layer("f".into(), Some(250), Some(1000));
+        assert_eq!(p.fraction(), Some(0.25), "the layer without a figure is left out of both sides");
+        p.note_layer("g".into(), Some(-4), Some(500));
+        assert_eq!(p.layers["g"], (None, 500), "a negative count is none");
+        p.note_layer("f".into(), Some(1200), Some(1000));
+        assert_eq!((p.layers["f"], p.layers_done()), ((Some(1000), 1000), 1), "more than the total is the total");
+    }
+
+    /// Rule 69: a search result without a star count has none: it is not a 0-star result, and it
+    /// is listed after every result with a count.
+    #[test]
+    fn a_search_hit_without_stars_has_none() {
+        let hit = |n: &str, s: Option<i64>| SearchHit { name: n.into(), stars: s, ..Default::default() };
+        let mut hits = vec![hit("none", None), hit("zero", Some(0)), hit("many", Some(900)), hit("few", Some(3))];
+        hits.sort_by_key(|h| std::cmp::Reverse(h.stars));
+        assert_eq!(hits.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["many", "few", "zero", "none"]);
+    }
     #[test]
     fn restart_tokens() {
         for r in Restart::ALL {

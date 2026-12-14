@@ -56,11 +56,14 @@ pub struct Entry {
     pub path: String,
     pub is_dir: bool,
     pub is_symlink: bool,
-    pub size: u64,
-    /// Permission string such as `drwxr-xr-x`.
-    pub mode: String,
-    /// Modification time as printed by `ls`, `YYYY-MM-DD HH:MM` for archives, or empty.
-    pub modified: String,
+    /// Size in bytes; `None` where the listing gave none (#269, rule 69): shown "—", never "0 B".
+    pub size: Option<u64>,
+    /// Permission string such as `drwxr-xr-x`; `None` where an archive's header has no readable
+    /// mode (rule 69).
+    pub mode: Option<String>,
+    /// Modification time as printed by `ls`, `YYYY-MM-DD HH:MM` for archives; `None` where the
+    /// header has none (an unreadable field, or 0, which archives write for "not set"): never 1970.
+    pub modified: Option<String>,
     pub link_target: Option<String>,
 }
 
@@ -403,9 +406,9 @@ pub fn entries_from_archive(tar_bytes: &[u8], dir: &str) -> Result<Vec<Entry>, S
             name,
             is_dir,
             is_symlink,
-            size: header.size().unwrap_or(0),
-            mode: mode_string(type_char, header.mode().unwrap_or(0)),
-            modified: format_unix_time(header.mtime().unwrap_or(0)),
+            size: Some(item.size()),
+            mode: header.mode().ok().map(|m| mode_string(type_char, m)),
+            modified: header.mtime().ok().and_then(format_unix_time),
             link_target,
         });
     }
@@ -509,7 +512,7 @@ fn parse_ls_line(line: &str, dir: &str) -> Option<Entry> {
     for _ in 0..3 {
         next_field(&mut rest)?;
     }
-    let size = next_field(&mut rest)?.parse::<u64>().unwrap_or(0);
+    let size = next_field(&mut rest)?.parse::<u64>().ok();
     let first = next_field(&mut rest)?;
     let modified = if first.starts_with(|c: char| c.is_ascii_alphabetic()) {
         // busybox and GNU: "Oct 15 10:00" or "Oct 15  2025".
@@ -544,8 +547,8 @@ fn parse_ls_line(line: &str, dir: &str) -> Option<Entry> {
         is_dir: type_char == 'd',
         is_symlink: type_char == 'l',
         size,
-        mode: mode.to_string(),
-        modified,
+        mode: Some(mode.to_string()),
+        modified: Some(modified),
         link_target,
     })
 }
@@ -574,10 +577,11 @@ fn mode_string(type_char: char, mode: u32) -> String {
     out
 }
 
-/// Formats seconds since the Unix epoch as `YYYY-MM-DD HH:MM` in UTC.
-fn format_unix_time(secs: u64) -> String {
+/// Formats seconds since the Unix epoch as `YYYY-MM-DD HH:MM` in UTC; `None` for 0, which an
+/// archive's header holds for a time that was never set (never "1970-01-01 00:00").
+fn format_unix_time(secs: u64) -> Option<String> {
     if secs == 0 {
-        return String::new();
+        return None;
     }
     let days = (secs / 86_400) as i64;
     let minutes = (secs % 86_400) / 60;
@@ -591,7 +595,7 @@ fn format_unix_time(secs: u64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}", minutes / 60, minutes % 60)
+    Some(format!("{year:04}-{month:02}-{day:02} {:02}:{:02}", minutes / 60, minutes % 60))
 }
 
 /// Normalises an absolute POSIX path: leading `/`, no trailing `/`, no `.` or `..`.
@@ -835,13 +839,13 @@ lrwxrwxrwx 1 root root    7 2026-10-15 10:00 link -> hello.txt
         assert_eq!(names, ["my dir", "hello.txt", "link"]);
         let dir = &entries[0];
         assert!(dir.is_dir && !dir.is_symlink);
-        assert_eq!(dir.mode, "drwxr-xr-x");
+        assert_eq!(dir.mode.as_deref(), Some("drwxr-xr-x"));
         assert_eq!(dir.path, "/tmp/my dir");
-        assert_eq!(dir.modified, "Sep 3 2025");
+        assert_eq!(dir.modified.as_deref(), Some("Sep 3 2025"));
         let file = &entries[1];
         assert!(!file.is_dir);
-        assert_eq!(file.size, 12);
-        assert_eq!(file.modified, "Oct 15 10:00");
+        assert_eq!(file.size, Some(12));
+        assert_eq!(file.modified.as_deref(), Some("Oct 15 10:00"));
         let link = &entries[2];
         assert!(link.is_symlink);
         assert_eq!(link.link_target.as_deref(), Some("hello.txt"));
@@ -854,8 +858,8 @@ lrwxrwxrwx 1 root root    7 2026-10-15 10:00 link -> hello.txt
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["Data Files", "hello.txt", "link"]);
         assert_eq!(entries[0].path, "/Data Files");
-        assert_eq!(entries[0].modified, "2026-10-14 08:30");
-        assert_eq!(entries[1].size, 12);
+        assert_eq!(entries[0].modified.as_deref(), Some("2026-10-14 08:30"));
+        assert_eq!(entries[1].size, Some(12));
         assert_eq!(entries[2].link_target.as_deref(), Some("hello.txt"));
     }
 
@@ -924,8 +928,8 @@ lrwxrwxrwx 1 root root    7 2026-10-15 10:00 link -> hello.txt
     fn mode_and_time_formatting() {
         assert_eq!(mode_string('d', 0o755), "drwxr-xr-x");
         assert_eq!(mode_string('-', 0o640), "-rw-r-----");
-        assert_eq!(format_unix_time(0), "");
-        assert_eq!(format_unix_time(1_000_000_000), "2001-09-09 01:46");
+        assert_eq!(format_unix_time(0), None);
+        assert_eq!(format_unix_time(1_000_000_000).as_deref(), Some("2001-09-09 01:46"));
     }
 
     fn build_archive(files: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
@@ -963,9 +967,55 @@ lrwxrwxrwx 1 root root    7 2026-10-15 10:00 link -> hello.txt
         let entries = entries_from_archive(&tar, "/tmp").unwrap();
         let names: Vec<(&str, bool)> = entries.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
         assert_eq!(names, [("sub", true), ("hello.txt", false)]);
-        assert_eq!(entries[1].size, 5);
+        assert_eq!(entries[1].size, Some(5));
         assert_eq!(entries[1].path, "/tmp/hello.txt");
-        assert_eq!(entries[1].mode, "-rw-r--r--");
+        assert_eq!(entries[1].mode.as_deref(), Some("-rw-r--r--"));
+    }
+
+    /// Rule 69: a header field the archive does not hold (a mode or time that is blank, or a time
+    /// that was never set: 0) is no reading in the listing, not "----------" or 1970; the size is
+    /// the entry's own (what the archive says it holds), and a field that is there is shown.
+    #[test]
+    fn archive_listing_without_header_fields_has_none() {
+        let mut raw = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut raw);
+            let entry = |name: &str, mode: Option<u32>, mtime: Option<u64>, builder: &mut tar::Builder<&mut Vec<u8>>| {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(3);
+                match mode {
+                    Some(m) => header.set_mode(m),
+                    None => header.as_old_mut().mode = [0; 8],
+                }
+                match mtime {
+                    Some(t) => header.set_mtime(t),
+                    None => header.as_old_mut().mtime = [0; 12],
+                }
+                header.set_cksum();
+                builder.append_data(&mut header, name, &b"abc"[..]).unwrap();
+            };
+            entry("t/blank-mode", None, Some(1_000_000_000), &mut builder);
+            entry("t/blank-time", Some(0o600), None, &mut builder);
+            entry("t/zero-time", Some(0o600), Some(0), &mut builder);
+            entry("t/complete", Some(0o755), Some(1_000_000_000), &mut builder);
+            builder.finish().unwrap();
+        }
+        let entries = entries_from_archive(&raw, "/t").unwrap();
+        let by = |n: &str| entries.iter().find(|e| e.name == n).unwrap_or_else(|| panic!("{n} listed"));
+        assert_eq!((by("blank-mode").mode.as_deref(), by("blank-mode").modified.as_deref()), (None, Some("2001-09-09 01:46")));
+        assert_eq!((by("blank-time").mode.as_deref(), by("blank-time").modified.as_deref()), (Some("-rw-------"), None));
+        assert_eq!(by("zero-time").modified, None, "a time of 0 was never set: not 1970");
+        assert_eq!((by("complete").mode.as_deref(), by("complete").modified.as_deref(), by("complete").size), (Some("-rwxr-xr-x"), Some("2001-09-09 01:46"), Some(3)));
+    }
+
+    /// Rule 69: an `ls` line whose size does not read has no size, not "0 B".
+    #[test]
+    fn an_ls_line_with_an_unreadable_size_has_none() {
+        let e = parse_ls_line("-rw-r--r-- 1 root root x1 2026-10-15 10:00 odd.txt", "/").expect("the line parses");
+        assert_eq!((e.size, e.name.as_str()), (None, "odd.txt"));
+        let e = parse_ls_line("-rw-r--r-- 1 root root 0 2026-10-15 10:00 empty.txt", "/").unwrap();
+        assert_eq!(e.size, Some(0), "an empty file is 0 B");
     }
 
     #[test]

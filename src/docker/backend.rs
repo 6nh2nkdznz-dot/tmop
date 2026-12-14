@@ -63,6 +63,12 @@
 //!     a prune names a count only where the engine listed what it removed and a size only where
 //!     it gave one: "Pruned 3 containers", never "reclaimed 0 B" for a size it did not say; a
 //!     size it did say as 0 is "reclaimed 0 B". Checked here and in `docker::props`.
+//! 69. A header field a file listing or a pull does not give is no reading ("—"), never "0 B",
+//!     "----------" or 1970: an archive entry's mode (unreadable), its time (unreadable, or 0 for
+//!     "never set") and an `ls` line's size (unreadable) are `None`; a pull layer whose message
+//!     gives a total but no bytes done is a layer without progress (it is neither 0 % nor done,
+//!     and with no layer that has both the bar is indeterminate); a search result without a star
+//!     count has none and is listed last. Checked in [`super::files`] and [`super::run`].
 //! 71. Starting a container that is running, or stopping one that is stopped, is information
 //!     ([`NoticeKind::Info`]: "name is already running", "name is already stopped"), not an error
 //!     and not "Could not start name: " with no reason; any other failure keeps the engine's words.

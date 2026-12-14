@@ -13,6 +13,7 @@ use crate::docker::files::{self, Entry, Target, VolumeBrowser};
 use crate::docker::logs::{self, LogBuffer, LogSession, Stream, DEFAULT_TAIL};
 use crate::docker::model::{format_age, format_bytes, Container, EngineStatus, StatsSample};
 use crate::metrics::{Clock, Series, Stamp};
+use crate::metrics::reading::NONE_TEXT;
 use crate::ui::graph_map;
 use crate::process::format_rate;
 use crate::ui::icons::IconCache;
@@ -1033,8 +1034,8 @@ fn stats_tab(app: &App, ui: &egui::Ui, rect: Rect, fd: &FrameData<'_>, running: 
 
     // The value above each graph is its newest drawn sample (rule 31), a dash without a reading.
     let now = |s: &Series| graph_map::current(&s.values);
-    let pct_now = |s: &Series| now(s).map_or_else(|| crate::metrics::reading::NONE_TEXT.to_string(), pct);
-    let rate_now = |s: &Series| now(s).map_or_else(|| crate::metrics::reading::NONE_TEXT.to_string(), |v| format_rate(v as f64));
+    let pct_now = |s: &Series| now(s).map_or_else(|| NONE_TEXT.to_string(), pct);
+    let rate_now = |s: &Series| now(s).map_or_else(|| NONE_TEXT.to_string(), |v| format_rate(v as f64));
     let clock = g.clock();
     let cpu = [GraphLine { series: &g.cpu, color: fd.metric("cpu"), range: (0.0, 100.0) }];
     graph_cell(app, ui, top[0], fd, "CPU %", &pct_now(&g.cpu), cpu.into(), clock);
@@ -1076,8 +1077,8 @@ fn cmp_entry(a: &Entry, b: &Entry, col: usize) -> Ordering {
     match col {
         0 => cmp_str(&a.name, &b.name),
         1 => a.size.cmp(&b.size),
-        2 => cmp_str(&a.mode, &b.mode),
-        3 => cmp_str(&a.modified, &b.modified),
+        2 => cmp_str(a.mode.as_deref().unwrap_or(""), b.mode.as_deref().unwrap_or("")),
+        3 => cmp_str(a.modified.as_deref().unwrap_or(""), b.modified.as_deref().unwrap_or("")),
         _ => cmp_str(a.link_target.as_deref().unwrap_or(""), b.link_target.as_deref().unwrap_or("")),
     }
 }
@@ -1297,9 +1298,10 @@ fn files_tab(
                     c
                 }
             }
-            1 => Cell::new(if e.is_dir { "-".to_string() } else { format_bytes(e.size) }).dim(pal),
-            2 => Cell::new(e.mode.clone()).dim(pal),
-            3 => Cell::new(e.modified.clone()).dim(pal),
+            // A header field the archive did not give is "—", never "0 B" or 1970 (rule 69).
+            1 => Cell::new(if e.is_dir { "-".to_string() } else { e.size.map_or_else(|| NONE_TEXT.to_string(), format_bytes) }).dim(pal),
+            2 => Cell::new(e.mode.clone().unwrap_or_else(|| NONE_TEXT.to_string())).dim(pal),
+            3 => Cell::new(e.modified.clone().unwrap_or_else(|| NONE_TEXT.to_string())).dim(pal),
             _ => Cell::new(e.link_target.as_deref().map(|t| format!("-> {t}")).unwrap_or_default()).dim(pal),
         }
     };
