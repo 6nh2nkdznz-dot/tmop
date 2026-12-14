@@ -350,7 +350,7 @@ impl App {
                 DevView { value: format!("{}{ghz}", s.cpu.total().text(pct0)), lines: vec![(&fd.hist.cpu, c, (0.0, 100.0))], dashed_second: false }
             }
             Device::Memory => DevView {
-                value: bytes_pair(s.memory.total.saturating_sub(s.memory.available), s.memory.total),
+                value: s.memory.in_use().text(|u| bytes_pair(u, s.memory.total)),
                 lines: vec![(&fd.hist.memory, c, (0.0, 100.0))],
                 dashed_second: false,
             },
@@ -369,7 +369,7 @@ impl App {
                 DevView { value, lines: vec![(&fd.hist.net_rx, c, (0.0, peak)), (&fd.hist.net_tx, c, (0.0, peak))], dashed_second: true }
             }
             Device::Thermal => DevView {
-                value: s.thermal.max_c().map(|t| self.temp(t)).unwrap_or_else(|| NONE_TEXT.to_string()),
+                value: s.thermal.max_c().map(|t| format!("{}{}", self.temp(t), held_mark(s.thermal.hottest().is_some_and(|h| h.held && h.c == t)))).unwrap_or_else(|| NONE_TEXT.to_string()),
                 lines: vec![(&fd.hist.thermal, c, (0.0, THERMAL_MAX_C))],
                 dashed_second: false,
             },
@@ -540,41 +540,42 @@ impl App {
                 cy += 24.0;
             }
             Device::Memory => {
-                let used = s.memory.total.saturating_sub(s.memory.available);
+                // Without a read of the memory (the placeholder, a failed read) every figure is no
+                // reading, never "0 B" (#243, rule 51).
+                let used = s.memory.in_use();
+                let bytes = |r: Reading<u64>| r.text(|b| format_bytes(b as f64));
                 let c = fd.metric("memory");
-                let hd = Head { title: "Memory", sub: format!("{} total physical memory", format_bytes(s.memory.total as f64)), value: (format!("{:.0}", fd.smooth.memory), "%".into()), side: bytes_pair(used, s.memory.total) };
+                let sub = s.memory.total_bytes().value().map(|t| format!("{} total physical memory", format_bytes(t as f64))).unwrap_or_default();
+                let hd = Head { title: "Memory", sub, value: fd.smooth.memory_share().text_unit(|v| format!("{v:.0}"), "%"), side: used.value().map(|u| bytes_pair(u, s.memory.total)).unwrap_or_default() };
                 cy += head(&p, &pal, ix, cy, iw, &hd) + 10.0;
                 let lines = [PlotLine::new(&fd.hist.memory, c, (0.0, 100.0))];
-                let readout = |age: usize| format!("{} \u{b7} {:.0}% \u{b7} {}", pc.ago(age), at(&fd.hist.memory, age), format_bytes(at(&fd.hist.memory_bytes, age) as f64));
+                let readout = |age: usize| format!("{} \u{b7} {} \u{b7} {}", pc.ago(age), share_at(&fd.hist.memory, age), value_at(&fd.hist.memory_bytes, age).text(|b| format_bytes(b as f64)));
                 let (ph, hover) = plot(ui, &pc, "memory", ix, cy, gw, 200.0, 36.0, &percent_labels(), &lines, &readout);
                 if figure {
                     let m = &s.memory;
                     let pair = |a: u64, b: u64| format!("{} / {}", format_bytes(a as f64), format_bytes(b as f64));
-                    let labels = [("In use", pair(used, m.total)), ("Usage", format!("{:.0}%", m.used_pct)), ("Cached", format_bytes(m.cached as f64)), ("Committed", dash_or(m.commit_used.zip(m.commit_limit).map(|(u, l)| pair(u, l))))];
+                    let labels = [("In use", used.text(|u| pair(u, m.total))), ("Usage", m.used().text(pct0)), ("Cached", bytes(m.cached_bytes())), ("Committed", dash_or(m.commit_used.zip(m.commit_limit).map(|(u, l)| pair(u, l))))];
                     figure_at(&p, &pal, Exploded::Memory, ix + gw, cy, 200.0, &labels);
                 }
                 cy += ph + 10.0;
                 legend_row(&p, &pal, ix + 36.0, cy + 12.0, &[("In use", c, false)], hover.as_deref(), ix + gw);
                 cy += 24.0;
                 // In use / cached / free.
-                let cached = s.memory.cached.min(s.memory.available);
-                let free = s.memory.available.saturating_sub(cached);
+                let cached = s.memory.cached_bytes().value().map(|c| c.min(s.memory.available));
+                let free = Reading::measured(s.memory.available_bytes().value().zip(cached).map(|(a, c)| a.saturating_sub(c)));
+                let cached = Reading::measured(cached);
                 let bar = Rect::from_min_size(pos2(ix, cy + 6.0), vec2(iw, 14.0));
-                widgets::share_bar(&p, bar, &[(used as f32, c), (cached as f32, with_alpha(c, 0.45)), (free as f32, with_alpha(pal.text, 0.12))], 2.0);
-                let parts = [
-                    (format!("In use {}", format_bytes(used as f64)), c),
-                    (format!("Cached {}", format_bytes(cached as f64)), with_alpha(c, 0.45)),
-                    (format!("Free {}", format_bytes(free as f64)), with_alpha(pal.text, 0.25)),
-                ];
+                widgets::share_bar(&p, bar, &[(used.bar(), c), (cached.bar(), with_alpha(c, 0.45)), (free.bar(), with_alpha(pal.text, 0.12))], 2.0);
+                let parts = [(format!("In use {}", bytes(used)), c), (format!("Cached {}", bytes(cached)), with_alpha(c, 0.45)), (format!("Free {}", bytes(free)), with_alpha(pal.text, 0.25))];
                 let items: Vec<(&str, Color32)> = parts.iter().map(|(t, c)| (t.as_str(), *c)).collect();
                 widgets::legend(&p, pos2(ix, bar.bottom() + 16.0), &items, theme::ui(12.0));
                 cy = bar.bottom() + 34.0;
                 cy += hard_faults::section(ui, &pc, fd, ix, cy, iw);
-                let mut facts = vec![("In use".to_string(), format_bytes(used as f64)), ("Available".to_string(), format_bytes(s.memory.available as f64))];
+                let mut facts = vec![("In use".to_string(), bytes(used)), ("Available".to_string(), bytes(s.memory.available_bytes()))];
                 if let (Some(u), Some(l)) = (s.memory.commit_used, s.memory.commit_limit) {
                     facts.push(("Committed".to_string(), format!("{} / {}", format_bytes(u as f64), format_bytes(l as f64))));
                 }
-                facts.push(("Cached".to_string(), format_bytes(s.memory.cached as f64)));
+                facts.push(("Cached".to_string(), bytes(s.memory.cached_bytes())));
                 if let Some(mhz) = crate::pro::smbios::memory_speed_mhz() {
                     facts.push(("Speed".to_string(), crate::pro::smbios::format_speed(mhz)));
                 }
@@ -983,10 +984,11 @@ impl App {
             // name below (#243, rule 38).
             self.caps.clocks.then(|| ("Speed".to_string(), s.cpu.clock().text(ghz))),
             self.caps.thermal.then(|| ("Temp".to_string(), s.thermal.cpu.as_ref().map(|c| c.1).or_else(|| s.thermal.board_max_c()).map(|t| self.temp(t)).unwrap_or_else(|| NONE_TEXT.into()))),
-            Some(("Processes".to_string(), s.process_count.to_string())),
-            Some(("Threads".to_string(), s.thread_count.to_string())),
+            // No counts in the placeholder before the first sample: "\u{2014}", never 0 (#243, rule 51).
+            Some(("Processes".to_string(), Reading::measured(s.process_count).text(|n| n.to_string()))),
+            Some(("Threads".to_string(), Reading::measured(s.thread_count).text(|n| n.to_string()))),
             s.handle_count.map(|h| (SOURCES.handles.to_string(), h.to_string())),
-            Some(("Up time".to_string(), super::fmt_hms(s.uptime))),
+            Some(("Up time".to_string(), s.uptime.map_or_else(|| NONE_TEXT.to_string(), super::fmt_hms))),
         ]
         .into_iter()
         .flatten()
@@ -1108,7 +1110,7 @@ impl App {
             }
         }
         if order.is_empty() {
-            kit::empty_state(&p, tc, &pal, "No processes");
+            kit::empty_state(&p, tc, &pal, if fd.snap.seq == 0 { super::processes::FIRST_LIST } else { "No processes" });
         }
         let st = theme::status(&pal);
         let link = p.text(pos2(tc.left(), right.bottom() - 18.0 - 18.0), Align2::LEFT_TOP, "Sort processes by CPU \u{2192}", theme::ui(13.0), st.info);

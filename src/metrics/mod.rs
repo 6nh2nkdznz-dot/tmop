@@ -157,9 +157,14 @@ impl CpuSample {
 
 #[derive(Clone, Debug, Default)]
 pub struct MemorySample {
+    /// Physical memory; 0 when it was not read (no machine has none). Shown through
+    /// [`MemorySample::total_bytes`].
     pub total: u64,
+    /// Meaningful only with [`MemorySample::used_pct`]: shown through the accessors below.
     pub available: u64,
-    pub used_pct: f32,
+    /// The share in use; `None` without a reading: the placeholder before the first sample, a
+    /// read that failed (#243, rule 51). Never 0 for "no reading".
+    pub used_pct: Option<f32>,
     /// Committed memory and its limit (Windows commit charge, Linux `Committed_AS` /
     /// `CommitLimit`). None where the OS has no such figure (macOS).
     pub commit_used: Option<u64>,
@@ -177,6 +182,35 @@ pub struct MemorySample {
     /// Pages read from disk per second for those hard faults, where the backend counts them
     /// apart from the reads ([`faults::FaultSource::pages_read`]: Windows); None like above.
     pub pages_read: Option<f32>,
+}
+
+/// The memory figures are measured; each is no reading without a read of the memory (the
+/// placeholder before the first sample, a failed read): never "0 %" or "0 B" (#243, rule 51).
+impl MemorySample {
+    /// The share in use.
+    pub fn used(&self) -> reading::Reading<f32> {
+        reading::Reading::measured(self.used_pct)
+    }
+
+    /// Bytes in use.
+    pub fn in_use(&self) -> reading::Reading<u64> {
+        reading::Reading::measured(self.used_pct.map(|_| self.total.saturating_sub(self.available)))
+    }
+
+    /// Bytes available.
+    pub fn available_bytes(&self) -> reading::Reading<u64> {
+        reading::Reading::measured(self.used_pct.map(|_| self.available))
+    }
+
+    /// The file cache.
+    pub fn cached_bytes(&self) -> reading::Reading<u64> {
+        reading::Reading::measured(self.used_pct.map(|_| self.cached))
+    }
+
+    /// Physical memory (known even where the use could not be read, as on macOS).
+    pub fn total_bytes(&self) -> reading::Reading<u64> {
+        reading::Reading::measured((self.total > 0).then_some(self.total))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -709,9 +743,11 @@ pub struct Snapshot {
     pub network: NetworkSample,
     pub gpu: GpuSample,
     pub thermal: ThermalSample,
-    pub uptime: Duration,
-    pub process_count: usize,
-    pub thread_count: usize,
+    /// Time since boot, and the system's process and thread counts; `None` without a reading (the
+    /// placeholder before the first sample, a read that failed), never 0 (#243, rule 51).
+    pub uptime: Option<Duration>,
+    pub process_count: Option<usize>,
+    pub thread_count: Option<usize>,
     /// Open handles (Windows) or open files; None when the OS has no system-wide count.
     pub handle_count: Option<usize>,
     pub errors: Vec<String>,
@@ -1104,7 +1140,7 @@ impl History {
         for (i, s) in self.per_core_kernel.iter_mut().enumerate() {
             s.push(snap.cpu.core_kernel(i).graph());
         }
-        self.memory.push(snap.memory.used_pct);
+        self.memory.push(snap.memory.used().graph());
         // Disk and network without a reading are gaps (NaN), not 0 (#243, rule 39).
         self.disk.push(snap.disk.active().graph());
         self.disk_read.push(snap.disk.read().graph());
@@ -1142,7 +1178,7 @@ impl History {
         // No live clock is a gap, never the base clock and never 0 (rule 38).
         self.clock.push(snap.cpu.clock().graph());
         self.clock_max.push(snap.cpu.fastest_core().graph());
-        self.memory_bytes.push(snap.memory.total.saturating_sub(snap.memory.available) as f32);
+        self.memory_bytes.push(snap.memory.in_use().graph());
         self.cpu_power.push(snap.cpu.power.as_ref().map_or(f32::NAN, |p| p.watts));
         // No rate (the first sample, a reset) is a gap, not 0 and not a jump.
         self.hard_faults.push(snap.memory.hard_faults.unwrap_or(f32::NAN));
@@ -1778,6 +1814,25 @@ mod tests {
         assert_eq!(t.hottest().map(|h| (h.what, h.source)), Some(("TZ01".to_string(), SOURCES.sensor.to_string())));
     }
 
+    /// Rule 51: the placeholder before the first sample has no reading of anything, so nothing
+    /// shows "0 %", "0 B", 0 processes or an up time of 00:00:00.
+    #[test]
+    fn the_placeholder_carries_no_readings() {
+        let s = Snapshot::default();
+        assert_eq!(s.seq, 0);
+        assert_eq!([s.cpu.total().value(), s.memory.used().value(), s.disk.active().value(), s.network.utilization().value(), s.gpu.utilization().value(), s.thermal.max_c()], [None; 6]);
+        assert_eq!([s.memory.in_use().value(), s.memory.available_bytes().value(), s.memory.cached_bytes().value(), s.memory.total_bytes().value()], [None; 4]);
+        assert_eq!((s.uptime, s.process_count, s.thread_count, s.handle_count), (None, None, None, None));
+        assert_eq!((s.memory.used().text(reading::pct0), s.memory.in_use().text(|b| b.to_string())), (reading::NONE_TEXT.to_string(), reading::NONE_TEXT.to_string()));
+        // Its history entry is a gap, not 0 (rule 26).
+        let mut h = History::new(4);
+        h.push(&s);
+        assert!(h.memory.values.back().is_some_and(|v| v.is_nan()) && h.memory_bytes.values.back().is_some_and(|v| v.is_nan()));
+        // A read memory: the figures follow the share and the totals.
+        let m = MemorySample { total: 16 << 30, available: 4 << 30, cached: 2 << 30, used_pct: Some(75.0), ..Default::default() };
+        assert_eq!((m.in_use().value(), m.available_bytes().value(), m.cached_bytes().value()), (Some(12 << 30), Some(4 << 30), Some(2 << 30)));
+    }
+
     /// Rule 44: a held temperature stays marked through the thermal rows to the hottest reading,
     /// and only a GPU whose figures are all held makes the utilisation held, never a live one.
     #[test]
@@ -1857,7 +1912,7 @@ mod tests {
         assert!(snap.memory.total > 0 && snap.memory.available > 0);
         assert!(snap.cpu.logical_count > 0);
         assert!(snap.cpu.total_pct.is_some_and(|c| c > 0.0 && c <= 100.0), "cpu {:?}", snap.cpu.total_pct);
-        assert!(snap.uptime > Duration::ZERO);
+        assert!(snap.uptime > Some(Duration::ZERO));
         if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert_eq!(snap.cpu.per_core_pct.len(), snap.cpu.logical_count);
         }
@@ -1874,7 +1929,7 @@ mod tests {
             assert_eq!(snap.cpu.current_mhz, None, "macOS reports no live clock");
         }
         if cfg!(target_os = "linux") {
-            assert!(snap.process_count > 0 && snap.thread_count >= snap.process_count);
+            assert!(snap.process_count > Some(0) && snap.thread_count >= snap.process_count);
             assert!(snap.errors.is_empty(), "{:?}", snap.errors);
         }
         assert!(procs.iter().any(|p| p.pid == std::process::id()), "own process not enumerated");

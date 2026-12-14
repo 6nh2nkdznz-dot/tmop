@@ -232,7 +232,7 @@ impl Monitor {
             let value = match m {
                 // No CPU share in this sample: no input (#243), not 0 %.
                 Metric::Cpu => snap.cpu.total().value(),
-                Metric::Memory => Some(snap.memory.used_pct),
+                Metric::Memory => snap.memory.used().value(),
                 Metric::Temperature => snap.thermal.max_c(),
             };
             let rule = cfg.rule(m);
@@ -685,7 +685,7 @@ mod tests {
     fn snap(cpu: f32, mem: f32, temp: Option<f32>) -> Snapshot {
         Snapshot {
             cpu: CpuSample { total_pct: Some(cpu), ..Default::default() },
-            memory: MemorySample { used_pct: mem, ..Default::default() },
+            memory: MemorySample { used_pct: Some(mem), ..Default::default() },
             thermal: ThermalSample { zones: temp.map(|t| vec![("TZ".into(), t)]).unwrap_or_default(), ..Default::default() },
             ..Default::default()
         }

@@ -227,7 +227,7 @@ impl Collector {
     pub fn collect(&mut self) -> (Snapshot, Vec<ProcessRow>) {
         self.seq += 1;
         let mut snap = Snapshot { seq: self.seq, ..Default::default() };
-        snap.uptime = read("/proc/uptime").and_then(|u| procfs::parse_uptime(&u)).unwrap_or_default();
+        snap.uptime = read("/proc/uptime").and_then(|u| procfs::parse_uptime(&u));
         self.cpu(&mut snap);
         self.cpu_power(&mut snap);
         match read("/proc/meminfo").and_then(|m| procfs::parse_meminfo(&m)) {
@@ -264,8 +264,8 @@ impl Collector {
         }
         snap.thermal.sources.push_str(&format!(" \u{b7} {}", gpu_sources(&snap.gpu.adapters)));
         snap.handle_count = read("/proc/sys/fs/file-nr").and_then(|f| procfs::parse_file_nr(&f));
-        snap.thread_count = read("/proc/loadavg").and_then(|l| procfs::parse_loadavg_threads(&l)).unwrap_or(0);
-        snap.process_count = fs::read_dir("/proc").map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit())).count()).unwrap_or(0);
+        snap.thread_count = read("/proc/loadavg").and_then(|l| procfs::parse_loadavg_threads(&l));
+        snap.process_count = fs::read_dir("/proc").map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit())).count()).ok();
         // The GPU column: Intel and amdgpu clients (NVML gives no per-process figure here).
         let rows = match self.procs.collect(snap.cpu.logical_count.max(1), Some(&drm.by_pid)) {
             Ok((rows, _)) => rows,

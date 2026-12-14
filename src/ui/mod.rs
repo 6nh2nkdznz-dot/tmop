@@ -299,7 +299,8 @@ pub struct Smooth {
     /// towards, and none to show.
     pub cpu: Option<f32>,
     pub kernel: Option<f32>,
-    pub memory: f32,
+    /// Memory in use; `None` like [`Smooth::cpu`] while the sample has no reading (#243, rule 51).
+    pub memory: Option<f32>,
     /// Disk active time, network utilisation and the current clock (MHz); `None` like
     /// [`Smooth::cpu`] while the sample has no reading (#243, rules 38-40).
     pub disk: Option<f32>,
@@ -322,6 +323,11 @@ impl Smooth {
     /// The eased busy share of logical processor `i`.
     pub fn core_share(&self, i: usize) -> Reading<f32> {
         Reading::measured(self.per_core.get(i).copied().flatten())
+    }
+
+    /// The eased memory in use, measured as [`crate::metrics::MemorySample::used`].
+    pub fn memory_share(&self) -> Reading<f32> {
+        Reading::measured(self.memory)
     }
 
     /// The eased disk active time, measured as [`crate::metrics::DiskSample::active`].
@@ -380,8 +386,8 @@ impl Smooth {
         settle_share(&mut self.disk, s.disk.active().value());
         settle_share(&mut self.net, s.network.utilization().value());
         settle_share(&mut self.gpu, s.gpu.utilization().value());
+        settle_share(&mut self.memory, s.memory.used().value());
         settle_opt(&mut self.clock, s.cpu.clock().value().map(|m| m as f32), SETTLED_MHZ);
-        settle(&mut self.memory, s.memory.used_pct, SETTLED);
         settle(&mut self.thermal, s.thermal.max_c().unwrap_or(0.0), SETTLED);
         if self.per_core_mhz.len() != s.cpu.per_core_mhz.len() {
             self.per_core_mhz = s.cpu.per_core_mhz.iter().map(|m| *m as f32).collect();
@@ -1739,7 +1745,7 @@ mod tests {
     fn eased_values_settle_on_the_sample_and_then_stop_moving() {
         let mut s = Snapshot::default();
         s.cpu.total_pct = Some(40.0);
-        s.memory.used_pct = 55.5;
+        s.memory.used_pct = Some(55.5);
         s.cpu.current_mhz = Some(4200);
         let mut sm = Smooth::default();
         let dt = 1.0 / 60.0;
@@ -1754,7 +1760,7 @@ mod tests {
             assert!(frames < 120, "never settles");
         }
         assert!(frames > 10, "eases over several frames, not {frames}");
-        assert_eq!((sm.cpu, sm.memory, sm.clock), (Some(40.0), 55.5, Some(4200.0)), "the values end on the sample exactly");
+        assert_eq!((sm.cpu, sm.memory, sm.clock), (Some(40.0), Some(55.5), Some(4200.0)), "the values end on the sample exactly");
         assert!(!sm.step(&s, dt, true), "a settled value stays still");
         // Off: values follow at once and never ask for frames.
         let mut off = Smooth::default();
@@ -1843,6 +1849,7 @@ mod tests {
             s.cpu.per_core_mhz = vec![1000; 4];
             s.cpu.current_mhz = Some(1000);
             s.disk.active_pct = Some(0.0);
+            s.memory.used_pct = Some(0.0);
             s.network.utilization_pct = Some(0.0);
             s.gpu.utilization_pct = Some(0.0);
             s
@@ -1851,7 +1858,7 @@ mod tests {
         let changes: [Change; 10] = [
             ("cpu", |s| s.cpu.total_pct = Some(30.0)),
             ("kernel", |s| s.cpu.kernel_pct = Some(30.0)),
-            ("memory", |s| s.memory.used_pct = 30.0),
+            ("memory", |s| s.memory.used_pct = Some(30.0)),
             ("disk", |s| s.disk.active_pct = Some(30.0)),
             ("gpu", |s| s.gpu.utilization_pct = Some(30.0)),
             ("temperature", |s| s.thermal.zones = vec![("zone".into(), 70.0)]),

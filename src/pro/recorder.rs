@@ -28,8 +28,9 @@ pub struct Record {
     /// The current clock (MHz); `None`, an empty cell, without a live one (#243, rule 38). Never
     /// the base clock. In files written before, 0 (which no running CPU reads) loads as none.
     pub clock_mhz: Option<u32>,
-    pub mem_pct: f32,
-    pub mem_used: u64,
+    /// `None` for no reading (a failed memory read, #243 rule 51): an empty cell.
+    pub mem_pct: Option<f32>,
+    pub mem_used: Option<u64>,
     /// Disk active time (%) and rates, network rates (B/s); `None`, an empty cell, for a sample
     /// without a reading (#243, rule 39).
     pub disk_pct: Option<f32>,
@@ -42,7 +43,7 @@ pub struct Record {
     /// cannot be told from an idle GPU.
     pub gpu: Option<f32>,
     pub temp_c: Option<f32>,
-    pub processes: usize,
+    pub processes: Option<usize>,
     /// Top three processes by CPU, `name 12.3%|name 4.0%|...`.
     pub top: String,
     /// Running Docker containers; 0 when the engine is not connected.
@@ -63,6 +64,11 @@ impl Record {
     /// The CPU busy share: measured, as [`crate::metrics::CpuSample::total`].
     pub fn cpu_reading(&self) -> Reading<f32> {
         Reading::measured(self.cpu)
+    }
+
+    /// Memory in use: measured, as [`crate::metrics::MemorySample::used`].
+    pub fn mem_reading(&self) -> Reading<f32> {
+        Reading::measured(self.mem_pct)
     }
 
     /// The CPU kernel share: measured.
@@ -96,8 +102,8 @@ impl Record {
             cpu: s.cpu.total().value(),
             kernel: s.cpu.kernel().value(),
             clock_mhz: s.cpu.clock().value(),
-            mem_pct: s.memory.used_pct,
-            mem_used: s.memory.total.saturating_sub(s.memory.available),
+            mem_pct: s.memory.used().value(),
+            mem_used: s.memory.in_use().value(),
             disk_pct: s.disk.active().value(),
             disk_read: s.disk.read().value(),
             disk_write: s.disk.write().value(),
@@ -115,13 +121,13 @@ impl Record {
 
     pub fn to_csv(&self) -> String {
         format!(
-            "{},{},{},{},{:.2},{},{},{},{},{},{},{},{},{},{},{},{:.2},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{},{},{}",
             self.time,
             self.cpu_reading().cell(|v| format!("{v:.2}")),
             self.kernel_reading().cell(|v| format!("{v:.2}")),
             self.clock_reading().cell(|m| m.to_string()),
-            self.mem_pct,
-            self.mem_used,
+            Reading::measured(self.mem_pct).cell(|v| format!("{v:.2}")),
+            Reading::measured(self.mem_used).cell(|v| v.to_string()),
             self.disk_reading().cell(|v| format!("{v:.2}")),
             rate_cell(self.disk_read),
             rate_cell(self.disk_write),
@@ -129,7 +135,7 @@ impl Record {
             rate_cell(self.net_tx),
             self.gpu_reading().cell(|v| format!("{v:.2}")),
             self.temp_c.map(|t| format!("{t:.1}")).unwrap_or_default(),
-            self.processes,
+            Reading::measured(self.processes).cell(|v| v.to_string()),
             self.top,
             self.docker_running,
             self.docker_cpu,
@@ -156,8 +162,9 @@ impl Record {
             // that is not a number is no reading as well. A clock of 0 (files written before #243
             // for a system without clocks) is none, as no running CPU reads 0 MHz.
             clock_mhz: parse_cell::<u32>(f[3]).flatten().filter(|m| *m > 0),
-            mem_pct: f[4].parse().ok()?,
-            mem_used: f[5].parse().unwrap_or(0),
+            // Empty is no reading (#243, rule 51); a cell that is not a number drops the row, as before.
+            mem_pct: parse_cell(f[4])?,
+            mem_used: parse_cell(f[5]).flatten(),
             disk_pct: parse_cell(f[6]).flatten(),
             disk_read: parse_cell(f[7]).flatten(),
             disk_write: parse_cell(f[8]).flatten(),
@@ -166,7 +173,7 @@ impl Record {
             // Empty is no reading (#243); never drops the row, as before.
             gpu: parse_cell(f[11]).flatten(),
             temp_c: f[12].parse().ok(),
-            processes: f[13].parse().unwrap_or(0),
+            processes: parse_cell(f[13]).flatten(),
             top: f.get(14).map(|s| s.to_string()).unwrap_or_default(),
             docker_running: f.get(15).and_then(|s| s.parse().ok()).unwrap_or(0),
             docker_cpu: f.get(16).and_then(|s| s.parse().ok()).unwrap_or(0.0),
@@ -455,7 +462,7 @@ mod tests {
         s.cpu.total_pct = Some(cpu);
         s.memory.total = 1000;
         s.memory.available = 400;
-        s.memory.used_pct = 60.0;
+        s.memory.used_pct = Some(60.0);
         s
     }
 
@@ -478,7 +485,7 @@ mod tests {
         r.hard_faults = Some(12.25);
         let back = Record::from_csv(&r.to_csv()).unwrap();
         assert_eq!(back.cpu, Some(12.5));
-        assert_eq!(back.mem_used, 600);
+        assert_eq!(back.mem_used, Some(600));
         assert_eq!(back.top, r.top);
         assert_eq!(back.docker_running, 3);
         assert_eq!(back.docker_cpu, 42.5);
@@ -513,7 +520,7 @@ mod tests {
         let line = r.to_csv();
         assert!(line.split(',').nth(1) == Some("") && line.split(',').nth(2) == Some(""), "{line}");
         let back = Record::from_csv(&line).unwrap();
-        assert_eq!((back.cpu, back.kernel, back.mem_pct), (None, None, 60.0));
+        assert_eq!((back.cpu, back.kernel, back.mem_pct), (None, None, Some(60.0)));
         let garbage = line.replacen(",,", ",x,", 1);
         assert_eq!(Record::from_csv(&garbage), None);
     }
@@ -532,7 +539,7 @@ mod tests {
         assert_eq!(&cells[6..12], ["", "", "", "", "", ""], "no GPU reading either (rule 42): {line}");
         let back = Record::from_csv(&line).expect("loads");
         assert_eq!((back.clock_mhz, back.disk_pct, back.net_rx, back.gpu), (None, None, None, None));
-        assert_eq!(back.mem_pct, 60.0);
+        assert_eq!(back.mem_pct, Some(60.0));
         // With readings: the cells as before (#243 changed nothing there).
         s.cpu.current_mhz = Some(4812);
         s.disk = crate::metrics::DiskSample { active_pct: Some(3.25), read_bps: Some(1024.0), write_bps: Some(0.0), ..Default::default() };
@@ -596,7 +603,7 @@ mod tests {
         let legacy = "2026-10-15 10:00:00,12.50,3.00,2400,55.00,1000,1.00,0,0,0,0,0.00,45.0,120,a 1.0%|b 2.0%";
         let r = Record::from_csv(legacy).unwrap();
         assert_eq!(r.cpu, Some(12.5));
-        assert_eq!(r.processes, 120);
+        assert_eq!(r.processes, Some(120));
         assert_eq!(r.top, "a 1.0%|b 2.0%");
         assert_eq!((r.docker_running, r.docker_cpu, r.docker_mem), (0, 0.0, 0));
         assert_eq!(r.hard_faults, None);

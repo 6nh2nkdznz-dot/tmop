@@ -3,7 +3,7 @@
 use super::theme::{self, Palette};
 use super::widgets::{self, draw_icon, Icon};
 use super::{fmt_clock, fmt_hms, kit, App, Page, HEADER_H, RAIL_W, STATUS_H, TOP_BAR_H};
-use crate::metrics::reading::pct0;
+use crate::metrics::reading::{pct0, NONE_TEXT};
 use crate::metrics::Snapshot;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Key, Rect, Response, Sense, Stroke};
 use std::time::{Duration, Instant};
@@ -80,7 +80,7 @@ impl App {
             // No pin where the window manager ignores window levels (Wayland).
             let pin_rect = self.caps.window_levels.then(|| button(right - 128.0));
             right -= if pin_rect.is_some() { 128.0 } else { 84.0 } + 14.0;
-            let mut readouts: Vec<(&str, String, bool)> = vec![("CPU", self.smooth.cpu_share().text(pct0), false), ("RAM", format!("{:.0}%", self.smooth.memory), false)];
+            let mut readouts: Vec<(&str, String, bool)> = vec![("CPU", self.smooth.cpu_share().text(pct0), false), ("RAM", self.smooth.memory_share().text(pct0), false)];
             // A disk without a reading this sample (the first one, a failed read) keeps its place
             // with a dash (#243), so the header does not jump.
             if snap.disk_known() || !snap.disk.drives.is_empty() {
@@ -355,14 +355,14 @@ impl App {
             let p = ui.painter();
             let mut parts: Vec<(String, Color32)> = vec![
                 (if healthy { "Native providers healthy".to_string() } else { snap.errors[0].clone() }, pal.text_faint),
-                (format!("{} processes", snap.process_count), pal.text_faint),
+                (format!("{} processes", snap.process_count.map_or_else(|| NONE_TEXT.to_string(), |n| n.to_string())), pal.text_faint),
             ];
             if let Some(ip) = &self.ip.0 {
                 parts.push((format!("IP {ip}"), pal.accent));
             }
             parts.push((format!("Generation {}", snap.seq), pal.text_faint));
             if self.settings.window.uptime_visible {
-                parts.push((format!("Up {}", fmt_hms(snap.uptime)), pal.text_faint));
+                parts.push((format!("Up {}", snap.uptime.map_or_else(|| NONE_TEXT.to_string(), fmt_hms)), pal.text_faint));
             }
             if !self.status_seen.0.is_empty() && self.status_seen.1.elapsed() < Duration::from_secs(10) {
                 parts.push((self.status_seen.0.clone(), pal.text));

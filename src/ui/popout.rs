@@ -56,9 +56,11 @@ pub fn reading(q: Quadrant, fd: &FrameData<'_>, fahrenheit: bool) -> Reading {
         Quadrant::Cpu => Reading { quadrant: q, fraction: sm.cpu.and_then(pct), text: s.cpu.total().text(pct0), aux: super::speed_text(s.cpu.clock(), s.cpu.base_mhz).unwrap_or_default() },
         Quadrant::Memory => Reading {
             quadrant: q,
-            fraction: pct(sm.memory),
-            text: format!("{:.0}%", s.memory.used_pct),
-            aux: format!("{:.1}/{:.1} GB", (s.memory.total - s.memory.available) as f64 / 1073741824.0, s.memory.total as f64 / 1073741824.0),
+            // No memory reading (the placeholder, a failed read): "\u{2014}" and no line under it,
+            // never "0%" and "0.0/0.0 GB" (#243, rules 50 and 51).
+            fraction: sm.memory.and_then(pct),
+            text: s.memory.used().text(pct0),
+            aux: s.memory.in_use().value().map(|u| format!("{:.1}/{:.1} GB", u as f64 / 1073741824.0, s.memory.total as f64 / 1073741824.0)).unwrap_or_default(),
         },
         Quadrant::Gpu => Reading {
             quadrant: q,
@@ -842,6 +844,8 @@ fn draw_classic(ui: &mut egui::Ui, rect: Rect, skin: &Skin, fd: &FrameData<'_>, 
     // Health line: a ring in the verdict's colour and the busiest app.
     let verdict = super::health::health(fd.snap, fd.rows, None, fd.lasting);
     let (word, level_color) = match verdict.level {
+        // Taking the first readings, or nothing could be read: no word for the health (rule 50).
+        super::health::Level::Good if verdict.emphasis.is_empty() => (NONE_TEXT, p.secondary),
         super::health::Level::Good => ("good", st.ok),
         super::health::Level::Elevated => ("elevated", st.warn),
         super::health::Level::Critical => ("critical", st.danger),

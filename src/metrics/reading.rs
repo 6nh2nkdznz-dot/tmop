@@ -148,6 +148,14 @@
 //!     tile without a reading, also the GPU tile of a machine without a GPU), so a skin's layout
 //!     never changes. Checked below (every format, and a scan of the source for the spellings it
 //!     replaced, with the exceptions listed) and in [`crate::dump`].
+//! 51. The placeholder before the first sample (`Snapshot::default()`, sample 0) carries no
+//!     readings, and every page shows it so: no "RAM 0%", "0 B", "0 processes" or "Up time
+//!     00:00:00", but "—", no unit and an empty bar; the Processes page and the Summary's app
+//!     list say the processes are being read; the verdict says the first readings are being
+//!     taken. Memory in use, the up time and the process and thread counts are each `None`
+//!     without a reading (also a read that failed later), like every other figure; physical
+//!     memory is 0 only when it was not read. Checked in [`crate::metrics`] (the placeholder's
+//!     readings), [`crate::ui`] (health, summary) and by renders of every page at sample 0.
 
 /// The text for no reading.
 pub const NONE_TEXT: &str = "\u{2014}";

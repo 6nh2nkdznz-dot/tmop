@@ -747,7 +747,7 @@ impl Collector {
     pub fn collect(&mut self) -> (Snapshot, Vec<ProcessRow>) {
         self.seq += 1;
         let mut snap = Snapshot { seq: self.seq, ..Default::default() };
-        snap.uptime = Duration::from_millis(unsafe { GetTickCount64() });
+        snap.uptime = Some(Duration::from_millis(unsafe { GetTickCount64() }));
         self.cpu(&mut snap);
         self.memory(&mut snap);
         self.network(&mut snap);
@@ -822,8 +822,8 @@ impl Collector {
         }
         let rows = match super::cost::time(super::cost::Part::Processes, || self.procs.collect(self.logical, gpu_by_pid.as_ref())) {
             Ok((rows, t)) => {
-                snap.process_count = t.processes;
-                snap.thread_count = t.threads;
+                snap.process_count = Some(t.processes);
+                snap.thread_count = Some(t.threads);
                 snap.handle_count = Some(t.handles);
                 rows
             }
@@ -950,11 +950,7 @@ impl Collector {
         if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() {
             snap.memory.total = m.ullTotalPhys;
             snap.memory.available = m.ullAvailPhys;
-            snap.memory.used_pct = if m.ullTotalPhys > 0 {
-                ((m.ullTotalPhys - m.ullAvailPhys) as f64 / m.ullTotalPhys as f64 * 100.0) as f32
-            } else {
-                0.0
-            };
+            snap.memory.used_pct = (m.ullTotalPhys > 0).then(|| ((m.ullTotalPhys - m.ullAvailPhys) as f64 / m.ullTotalPhys as f64 * 100.0) as f32);
             snap.memory.commit_limit = Some(m.ullTotalPageFile);
             snap.memory.commit_used = Some(m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile));
             // The commit limit is physical memory plus the page files.

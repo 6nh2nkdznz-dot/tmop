@@ -133,7 +133,7 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
         writeln!(out, "Power    est. per process (no idle level yet): attributed {given:.2} W, not attributed {:.2} W; top: {}", unattributed.unwrap_or(0.0), top.join(", "))?;
     }
     writeln!(out, "{}", battery_line(power))?;
-    writeln!(out, "Memory   {:5.1}%  {} / {} bytes", s.memory.used_pct, s.memory.total.saturating_sub(s.memory.available), s.memory.total)?;
+    writeln!(out, "Memory   {}  {} / {} bytes", share(s.memory.used(), 6), s.memory.in_use().plain(|b| b.to_string()), s.memory.total_bytes().plain(|b| b.to_string()))?;
     if os != Os::Windows {
         writeln!(out, "Swap     {} / {} bytes  commit {} / {}", opt(s.memory.swap_used), opt(s.memory.swap_total), opt(s.memory.commit_used), opt(s.memory.commit_limit))?;
     }
@@ -161,7 +161,7 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
     let hottest = s.thermal.hottest().map(|h| format!("{} {:.1} C ({})", h.what, h.c, h.source));
     writeln!(out, "Thermal  {}  cpu {}  gpu {}  hottest {}  [{}]", pairs(&s.thermal.zones, " C"), opt(cpu_temp), pairs(&gpu_temps, " C"), opt(hottest), s.thermal.sources)?;
     let handles = s.handle_count.map(|h| format!(", {h} {}", sources.handles.to_lowercase())).unwrap_or_default();
-    writeln!(out, "Procs    {} processes, {} threads{handles}", s.process_count, s.thread_count)?;
+    writeln!(out, "Procs    {} processes, {} threads{handles}", opt(s.process_count), opt(s.thread_count))?;
     // The largest first; a process whose memory could not be read after every one that was
     // (rule 48), its figure n/a (rule 46).
     let mut top: Vec<_> = procs.iter().collect();
@@ -251,7 +251,7 @@ mod tests {
         s.cpu.power = Some(CpuPower { watts: 20.0, packages: vec![(0, 20.0)], source: "RAPL" });
         s.memory.total = 16 << 30;
         s.memory.available = 12 << 30;
-        s.memory.used_pct = 25.0;
+        s.memory.used_pct = Some(25.0);
         s.memory.swap_total = Some(1 << 30);
         s.memory.pages_read = Some(2.5);
         s.disk.active_pct = Some(3.25);
@@ -270,8 +270,8 @@ mod tests {
         s.thermal.cpu_source = Some("PawnIO".into());
         s.thermal.gpu = vec![GpuThermal { label: "Card \u{b7} GPU (WDDM)".into(), kind: GpuTempKind::Gpu, c: 45.0, source: "WDDM", held: false }];
         s.thermal.sources = "PawnIO".into();
-        s.process_count = 3;
-        s.thread_count = 40;
+        s.process_count = Some(3);
+        s.thread_count = Some(40);
         s.handle_count = Some(900);
         s
     }

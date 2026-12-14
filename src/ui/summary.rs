@@ -119,7 +119,7 @@ impl App {
         let levels = [
             // No CPU share in this sample: nothing to say about the CPU (#243).
             s.cpu.total().value().map_or(Level::Good, |c| health::settled(level_of(c, CPU_LEVELS), fd.lasting.cpu)),
-            level_of(s.memory.used_pct, MEMORY_LEVELS),
+            s.memory.used().value().map_or(Level::Good, |m| level_of(m, MEMORY_LEVELS)),
             s.disk.active().value().map_or(Level::Good, |d| health::settled(level_of(d, DISK_LEVELS), fd.lasting.disk)),
             s.gpu.utilization().value().map_or(Level::Good, |g| level_of(g, GPU_LEVELS)),
         ];
@@ -226,7 +226,7 @@ impl App {
         let gpu = fd.gpu_shown();
         let mut items = vec![
             (format!("CPU {}", fd.smooth.cpu_share().text(pct0)), cpu_c, v.levels[0]),
-            (format!("Memory {:.0}%", fd.smooth.memory), mem_c, v.levels[1]),
+            (format!("Memory {}", fd.smooth.memory_share().text(pct0)), mem_c, v.levels[1]),
             (format!("Disk {}", fd.smooth.disk_share().text(pct0)), disk_c, v.levels[2]),
         ];
         // No GPU at all: no GPU item and no ring, rather than a dash (#243, rule 42).
@@ -254,7 +254,7 @@ impl App {
         let cy = rect.top() + pad_y + main_h / 2.0;
         let k = ring / 120.0;
         let frac = |f: f32| (f / 100.0).clamp(0.0, 1.0);
-        let fracs = [(frac(fd.smooth.cpu_share().bar()), cpu_c), (frac(fd.smooth.memory), mem_c), (frac(fd.smooth.disk_share().bar()), disk_c), (frac(fd.smooth.gpu_share().bar()), gpu_c)];
+        let fracs = [(frac(fd.smooth.cpu_share().bar()), cpu_c), (frac(fd.smooth.memory_share().bar()), mem_c), (frac(fd.smooth.disk_share().bar()), disk_c), (frac(fd.smooth.gpu_share().bar()), gpu_c)];
         let fracs = &fracs[..if gpu { 4 } else { 3 }];
         widgets::rings(&p, pos2(cx, cy), &[52.0 * k, 44.0 * k, 36.0 * k, 28.0 * k], 5.0 * k, fracs, with_alpha(pal.text, 0.07));
         let (glyph, glyph_c, glyph_s) = match h.level {
@@ -427,12 +427,12 @@ impl App {
             Res {
                 label: "Memory".into(),
                 device: Device::Memory,
-                frac: frac(fd.smooth.memory),
+                frac: frac(fd.smooth.memory_share().bar()),
                 color: lc(fd.metric("memory"), v.levels[1]),
-                value: (format!("{:.0}", fd.smooth.memory), "%".into()),
+                value: fd.smooth.memory_share().text_unit(|v| format!("{v:.0}"), "%"),
                 hardware: Hardware::Memory,
                 lines: vec![(&fd.hist.memory, lc(fd.metric("memory"), v.levels[1]), (0.0, 100.0))],
-                footer: format!("{} / {}", format_bytes(s.memory.total.saturating_sub(s.memory.available) as f64), format_bytes(s.memory.total as f64)),
+                footer: format!("{} / {}", s.memory.in_use().text(|b| format_bytes(b as f64)), s.memory.total_bytes().text(|b| format_bytes(b as f64))),
                 one: None,
             },
             Res {
@@ -568,7 +568,7 @@ impl App {
             tracked_header(&p, pos2(e - 12.0, c.top() + 16.0), &title.to_uppercase(), Align2::RIGHT_CENTER, &pal);
         }
         if order.is_empty() {
-            kit::empty_state(&p, Rect::from_min_max(pos2(c.left(), c.top() + 32.0), c.max), &pal, "No processes");
+            kit::empty_state(&p, Rect::from_min_max(pos2(c.left(), c.top() + 32.0), c.max), &pal, if fd.snap.seq == 0 { super::processes::FIRST_LIST } else { "No processes" });
             return;
         }
         // The whole CPU's share, the scale of the bars; no bars in a sample without one (#243).
@@ -696,7 +696,7 @@ impl App {
             Some(Bottleneck::Memory) if v.levels[2] != Level::Good => Some(format!("Disk activity is also high ({}); with memory this full, {} may be {}.", fd.smooth.disk_share().text(pct0), crate::platform::os_subject(), crate::platform::paging_word())),
             // Only of the inputs it has (#243, rule 41): "The disk has no reading." when one is
             // missing, the first readings before the second sample.
-            None => Some(doing_note(fd.snap).to_string()),
+            None => Some(doing_note(fd.snap)),
             _ => None,
         };
         let para = second.as_deref().map(|t| rich(&p, &[(t, theme::ui(15.0), pal.text_dim)], text_w.min(820.0), 22.5));
@@ -802,7 +802,7 @@ impl App {
         let tw = (tiles_w - GAP_X) / 2.0;
         let mut tiles = vec![
             ("CPU", Device::Cpu, fd.smooth.cpu_share().text(|v| format!("{v:.0}")), 0usize, String::new()),
-            ("Memory", Device::Memory, format!("{:.0}", fd.smooth.memory), 1, format!("{} free", format_bytes(s.memory.available as f64))),
+            ("Memory", Device::Memory, fd.smooth.memory_share().text(|v| format!("{v:.0}")), 1, s.memory.available_bytes().value().map(|a| format!("{} free", format_bytes(a as f64))).unwrap_or_default()),
             ("Disk", Device::Disk, fd.smooth.disk_share().text(|v| format!("{v:.0}")), 2, String::new()),
         ];
         // No GPU at all: no GPU tile; the disk tile then takes the whole row (#243, rule 42).
@@ -902,8 +902,8 @@ fn read_mark(read: GpuRead) -> &'static str {
 /// The "What is my PC doing?" card's closing sentence when nothing is under pressure: the same
 /// as the verdict's, so it speaks only of the readings it has (#243, rule 41): "No resource is
 /// under pressure." with CPU and disk read, "The disk has no reading." without the disk.
-fn doing_note(s: &crate::metrics::Snapshot) -> &'static str {
-    super::health::good_verdict(s.cpu.total().value().is_some(), s.disk.active().value().is_some(), s.seq <= 1).2
+fn doing_note(s: &crate::metrics::Snapshot) -> String {
+    super::health::good_verdict(s.memory.used().value().is_some(), s.cpu.total().value().is_some(), s.disk.active().value().is_some(), s.seq <= 1).2
 }
 
 /// A GPU card's memory footer: "VRAM 2.0 / 12.0 GB", "VRAM 12.0 GB total", "Unified 3.2 GB" (Apple
@@ -1048,6 +1048,7 @@ mod tests {
     fn the_doing_card_speaks_only_of_its_inputs() {
         let mut s = crate::metrics::Snapshot { seq: 5, ..Default::default() };
         s.cpu.total_pct = Some(10.0);
+        s.memory.used_pct = Some(30.0);
         s.disk.active_pct = Some(2.0);
         assert_eq!(doing_note(&s), "No resource is under pressure.");
         s.disk.active_pct = None;

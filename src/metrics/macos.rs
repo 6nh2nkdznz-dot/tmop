@@ -475,7 +475,7 @@ impl Collector {
         let mut snap = Snapshot { seq: self.seq, ..Default::default() };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         if let Some(tv) = sysctl_val::<libc::timeval>(c"kern.boottime") {
-            snap.uptime = uptime_since(tv.tv_sec, tv.tv_usec as i64, now);
+            snap.uptime = Some(uptime_since(tv.tv_sec, tv.tv_usec as i64, now));
         }
         self.cpu(&mut snap);
         self.memory(&mut snap);
@@ -485,8 +485,8 @@ impl Collector {
         snap.thermal.sources = SOURCES.thermal.into();
         snap.handle_count = sysctl_val::<c_int>(c"kern.num_files").map(|n| n.max(0) as usize);
         if let Some(l) = self.load_info() {
-            snap.process_count = l.task_count.max(0) as usize;
-            snap.thread_count = l.thread_count.max(0) as usize;
+            snap.process_count = Some(l.task_count.max(0) as usize);
+            snap.thread_count = Some(l.thread_count.max(0) as usize);
         }
         // No per-process GPU source: no reading for any process (#243), and no GPU column.
         let rows = match self.procs.collect(snap.cpu.logical_count.max(1), None) {
@@ -571,7 +571,7 @@ impl Collector {
             let (available, cached) = memory_figures(total, self.page, &v);
             m.available = available;
             m.cached = cached;
-            m.used_pct = ((total - available) as f64 / total as f64 * 100.0) as f32;
+            m.used_pct = Some(((total - available) as f64 / total as f64 * 100.0) as f32);
         } else {
             snap.errors.push(format!("host_statistics64(HOST_VM_INFO64) failed: {kr}"));
         }
@@ -689,7 +689,7 @@ mod tests {
             x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(1));
         }
         let (s, _) = c.collect();
-        eprintln!("{:?}\n{:?}\n{:?}\n{:?}\n{:?}\nuptime {:?} procs {} threads {} files {:?} errors {:?}", s.cpu, s.memory, s.disk, s.network, s.gpu, s.uptime, s.process_count, s.thread_count, s.handle_count, s.errors);
+        eprintln!("{:?}\n{:?}\n{:?}\n{:?}\n{:?}\nuptime {:?} procs {:?} threads {:?} files {:?} errors {:?}", s.cpu, s.memory, s.disk, s.network, s.gpu, s.uptime, s.process_count, s.thread_count, s.handle_count, s.errors);
         assert!(s.errors.is_empty(), "{:?}", s.errors);
         assert!(!s.cpu.name.is_empty());
         assert!(s.cpu.logical_count >= 1 && s.cpu.per_core_pct.len() == s.cpu.logical_count);
@@ -700,7 +700,7 @@ mod tests {
         assert!(s.net_known());
         assert_eq!(s.cpu.current_mhz, None, "no live clock on macOS");
         assert!(s.uptime > Duration::from_secs(1));
-        assert!(s.process_count > 1 && s.thread_count >= s.process_count);
+        assert!(s.process_count > Some(1) && s.thread_count >= s.process_count);
         assert!(s.handle_count.is_some_and(|n| n > 0));
         // No live clock, so no clock meters; an Intel Mac's base clock stays a fact of its own.
         assert!(!probe().clocks);
