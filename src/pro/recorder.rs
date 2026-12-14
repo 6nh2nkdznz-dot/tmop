@@ -525,6 +525,23 @@ mod tests {
         assert_eq!(Record::from_csv(&garbage), None);
     }
 
+    /// A failed memory read or process count (rule 51) is recorded as empty cells, never 0 %, 0
+    /// bytes or 0 processes, and loads as no reading. (Older TMOP drops such a row: it required a
+    /// number there; only a failed read writes one, the placeholder is never recorded.)
+    #[test]
+    fn no_memory_or_process_count_is_an_empty_cell() {
+        let mut s = snap(1, 10.0);
+        s.memory.used_pct = None;
+        let r = Record::from_snapshot(&s, &[]);
+        assert_eq!((r.mem_pct, r.mem_used, r.processes), (None, None, None));
+        let line = r.to_csv();
+        let cells: Vec<&str> = line.split(',').collect();
+        assert_eq!((cells[4], cells[5], cells[13]), ("", "", ""), "{line}");
+        let back = Record::from_csv(&line).expect("loads");
+        assert_eq!((back.mem_pct, back.mem_used, back.processes), (None, None, None));
+        assert!(back.mem_reading().graph().is_nan(), "a gap in the timeline");
+    }
+
     /// A sample with only a base clock and without disk and network readings (rules 38 and 39)
     /// is recorded as empty cells and loads as no reading, never as 0.
     #[test]

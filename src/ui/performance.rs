@@ -836,11 +836,7 @@ impl App {
                     let hint = format!("No temperature source available. {}.", SOURCES.thermal_hint);
                     cy += widgets::text_wrapped(&p, pos2(ix, cy), &hint, theme::ui(12.0), theme::status(&pal).warn, iw, 3).height() + 8.0;
                 } else {
-                    let mut facts: Vec<(String, String)> = s.thermal.cpu.iter().map(|(l, c)| (l.clone(), self.temp(*c))).collect();
-                    // Every GPU reading is listed; only the GPU's own (not hot spot or memory)
-                    // counts toward the hottest figure above.
-                    facts.extend(s.thermal.gpu.iter().map(|g| (g.label.clone(), format!("{}{}", self.temp(g.c), held_mark(g.held)))));
-                    facts.extend(s.thermal.zones.iter().map(|(z, c)| (z.clone(), self.temp(*c))));
+                    let mut facts = thermal_facts(&s.thermal, |c| self.temp(c));
                     // The drives' own readings are listed too but, like a GPU's hot spot, neither
                     // count toward the hottest figure nor set off the temperature alert: a drive has
                     // limits of its own, which colour its figure.
@@ -1609,6 +1605,16 @@ fn drive_level_tint(level: DriveLevel, pal: &Palette) -> Option<Color32> {
     }
 }
 
+/// The Thermals page's readings, one row each: the CPU, every GPU reading (only the GPU's own,
+/// not hot spot or memory, counts toward the hottest figure), the zones. A held GPU temperature
+/// says so (rule 44).
+fn thermal_facts(t: &crate::metrics::ThermalSample, temp: impl Fn(f32) -> String) -> Vec<(String, String)> {
+    let mut facts: Vec<(String, String)> = t.cpu.iter().map(|(l, c)| (l.clone(), temp(*c))).collect();
+    facts.extend(t.gpu.iter().map(|g| (g.label.clone(), format!("{}{}", temp(g.c), held_mark(g.held)))));
+    facts.extend(t.zones.iter().map(|(z, c)| (z.clone(), temp(*c))));
+    facts
+}
+
 /// What follows a held reading (a GPU's last one, rule 44): " \u{b7} held"; nothing for one read now.
 fn held_mark(held: bool) -> &'static str {
     if held {
@@ -1926,6 +1932,18 @@ mod tests {
         assert_eq!(link_use_text(Reading::measured(Some(2.5))), "2.50%");
         assert_eq!(temp_or_none(f32::NAN, |t| format!("{t}")), NONE_TEXT);
         assert_eq!(temp_or_none(41.0, |t| format!("{t:.0} C")), "41 C");
+    }
+
+    /// Thermals lists every reading; a held GPU temperature (its last reading) says so, a live
+    /// one does not (rule 44).
+    #[test]
+    fn thermals_mark_a_held_gpu_temperature_only() {
+        use crate::metrics::{GpuTempKind, GpuThermal, ThermalSample};
+        let g = |label: &str, c, held| GpuThermal { label: label.into(), kind: GpuTempKind::Gpu, c, source: "WDDM", held };
+        let t = ThermalSample { cpu: Some(("CPU".into(), 50.0)), gpu: vec![g("dGPU", 60.0, true), g("iGPU", 40.0, false)], zones: vec![("TZ00".into(), 30.0)], ..Default::default() };
+        let rows = thermal_facts(&t, |c| format!("{c:.0} C"));
+        let want = [("CPU", "50 C"), ("dGPU", "60 C \u{b7} held"), ("iGPU", "40 C"), ("TZ00", "30 C")];
+        assert_eq!(rows, want.map(|(a, b)| (a.to_string(), b.to_string())));
     }
 
     #[test]

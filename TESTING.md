@@ -198,14 +198,14 @@ health (est.)", "Power (est.)") or after the value in running text ("1 h 30 min 
 never into a unit slot. Rules 46-48 cover the processes: a figure of one process TMOP could not
 read (another user's process: on Linux its I/O and open files, on macOS nearly all its figures) is
 no reading and never names a process as the busiest; a figure of several processes (a group row,
-an app, a user) is the sum of the members with a reading (GPU use: the busiest member's, a lower bound when several used it), marked "≥" when some member has none
+an app, a user) is the sum of the members with a reading (GPU use: the busiest member's, a lower bound when the others used enough to raise it; a peak, as App history's peak memory, is exact), marked "≥" when some member has none
 (`Total`); and sorting puts no reading after every figure in either direction, in a total
 order. Rule 49: every battery figure the system gives as "unknown" (or out of range) is no
 reading, a rate of 0 only where the system reported it, and the low-power mode follows the power
 source alone, an unknown one counting as mains. Rule 50: one wording for no reading: "—" in a
 value slot (`NONE_TEXT`), "No reading" as a caption (`NONE_CAPTION`), `n/a` in `--dump`, an empty
 CSV cell; a figure the system never gives is hidden. `reading::wording` scans the source for the
-spellings it replaced ("N/A", "no sensor", "not reported", ...) and lists each exception with its
+spellings it replaced ("N/A" anywhere in a literal, "no sensor", "not reported", ...) and lists each exception, counted, with its
 reason. Rule 51: the placeholder before the first sample (sample 0) carries no readings: memory in
 use, the up time and the process and thread counts are `None` there (and after a failed read),
 so no page shows "RAM 0%", "0 B" or "0 processes" (`the_placeholder_carries_no_readings`;
