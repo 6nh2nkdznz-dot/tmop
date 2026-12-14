@@ -636,7 +636,8 @@ fn a_path_that_is_not_utf8_is_refused() {
 #[test]
 fn real_root_delete_of_mixed_ownership_warns() {
     // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
+    let root = unsafe { libc::geteuid() } == 0;
+    if !crate::testenv::check(crate::testenv::ROOT, (!root).then_some("not running as root")) {
         return;
     }
     let r = Rules { sys: crate::pro::diskdelete::system_paths(), inv: Inventory::default() };
