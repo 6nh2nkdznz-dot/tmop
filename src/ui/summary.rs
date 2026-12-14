@@ -357,7 +357,8 @@ impl App {
                         value: a.utilization().text_unit(|v| format!("{v:.0}"), "%"),
                         hardware: Hardware::Gpu,
                         lines: vec![(series, color, (0.0, 100.0))],
-                        footer: format!("{memory}{}", a.name),
+                        // Asleep said first, where the footer is never cut off (rule 44).
+                        footer: format!("{}{memory}{}", read_mark(a.read), a.name),
                         one: Some(a.id.clone()),
                     })
                 })
@@ -877,8 +878,17 @@ struct Res<'a> {
     one: Option<String>,
 }
 
-/// The app group most responsible for `b` (memory by bytes, disk by transfer rate, else CPU).
-/// "1.2 / 8.0 GB" when the size is known, else the use alone.
+/// The start of a separate GPU card's footer for a GPU asleep (#243, rule 44), whose figures are
+/// all "\u{2014}". A held reading is not marked here: it can be the temperature alone (Windows asks
+/// an idle laptop GPU for it only now and then), which this card does not show; the GPU page
+/// says what is held.
+fn read_mark(read: GpuRead) -> &'static str {
+    match read {
+        GpuRead::Asleep => "Asleep \u{b7} ",
+        GpuRead::Now | GpuRead::Held => "",
+    }
+}
+
 /// A GPU card's memory footer: "VRAM 2.0 / 12.0 GB", "VRAM 12.0 GB total", "Unified 3.2 GB" (Apple
 /// Silicon, never "VRAM"); `None` when none is reported, never "0 B" (#243, rules 42 and 43).
 fn gpu_memory_footer(used: Option<u64>, total: Option<u64>, shared_used: Option<u64>, unified: bool) -> Option<String> {
@@ -888,6 +898,7 @@ fn gpu_memory_footer(used: Option<u64>, total: Option<u64>, shared_used: Option<
     super::performance::gpu_memory(used, total).map(|m| format!("VRAM {m}"))
 }
 
+/// The app group most responsible for `b` (memory by bytes, disk by transfer rate, else CPU).
 fn leader(groups: &[AppGroup], b: Option<Bottleneck>) -> Option<&AppGroup> {
     match b {
         Some(Bottleneck::Memory) => groups.iter().max_by_key(|g| g.memory),
@@ -1011,6 +1022,37 @@ pub fn proc_icon(p: &egui::Painter, r: Rect, app: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GPU card's footer (#243): the memory where reported, never "0 B"; unified memory as such,
+    /// never "VRAM" (rule 43); a GPU asleep says so first (rule 44).
+    #[test]
+    fn gpu_card_footers() {
+        assert_eq!(gpu_memory_footer(None, None, None, false), None);
+        assert_eq!(gpu_memory_footer(None, Some(8 << 30), None, false).as_deref(), Some("VRAM 8.0 GB total"));
+        assert_eq!(gpu_memory_footer(Some(1 << 30), Some(8 << 30), None, false).as_deref(), Some(format!("VRAM {}", super::super::performance::bytes_pair(1 << 30, 8 << 30)).as_str()));
+        assert_eq!(gpu_memory_footer(None, None, Some(3 << 30), true).as_deref(), Some("Unified 3.0 GB"));
+        assert_eq!(gpu_memory_footer(Some(1), Some(2), None, true), None, "unified: no dedicated figure");
+        assert_eq!([GpuRead::Now, GpuRead::Held, GpuRead::Asleep].map(read_mark), ["", "", "Asleep \u{b7} "]);
+    }
+
+    /// Whether the pages show a GPU (#243, rule 42): before the first sample, and from a sample
+    /// that lists one on; not on a machine whose samples list none.
+    #[test]
+    fn the_pages_show_a_gpu_from_the_start_or_not_at_all() {
+        let smooth = super::super::Smooth::default();
+        let shown = |snap: &crate::metrics::Snapshot, hist: &History| FrameData { snap, hist, rows: &[], smooth: &smooth, pal: theme::DARK, metric_colors: Default::default(), bloom: 0.0, phase: 0.0, glide: false, time: 0.0, show_self: false, lasting: Default::default(), gpus_separated: false, disks_separated: false }.gpu_shown();
+        let none = crate::metrics::Snapshot { seq: 1, ..Default::default() };
+        let mut hist = History::new(4);
+        assert!(shown(&crate::metrics::Snapshot::default(), &hist), "before the first sample");
+        hist.push(&none);
+        assert!(!shown(&none, &hist), "no GPU");
+        let mut listed = none.clone();
+        listed.gpu.adapters = vec![crate::metrics::GpuAdapter { id: "a".into(), ..Default::default() }];
+        assert!(shown(&listed, &hist));
+        hist.push(&listed);
+        hist.push(&none);
+        assert!(shown(&none, &hist), "a GPU gone for a while hides nothing");
+    }
 
     /// Wrapped multi-colour text and the level markers lay out and draw.
     #[test]
