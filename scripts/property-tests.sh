@@ -95,7 +95,7 @@ fi
   echo "## Minimal failing input"
   echo
   echo '```'
-  grep -E -B1 -A1 'minimal failing input|^Test failed:' "$log" | head -80
+  awk '/Test failed:/{p=1} p&&(/^$/||/^note:/||/^failures:/){p=0} p' "$log" | head -80
   echo '```'
   echo
   echo "## Next step"
