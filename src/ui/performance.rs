@@ -631,7 +631,7 @@ impl App {
                 let readout = |age: usize| format!("{} \u{b7} {}", pc.ago(age), share_at(series, age));
                 let (ph, hover) = plot(ui, &pc, "gpu", ix, cy, gw, 200.0, 36.0, &percent_labels(), &lines, &readout);
                 // Dedicated memory, or unified memory where that is what the GPU has.
-                let memory = if unified { ("Unified memory", dash_or(gpu_memory(shared.0, shared.1))) } else { ("Dedicated memory", dash_or(gpu_memory(dedicated, ded_total))) };
+                let memory = gpu_memory_row(unified, (dedicated, ded_total), shared);
                 if figure {
                     let top = engines.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(e, v)| format!("{e} \u{b7} {v:.0}%"));
                     // The temperature where one GPU reports it, else the engine count as before.
@@ -1515,6 +1515,17 @@ fn figure_at(p: &egui::Painter, pal: &Palette, kind: Exploded, gx: f32, y: f32, 
     hardware::exploded_view(p, Rect::from_min_size(pos2(fx + 150.0 - fw, y + (h - fh) / 2.0), vec2(fw, fh)), kind, pal.text_code(), pal.accent, &labels, FIGURE_W - 28.0 - 150.0 - 18.0 + 16.0, pal);
 }
 
+/// The GPU card's memory row, (label, text) from (used, size) of dedicated and of shared memory:
+/// "Dedicated memory", or "Unified memory" with the shared figure where that is all the GPU has
+/// (Apple Silicon, #243 rule 43); none reported is "\u{2014}", never "0 B" (rule 42).
+fn gpu_memory_row(unified: bool, dedicated: (Option<u64>, Option<u64>), shared: (Option<u64>, Option<u64>)) -> (&'static str, String) {
+    if unified {
+        ("Unified memory", dash_or(gpu_memory(shared.0, shared.1)))
+    } else {
+        ("Dedicated memory", dash_or(gpu_memory(dedicated.0, dedicated.1)))
+    }
+}
+
 /// "0.2 / 6.0 GB" with a known size, else what is known of use and size.
 pub(super) fn gpu_memory(used: Option<u64>, total: Option<u64>) -> Option<String> {
     match (used, total) {
@@ -1652,6 +1663,17 @@ fn thermal_axis_labels(fahrenheit: bool) -> [String; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The GPU card's memory row (#243): none reported is a dash, never "0 B" (rule 42); unified
+    /// memory is labelled so and shows the shared figure, never "Dedicated memory" (rule 43).
+    #[test]
+    fn the_gpu_memory_row() {
+        let gb = 1u64 << 30;
+        assert_eq!(gpu_memory_row(false, (None, None), (None, None)), ("Dedicated memory", NONE_TEXT.to_string()));
+        assert_eq!(gpu_memory_row(false, (Some(gb), Some(8 * gb)), (Some(gb), None)), ("Dedicated memory", bytes_pair(gb, 8 * gb)));
+        assert_eq!(gpu_memory_row(true, (Some(gb), Some(8 * gb)), (Some(3 * gb), None)), ("Unified memory", format!("{} in use", format_bytes((3 * gb) as f64))));
+        assert_eq!(gpu_memory_row(true, (None, None), (None, None)).1, NONE_TEXT);
+    }
 
     #[test]
     fn thermal_axis_labels_follow_the_unit() {
