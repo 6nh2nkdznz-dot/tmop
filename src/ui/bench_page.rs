@@ -303,7 +303,7 @@ impl App {
                 clip.text(pos2(vr.right() + 5.0, vr.bottom() - 5.0), Align2::LEFT_BOTTOM, t.unit(), theme::ui(12.0), pal.text_faint);
             }
             None => {
-                clip.text(pos2(x, vy), Align2::LEFT_TOP, "\u{2014}", theme::light(24.0), pal.text_faint);
+                clip.text(pos2(x, vy), Align2::LEFT_TOP, crate::metrics::reading::NONE_TEXT, theme::light(24.0), pal.text_faint);
             }
         }
 

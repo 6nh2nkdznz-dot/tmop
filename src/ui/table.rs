@@ -822,10 +822,12 @@ pub fn show_with_menu(
 /// The table as CSV text: the header line, then a line per item of `order` (as filtered and
 /// sorted), with the columns in the order shown. `titles` are the columns' titles as the caller
 /// counts them, `shown[place]` the caller's column at each place, and `text(item, col)` the text
-/// of a cell (empty for a cell that only draws, like a trend).
+/// of a cell (empty for a cell that only draws, like a trend). A cell without a reading ("—") is
+/// an empty cell, as in every CSV TMOP writes (#243, rule 50).
 pub fn csv_text(titles: &[&str], shown: &[usize], order: &[usize], text: &dyn Fn(usize, usize) -> String) -> String {
     let header: Vec<&str> = shown.iter().map(|c| titles[*c]).collect();
-    let rows: Vec<Vec<String>> = order.iter().map(|item| shown.iter().map(|c| text(*item, *c)).collect()).collect();
+    let cell = |item: usize, c: usize| Some(text(item, c)).filter(|t| t != crate::metrics::reading::NONE_TEXT).unwrap_or_default();
+    let rows: Vec<Vec<String>> = order.iter().map(|item| shown.iter().map(|c| cell(*item, *c)).collect()).collect();
     super::csv::document(&header, &rows)
 }
 
@@ -1173,6 +1175,14 @@ mod tests {
         // Size moved first, Note hidden; row 1 filtered out, the rest sorted the other way.
         assert_eq!(csv_text(&titles, &[1, 0], &[2, 0], &text), "Size,Name\r\n3,c\r\n2,b\r\n");
         assert_eq!(csv_text(&titles, &[0], &[], &text), "Name\r\n", "no rows: the header only");
+    }
+
+    /// A cell without a reading is an empty CSV cell, never the dash (#243, rule 50).
+    #[test]
+    fn csv_writes_no_reading_as_an_empty_cell() {
+        let titles = ["Name", "Remote"];
+        let text = |_: usize, col: usize| if col == 0 { "a".to_string() } else { crate::metrics::reading::NONE_TEXT.to_string() };
+        assert_eq!(csv_text(&titles, &[0, 1], &[0], &text), "Name,Remote\r\na,\r\n");
     }
 
     /// The header menu of a table offers the CSV entries (and the menu is there even while the

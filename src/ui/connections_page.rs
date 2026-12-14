@@ -53,7 +53,7 @@ impl App {
                 0 if windows => "System Idle".into(),
                 4 if windows => "System".into(),
                 // Elsewhere 0 means the owner is not visible (another user's socket, or none).
-                0 => "Unknown".into(),
+                0 => crate::metrics::reading::NONE_TEXT.into(),
                 _ => names.get(&pid).map(|s| s.to_string()).unwrap_or_else(|| format!("PID {pid}")),
             }
         };
@@ -179,7 +179,7 @@ impl App {
                 },
                 5 => {
                     if c.proto == Proto::Udp {
-                        Cell::new("\u{2014}").color(pal.text_faint)
+                        Cell::new(crate::metrics::reading::NONE_TEXT).color(pal.text_faint)
                     } else {
                         let color = if c.is_established() {
                             st.ok

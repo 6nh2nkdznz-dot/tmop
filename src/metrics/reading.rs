@@ -63,7 +63,7 @@
 //!     n/a in `--dump`, an empty CSV cell, a gap in a graph. A GPU without engine counters, one
 //!     asleep and one that is gone have no utilisation; a GPU read that no process uses is 0. A
 //!     machine on which no GPU is listed and none was ever read shows no GPU panel, ring, tile,
-//!     card, column or trace; a popout skin keeps its GPU tile ("N/A") so its layout never
+//!     card, column or trace; a popout skin keeps its GPU tile ("—", rule 50) so its layout never
 //!     changes. Whether a GPU is shown is decided by the session, not by one sample
 //!     ([`crate::metrics::History::gpu_shown`]): shown before the first sample, and for the rest
 //!     of the session once a sample lists or reads one. Checked in [`crate::metrics`],
@@ -118,11 +118,29 @@
 //!     low-power mode's "on battery" takes no battery figure: it follows the power source alone,
 //!     and an unknown source counts as mains, so a missing reading never switches it on. Checked
 //!     in [`crate::pro::power`] and [`crate::dump`].
+//! 50. One wording for no reading. A value slot (a card's or tile's figure, a table cell, a fact,
+//!     a hover readout, a popout tile, the header readout) shows [`NONE_TEXT`] ("—") and no unit;
+//!     a caption under a figure or a status line says [`NONE_CAPTION`] ("No reading"), or, before
+//!     the second sample, that the first readings are being taken; running text says what has no
+//!     reading ("The disk has no reading."). A figure this system can never give is hidden
+//!     (CONTRIBUTING: hidden, not zeros), with at most one sentence per card saying why. Machine
+//!     output writes [`NONE_PLAIN`] (`--dump`, a diagnostics log line) or an empty cell (CSV,
+//!     the Flight Recorder; a table exported as CSV turns a "—" cell into an empty one). Words
+//!     stay words only where they are the system's own answer or a reason, not a reading: a
+//!     state or type the system reports as unknown or that TMOP has no name for (a service's
+//!     "Unknown" state, a TCP state, a firmware type), "Access denied" for a path, a list of
+//!     sources that is empty ("GPU: none"). Never "N/A", "no sensor", "not reported",
+//!     "(unavailable)" or 0 for no reading. Popout skins get the same text as the app ("—" in a
+//!     tile without a reading, also the GPU tile of a machine without a GPU), so a skin's layout
+//!     never changes. Checked below (every format, and a scan of the source for the spellings it
+//!     replaced, with the exceptions listed) and in [`crate::dump`].
 
 /// The text for no reading.
 pub const NONE_TEXT: &str = "\u{2014}";
 /// The same in plain text (`--dump`).
 pub const NONE_PLAIN: &str = "n/a";
+/// A caption or status line for no reading (rule 50): the tile's figure above it is [`NONE_TEXT`].
+pub const NONE_CAPTION: &str = "No reading";
 /// What follows an estimate in text, as in the "Power (est.)" column's title.
 pub const ESTIMATE_MARK: &str = " (est.)";
 
@@ -570,6 +588,111 @@ mod props {
             let true_max = truth.iter().copied().fold(0.0, f64::max);
             prop_assert!(sum.value().unwrap_or(0.0) <= true_sum * (1.0 + 1e-9), "never more than the members justify");
             prop_assert!(max.value().unwrap_or(0.0) <= true_max);
+        }
+    }
+}
+
+/// Rule 50 over the source: the spellings the one wording replaced do not come back. Every string
+/// literal outside the tests is checked; an exception is listed here with its reason, so a new one
+/// is a decision and not an accident.
+#[cfg(test)]
+mod wording {
+    use super::*;
+
+    /// (spelling, why it is banned).
+    const BANNED: [(&str, &str); 9] = [
+        ("\"N/A\"", "a value slot shows NONE_TEXT"),
+        ("\"n/a\"", "machine output writes NONE_PLAIN"),
+        ("\"\\u{2014}\"", "write NONE_TEXT, the one constant"),
+        ("\"\u{2014}\"", "write NONE_TEXT, the one constant"),
+        ("\"(unavailable)\"", "a value slot shows NONE_TEXT"),
+        ("\"no reading\"", "a value slot shows NONE_TEXT, a caption NONE_CAPTION"),
+        ("\"Unknown\"", "a reading TMOP could not take is NONE_TEXT; only the system's own answer is a word"),
+        ("no sensor", "a value slot shows NONE_TEXT; an empty list of sources says \"none\""),
+        ("not reported", "a value slot shows NONE_TEXT, a caption NONE_CAPTION"),
+    ];
+
+    /// (file, spelling, why it stays).
+    const ALLOWED: [(&str, &str, &str); 11] = [
+        ("src/metrics/reading.rs", "\"\\u{2014}\"", "the definition of NONE_TEXT"),
+        ("src/metrics/reading.rs", "\"n/a\"", "the definition of NONE_PLAIN"),
+        ("src/ui/performance.rs", "\"N/A\"", "the Docker panel's host and engine, reworded with #269"),
+        ("src/pro/drivers.rs", "\"Unknown\"", "a service state or start type Windows reports that has no name"),
+        ("src/pro/drivers/linux.rs", "\"Unknown\"", "a unit state systemd reports that has no name"),
+        ("src/pro/drivers/macos.rs", "\"Unknown\"", "launchd does not show the state: the state shown, and the key control.rs matches"),
+        ("src/pro/drivers/control.rs", "\"Unknown\"", "matches the state above"),
+        ("src/pro/connections.rs", "\"Unknown\"", "a TCP state code without a name"),
+        ("src/pro/inventory.rs", "\"Unknown\"", "the firmware type Windows reports as unknown"),
+        ("src/pro/power.rs", "\"Unknown\"", "a boost policy value without a name"),
+        ("src/ui/power_page.rs", "not reported", "the one sentence of a card whose figures this system never gives"),
+    ];
+
+    fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    /// The code of a file without its test module and comments.
+    fn code(text: &str) -> String {
+        let mut out = String::new();
+        let mut lines = text.lines().peekable();
+        while let Some(l) = lines.next() {
+            if l == "#[cfg(test)]" && lines.peek().is_some_and(|n| n.starts_with("mod ")) {
+                break;
+            }
+            if !l.trim_start().starts_with("//") {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn no_banned_spelling_for_no_reading() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        sources(&root.join("src"), &mut files);
+        assert!(files.len() > 100, "the sources were found");
+        let mut found = Vec::new();
+        let mut used = vec![false; ALLOWED.len()];
+        for f in &files {
+            let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy().replace('\\', "/");
+            let text = code(&std::fs::read_to_string(f).unwrap_or_default());
+            for (spelling, why) in BANNED {
+                let hit = if spelling.starts_with('"') { text.contains(spelling) } else { text.to_lowercase().contains(spelling) };
+                if !hit {
+                    continue;
+                }
+                match ALLOWED.iter().position(|(file, s, _)| *file == rel && *s == spelling) {
+                    Some(i) => used[i] = true,
+                    None => found.push(format!("{rel}: {spelling} ({why})")),
+                }
+            }
+        }
+        assert!(found.is_empty(), "rule 50:\n{}", found.join("\n"));
+        let stale: Vec<_> = ALLOWED.iter().zip(&used).filter(|(_, u)| !**u).map(|(a, _)| format!("{}: {}", a.0, a.1)).collect();
+        assert!(stale.is_empty(), "exceptions no longer needed, remove them: {stale:?}");
+    }
+
+    /// Every format the UI, `--dump` and a CSV cell use for no reading, and the caption.
+    #[test]
+    fn the_formats_of_no_reading() {
+        let none = Reading::<f32>::measured(None);
+        assert_eq!((none.text(pct0), none.plain(pct0), none.cell(pct0)), (NONE_TEXT.to_string(), NONE_PLAIN.to_string(), String::new()));
+        assert_eq!(none.text_unit(pct0, "%"), (NONE_TEXT.to_string(), String::new()));
+        let t = Total::default();
+        assert_eq!((t.text(|v| v.to_string()), t.words(|v| v.to_string()), t.plain(|v| v.to_string())), (NONE_TEXT.to_string(), NONE_TEXT.to_string(), NONE_PLAIN.to_string()));
+        for s in [NONE_TEXT, NONE_PLAIN, NONE_CAPTION] {
+            for bad in ["N/A", "no sensor", "not reported", "unavailable", "0"] {
+                assert!(!s.contains(bad), "{s}");
+            }
         }
     }
 }

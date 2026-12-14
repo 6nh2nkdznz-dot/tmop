@@ -47,7 +47,7 @@ impl Conn {
     pub fn remote_text(&self) -> String {
         match self.remote {
             Some(r) if !r.is_unspecified() => endpoint(&r, self.remote_port),
-            _ => "\u{2014}".into(),
+            _ => crate::metrics::reading::NONE_TEXT.into(),
         }
     }
 

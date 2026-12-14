@@ -369,7 +369,7 @@ impl App {
                 DevView { value, lines: vec![(&fd.hist.net_rx, c, (0.0, peak)), (&fd.hist.net_tx, c, (0.0, peak))], dashed_second: true }
             }
             Device::Thermal => DevView {
-                value: s.thermal.max_c().map(|t| self.temp(t)).unwrap_or_else(|| "\u{2014}".to_string()),
+                value: s.thermal.max_c().map(|t| self.temp(t)).unwrap_or_else(|| NONE_TEXT.to_string()),
                 lines: vec![(&fd.hist.thermal, c, (0.0, THERMAL_MAX_C))],
                 dashed_second: false,
             },
@@ -526,11 +526,11 @@ impl App {
                 let readout = |age: usize| format!("{} \u{b7} {} \u{b7} {}", pc.ago(age), share_at(&fd.hist.cpu, age), share_at(&fd.hist.kernel, age));
                 let (ph, hover) = plot(ui, &pc, "cpu", ix, cy, gw, 200.0, 36.0, &percent_labels(), &lines, &readout);
                 if figure {
-                    let temp = s.thermal.cpu.as_ref().map(|c| c.1).or_else(|| s.thermal.board_max_c()).map(|t| self.temp(t)).unwrap_or_else(|| "\u{2014}".to_string());
+                    let temp = s.thermal.cpu.as_ref().map(|c| c.1).or_else(|| s.thermal.board_max_c()).map(|t| self.temp(t)).unwrap_or_else(|| NONE_TEXT.to_string());
                     let ghz = s.cpu.clock().value().map(|m| format!(" \u{b7} {}", ghz(m))).unwrap_or_default();
                     let l3 = if det.l3 > 0 { format!(" \u{b7} L3 {}", format_bytes(det.l3 as f64)) } else { String::new() };
                     let die = format!("{}C / {}T{ghz}{l3}", det.cores, threads);
-                    let ghz_of = |m: Option<u32>| m.map(|m| format!("{:.2} GHz", m as f32 / 1000.0)).unwrap_or_else(|| "\u{2014}".to_string());
+                    let ghz_of = |m: Option<u32>| m.map(|m| format!("{:.2} GHz", m as f32 / 1000.0)).unwrap_or_else(|| NONE_TEXT.to_string());
                     let substrate = format!("base {} \u{b7} boost {}", ghz_of(s.cpu.base_mhz), ghz_of(s.cpu.boost_mhz));
                     let socket = format!("{} socket{}", det.sockets.max(1), if det.sockets.max(1) == 1 { "" } else { "s" });
                     figure_at(&p, &pal, Exploded::Cpu, ix + gw, cy, 200.0, &[("Temperature", temp), ("Cores", die), ("Clock speed", substrate), ("Sockets", socket)]);
@@ -802,7 +802,7 @@ impl App {
                 let src = if s.thermal.sources.is_empty() { SOURCES.thermal.to_string() } else { s.thermal.sources.clone() };
                 let value = match s.thermal.max_c() {
                     Some(t) => split_unit(&self.temp(t)),
-                    None => ("\u{2014}".to_string(), String::new()),
+                    None => (NONE_TEXT.to_string(), String::new()),
                 };
                 // Which reading the headline is: "GPU · WDDM", "CPU · PawnIO", "TZ00 · ACPI zone".
                 let hottest = s.thermal.hottest();
@@ -981,7 +981,7 @@ impl App {
             // The current clock only: without a live one a dash, and the base clock under its own
             // name below (#243, rule 38).
             self.caps.clocks.then(|| ("Speed".to_string(), s.cpu.clock().text(ghz))),
-            self.caps.thermal.then(|| ("Temp".to_string(), s.thermal.cpu.as_ref().map(|c| c.1).or_else(|| s.thermal.board_max_c()).map(|t| self.temp(t)).unwrap_or_else(|| "\u{2014}".into()))),
+            self.caps.thermal.then(|| ("Temp".to_string(), s.thermal.cpu.as_ref().map(|c| c.1).or_else(|| s.thermal.board_max_c()).map(|t| self.temp(t)).unwrap_or_else(|| NONE_TEXT.into()))),
             Some(("Processes".to_string(), s.process_count.to_string())),
             Some(("Threads".to_string(), s.thread_count.to_string())),
             s.handle_count.map(|h| (SOURCES.handles.to_string(), h.to_string())),
@@ -1130,9 +1130,14 @@ impl App {
         let pal = fd.pal;
         let p = ui.painter().clone();
         let s = fd.snap;
+        // Until the details are read (and for a figure the system does not give), each is the
+        // dash: no CPU has 0 cores, 0 bytes of cache or 0 logical processors (#243, rule 50).
+        let loaded = self.pro.cpu_details.is_some();
         let det = self.pro.cpu_details.clone().unwrap_or_default();
-        let yes_no = |b: Option<bool>| b.map(|v| if v { "Yes" } else { "No" }.to_string()).unwrap_or_else(|| "Unknown".into());
-        let plan = self.pro.power.ok().map(|i| i.scheme_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "\u{2014}".into());
+        let yes_no = |b: Option<bool>| b.map(|v| if v { "Yes" } else { "No" }.to_string()).unwrap_or_else(|| NONE_TEXT.into());
+        let count = |n: u64| if n == 0 { NONE_TEXT.to_string() } else { n.to_string() };
+        let cache = |n: u64| if n == 0 { NONE_TEXT.to_string() } else { format_bytes(n as f64) };
+        let plan = self.pro.power.ok().map(|i| i.scheme_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| NONE_TEXT.into());
         let speed = |m: Option<u32>| Reading::measured(m).text(ghz);
         // The base and boost clocks are facts of their own: shown where known even without a live
         // clock (an Intel Mac), the fastest core only with one (#243, rule 38).
@@ -1147,14 +1152,14 @@ impl App {
             .chain([
             ("Kernel time", s.cpu.kernel().text(|v| format!("{v:.1}%"))),
             (crate::pro::power::scheme_words().0, plan),
-            ("Sockets", det.sockets.max(1).to_string()),
-            ("Physical cores", det.cores.to_string()),
-            ("Logical processors", s.cpu.logical_count.to_string()),
-            ("Virtual machine", if det.virtual_machine { "Yes" } else { "No" }.into()),
-            ("Virtualization", det.virtualization.map(|v| if v { "Enabled" } else { "Disabled" }.to_string()).unwrap_or_else(|| "Unknown".into())),
-            ("L1 cache", format_bytes(det.l1 as f64)),
-            ("L2 cache", format_bytes(det.l2 as f64)),
-            ("L3 cache", format_bytes(det.l3 as f64)),
+            ("Sockets", if loaded { det.sockets.max(1).to_string() } else { NONE_TEXT.to_string() }),
+            ("Physical cores", count(det.cores as u64)),
+            ("Logical processors", count(s.cpu.logical_count as u64)),
+            ("Virtual machine", yes_no(loaded.then_some(det.virtual_machine))),
+            ("Virtualization", det.virtualization.map(|v| if v { "Enabled" } else { "Disabled" }.to_string()).unwrap_or_else(|| NONE_TEXT.into())),
+            ("L1 cache", cache(det.l1)),
+            ("L2 cache", cache(det.l2)),
+            ("L3 cache", cache(det.l3)),
         ])
         // Fast Startup is a Windows setting; other OSes report None and get no row.
         .chain((cfg!(windows) || det.fast_startup.is_some()).then(|| ("Fast Startup", yes_no(det.fast_startup))))
@@ -1601,10 +1606,11 @@ fn drive_level_tint(level: DriveLevel, pal: &Palette) -> Option<Color32> {
     }
 }
 
-/// A temperature of the history for the hover readout; a sample without a reading (NaN) says so.
+/// A temperature of the history for the hover readout; a sample without a reading (NaN) is the
+/// dash, as in every value slot (rule 50).
 fn temp_or_none(c: f32, fmt: impl Fn(f32) -> String) -> String {
     if c.is_nan() {
-        "no reading".to_string()
+        NONE_TEXT.to_string()
     } else {
         fmt(c)
     }
@@ -1622,7 +1628,7 @@ fn link_use_text(pct: Reading<f32>) -> String {
 }
 
 fn dash_or(s: Option<String>) -> String {
-    s.unwrap_or_else(|| "\u{2014}".to_string())
+    s.unwrap_or_else(|| NONE_TEXT.to_string())
 }
 
 /// "19.0 / 31.1 GB": both in the unit of the total.
@@ -1808,7 +1814,7 @@ mod tests {
                 texts.extend(text);
             }
         });
-        assert!(texts.iter().any(|t| t == "no reading"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == NONE_TEXT), "{texts:?}");
     }
 
     #[test]
@@ -1906,7 +1912,7 @@ mod tests {
         assert_eq!(link_speed_text(Reading::measured(Some(1e9))), "1.0 Gb/s");
         assert_eq!(link_use_text(Reading::measured(None)), "\u{2014}");
         assert_eq!(link_use_text(Reading::measured(Some(2.5))), "2.50%");
-        assert_eq!(temp_or_none(f32::NAN, |t| format!("{t}")), "no reading");
+        assert_eq!(temp_or_none(f32::NAN, |t| format!("{t}")), NONE_TEXT);
         assert_eq!(temp_or_none(41.0, |t| format!("{t:.0} C")), "41 C");
     }
 

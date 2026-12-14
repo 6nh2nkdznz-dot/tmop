@@ -323,14 +323,14 @@ impl App {
             (Some(g), Some(t)) => format!("{g} \u{b7} {t}"),
             (Some(g), None) => g,
             (None, Some(t)) => t,
-            (None, None) => "\u{2014}".to_string(),
+            (None, None) => crate::metrics::reading::NONE_TEXT.to_string(),
         };
         // The memory where it is reported, never "0 B"; else what the card has no reading of (#243).
         let one_name = (s.gpu.adapters.len() == 1).then(|| s.gpu.adapters[0].name.clone());
         let gpu_footer = gpu_memory_footer(s.gpu.dedicated_used, s.gpu.dedicated_total, s.gpu.shared_used, s.gpu.unified()).unwrap_or_else(|| match (s.gpu.known(), s.gpu.not_read_now()) {
             (false, Some(GpuRead::Asleep)) => "Asleep".to_string(),
-            (false, _) => "No reading".to_string(),
-            (true, _) => one_name.unwrap_or_else(|| "\u{2014}".to_string()),
+            (false, _) => crate::metrics::reading::NONE_CAPTION.to_string(),
+            (true, _) => one_name.unwrap_or_else(|| crate::metrics::reading::NONE_TEXT.to_string()),
         });
         // No reading: a dash and no unit (#243, rule 39).
         let (net_value, net_unit) = split_unit(&s.network.total().text(format_rate));
@@ -597,7 +597,7 @@ impl App {
                     "Memory" => (g.memory.text(format_bytes), g.memory.value().is_none()),
                     "Disk" if g.io_bps.bar() >= 1.0 => (g.io_bps.text(format_rate), false),
                     "GPU" if g.gpu.bar() >= 0.05 => (g.gpu.text(|v| format!("{v:.0}%")), false),
-                    _ => ("\u{2014}".to_string(), true),
+                    _ => (crate::metrics::reading::NONE_TEXT.to_string(), true),
                 };
                 let color = if dim { pal.text_faint } else { pal.text_table() };
                 let tr = p.text(pos2(e - 12.0, cy), Align2::RIGHT_CENTER, text, theme::mono(12.0), color);
@@ -836,13 +836,13 @@ impl App {
             }
             widgets::tracked_text(&p, pos2(r.left() + 18.0, r.top() + 18.0), Align2::LEFT_TOP, &label.to_uppercase(), theme::ui(11.0), pal.text_faint, 0.14);
             let nr = p.text(pos2(r.left() + 18.0, r.top() + 18.0 + 13.0 + 8.0), Align2::LEFT_TOP, value, theme::light(28.0), pal.text);
-            if value != "\u{2014}" {
+            if value != crate::metrics::reading::NONE_TEXT {
                 p.text(pos2(nr.right() + 3.0, nr.bottom() - 6.0), Align2::LEFT_BOTTOM, "%", theme::ui(15.0), pal.text_faint);
             }
             let (line, color, bold) = match level {
                 Level::Good if *li == 3 && !s.gpu.known() && s.gpu.not_read_now() == Some(GpuRead::Asleep) => ("Asleep".to_string(), pal.text_faint, false),
                 // Nothing read this sample is not "Normal" (#243, rule 41).
-                Level::Good if value == "\u{2014}" => ("No reading".to_string(), pal.text_faint, false),
+                Level::Good if value == crate::metrics::reading::NONE_TEXT => (crate::metrics::reading::NONE_CAPTION.to_string(), pal.text_faint, false),
                 Level::Good => ("Normal".to_string(), pal.text_faint, false),
                 Level::Elevated => (format!("Elevated \u{b7} {}", age(self.summary.levels[*li].1)), st.warn, false),
                 Level::Critical if !free_text.is_empty() => (format!("Critical \u{b7} {free_text}"), st.danger_text, true),

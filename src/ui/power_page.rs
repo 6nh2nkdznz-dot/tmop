@@ -7,7 +7,7 @@ use super::theme::{self, with_alpha};
 use super::widgets::{self, draw_graph, tracked_text, Graph, GraphLine, Icon, ScrollArea029 as _};
 use super::{App, FrameData};
 use crate::metrics::cpu_power::{CpuPower, SOURCE_HWINFO, SOURCE_POWERCAP, SOURCE_WINDOWS};
-use crate::metrics::reading::{Kind, Reading};
+use crate::metrics::reading::{Kind, Reading, NONE_CAPTION};
 use crate::metrics::Series;
 use crate::platform::Os;
 use crate::pro::power::{Battery, PowerInfo};
@@ -61,7 +61,7 @@ impl App {
         let (scheme, schemes) = crate::pro::power::scheme_words();
         tiles.push(StatTile::new(
             scheme,
-            info.as_ref().map(|i| i.scheme_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "\u{2014}".into()),
+            info.as_ref().map(|i| i.scheme_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| crate::metrics::reading::NONE_TEXT.into()),
             info.as_ref().map(|i| if i.schemes.is_empty() { format!("No {schemes} offered") } else { format!("{} {schemes} installed", i.schemes.len()) }).unwrap_or_else(|| "Reading power policy\u{2026}".into()),
         ));
         let (_, tiles_h) = tile_rects(area, tiles.len(), TILE_W);
@@ -413,7 +413,8 @@ fn power_tooltip(now: Option<&CpuPower>) -> String {
     format!("An estimate of the power the CPU package draws: the processor's own model (RAPL), {by}. Not measured at the wall or the power supply.")
 }
 
-/// The "Fastest core" tile's sub line. A base clock of 0 is "not reported", never "0.00 GHz".
+/// The "Fastest core" tile's sub line. A base clock of 0 is no reading, never "0.00 GHz": with
+/// nothing else to say the caption is [`NONE_CAPTION`] (rule 50).
 fn fastest_sub(core: Option<usize>, base_mhz: u32) -> String {
     let mut parts = Vec::new();
     if base_mhz > 0 {
@@ -423,7 +424,7 @@ fn fastest_sub(core: Option<usize>, base_mhz: u32) -> String {
         parts.push(format!("core {c}"));
     }
     if parts.is_empty() {
-        "Base clock not reported".into()
+        NONE_CAPTION.into()
     } else {
         parts.join(" \u{b7} ")
     }
@@ -481,7 +482,7 @@ fn battery_tiles(battery: Option<&Battery>, ac: Option<bool>) -> Vec<StatTile> {
     let source = match ac {
         Some(true) => "Plugged in",
         Some(false) => "On battery",
-        None => "\u{2014}",
+        None => crate::metrics::reading::NONE_TEXT,
     };
     let mut tiles = vec![StatTile::new("Battery", b.charge().text(|p| format!("{p}%")), ""), StatTile::new("Power source", source, battery_time(b))];
     if let Some((value, sub)) = health_tile(b) {
@@ -560,7 +561,7 @@ mod tests {
     fn unreported_values_are_not_zero() {
         assert_eq!(fastest_sub(Some(3), 0), "core 3");
         assert_eq!(fastest_sub(Some(2), 2600), "Base 2.60 GHz \u{b7} core 2");
-        assert_eq!(fastest_sub(None, 0), "Base clock not reported");
+        assert_eq!(fastest_sub(None, 0), "No reading");
         assert_eq!(bar_scale(0.0, &[0.0, 0.0]), None);
         assert_eq!(bar_scale(0.0, &[2100.0, 2400.0]), Some(2400.0));
         assert_eq!(bar_scale(3000.0, &[2100.0]), Some(3000.0));

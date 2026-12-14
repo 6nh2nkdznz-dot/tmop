@@ -10,7 +10,7 @@ use crate::process::format_bytes;
 use eframe::egui::{self, pos2, vec2, Rect};
 use std::collections::HashMap;
 
-const DASH: &str = "\u{2014}";
+const DASH: &str = crate::metrics::reading::NONE_TEXT;
 const PROCESS_TABLE_H: f32 = 320.0;
 const OVERVIEW_COLS: [Col; 6] = [Col::text("GPU", 300.0), Col::num("Utilization", 112.0), Col::num("Dedicated memory", 170.0), Col::num("Temperature", 100.0), Col::num("Power", 80.0), Col::num("Clock", 90.0)];
 const PROCESS_COLS: [Col; 7] = [Col::text("Process", 190.0), Col::num("PID", 70.0), Col::text("GPU", 190.0), Col::num("Utilization", 112.0), Col::text("Engines", 170.0), Col::num("Dedicated", 90.0), Col::num("Shared", 90.0)];

@@ -355,9 +355,9 @@ impl App {
         let now = SystemTime::now();
         let narrow = list.width() < DISK_NARROW_W;
         let tiny = list.width() < DISK_TINY_W;
-        let stamp = |m: Option<SystemTime>| m.map(diskspace::local_stamp).filter(|s| !s.is_empty()).unwrap_or_else(|| "\u{2014}".into());
+        let stamp = |m: Option<SystemTime>| m.map(diskspace::local_stamp).filter(|s| !s.is_empty()).unwrap_or_else(|| crate::metrics::reading::NONE_TEXT.into());
         // Date cell text; a dash keeps the size column aligned when there is no timestamp.
-        let date_of = |m: Option<SystemTime>| if tiny { None } else { Some(m.map(|m| diskspace::relative_time(now, m)).unwrap_or_else(|| "\u{2014}".into())) };
+        let date_of = |m: Option<SystemTime>| if tiny { None } else { Some(m.map(|m| diskspace::relative_time(now, m)).unwrap_or_else(|| crate::metrics::reading::NONE_TEXT.into())) };
         match self.pro.disk_tab {
             0 => {
                 let mk = |i: usize| Some(diskdelete::folder_target(t, node.children[i]));

@@ -127,7 +127,7 @@ pub fn format_watts(w: Option<f32>) -> String {
     match w.filter(|w| w.is_finite()) {
         Some(w) if w < 9.95 => format!("{:.1} W", w.max(0.0)),
         Some(w) => format!("{w:.0} W"),
-        None => "\u{2014}".to_string(),
+        None => crate::metrics::reading::NONE_TEXT.to_string(),
     }
 }
 

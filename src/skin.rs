@@ -8,6 +8,11 @@
 //! * A surface is either a colour string or an object `{ "gradient": [c0, c1, ...] }`.
 //! * Every field except `format`/`id`/`name` is optional; unknown keys are retained
 //!   in `extra` so that skins written for newer TMOG versions still load.
+//! * A skin styles the popout; it does not format figures. Every tile gets its text from TMOP,
+//!   the same text the app shows: a tile without a reading (the first sample, a sensor that
+//!   gives nothing, the GPU tile of a machine without a GPU) shows "—" with an empty meter and no
+//!   line under it, never "N/A" or 0 (#243, rule 50). The tiles a skin lays out never change, so
+//!   its layout does not break when a reading is missing.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;

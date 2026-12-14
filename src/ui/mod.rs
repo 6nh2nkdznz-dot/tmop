@@ -1347,10 +1347,10 @@ impl Profile {
         let share = |d: Duration| d.as_secs_f64() / secs * 100.0;
         let ui_cpu = match (self.ui_cpu, crate::metrics::cost::thread_cpu()) {
             (Some(a), Some(b)) => format!("{:.1}", share(b.saturating_sub(a))),
-            _ => "n/a".into(),
+            _ => crate::metrics::reading::NONE_PLAIN.into(),
         };
         let sampler = crate::metrics::cost::sampler_cpu();
-        let sampler_cpu = if sampler.is_zero() { "n/a".into() } else { format!("{:.1}", share(sampler.saturating_sub(self.sampler_cpu))) };
+        let sampler_cpu = if sampler.is_zero() { crate::metrics::reading::NONE_PLAIN.into() } else { format!("{:.1}", share(sampler.saturating_sub(self.sampler_cpu))) };
         let parts: Vec<String> = crate::metrics::cost::take()
             .iter()
             .zip(crate::metrics::cost::Part::ALL)

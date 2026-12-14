@@ -401,7 +401,7 @@ pub fn pmset_policy(custom: &[(String, Vec<(String, String)>)]) -> Vec<PolicyRow
             if ac.is_empty() && dc.is_empty() {
                 return None;
             }
-            let dash = |s: String| if s.is_empty() { "\u{2014}".to_string() } else { s };
+            let dash = |s: String| if s.is_empty() { crate::metrics::reading::NONE_TEXT.to_string() } else { s };
             Some(PolicyRow { name, ac: dash(ac), dc: if has_battery { dash(dc) } else { String::new() } })
         })
         .collect()

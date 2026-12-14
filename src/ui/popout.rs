@@ -9,7 +9,7 @@ use super::summary::proc_icon;
 use super::theme::{self, dim, lighten, mix, with_alpha, MetricColors, Palette};
 use super::widgets::{self, draw_graph, draw_icon, ellipse_points, fill_vertical_gradient, polygon_points, rounded_rect_points, GraphLine, Icon, LedStyle};
 use super::FrameData;
-use crate::metrics::reading::pct0;
+use crate::metrics::reading::{pct0, NONE_TEXT};
 use crate::metrics::Series;
 use crate::platform::transparency::Corners;
 use crate::process::format_rate;
@@ -64,10 +64,10 @@ pub fn reading(q: Quadrant, fd: &FrameData<'_>, fahrenheit: bool) -> Reading {
             quadrant: q,
             fraction: sm.gpu.and_then(pct),
             // Separated GPUs share the tile, so a skin's layout never changes: "85% / 12%". A GPU
-            // without a reading (asleep, no counters) is a dash; a machine without a GPU says N/A
-            // as the other tiles without a source do (#243, rule 42).
+            // without a reading (asleep, no counters) and a machine without a GPU are a dash, as
+            // every tile without a reading is (#243, rules 42 and 50).
             text: if !fd.gpu_shown() {
-                "N/A".into()
+                NONE_TEXT.into()
             } else if fd.gpus_separated {
                 s.gpu.adapters.iter().map(|a| a.utilization().text(pct0)).collect::<Vec<_>>().join(" / ")
             } else {
@@ -98,9 +98,10 @@ pub fn reading(q: Quadrant, fd: &FrameData<'_>, fahrenheit: bool) -> Reading {
                 text: if fahrenheit { format!("{:.0}\u{b0}F", super::to_fahrenheit(h.c)) } else { format!("{:.0}\u{b0}C", h.c) },
                 aux: thermal_caption(&h),
             },
-            None => Reading { quadrant: q, fraction: None, text: "N/A".into(), aux: "no sensor".into() },
+            None => Reading { quadrant: q, fraction: None, text: NONE_TEXT.into(), aux: String::new() },
         },
-        Quadrant::Power => Reading { quadrant: q, fraction: None, text: "N/A".into(), aux: String::new() },
+        // No skin reading for power yet: a tile a skin places here shows the dash (rule 50).
+        Quadrant::Power => Reading { quadrant: q, fraction: None, text: NONE_TEXT.into(), aux: String::new() },
     }
 }
 

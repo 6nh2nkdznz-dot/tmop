@@ -126,7 +126,7 @@ pub struct HistoryEntry {
 
 /// How an account is named in the process list.
 fn user_label(r: &ProcessRow) -> String {
-    r.user.clone().unwrap_or_else(|| "(unavailable)".into())
+    r.user.clone().unwrap_or_else(|| crate::metrics::reading::NONE_TEXT.into())
 }
 
 /// The account without its domain.

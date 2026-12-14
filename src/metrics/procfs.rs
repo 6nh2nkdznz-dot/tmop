@@ -320,7 +320,7 @@ pub fn fold_thermal(chips: &[HwmonChip], zones: Vec<(String, f32)>) -> ThermalSa
     }
     let mut names: Vec<&str> = chips.iter().filter(|c| !c.temps.is_empty()).map(|c| c.name.as_str()).collect();
     names.dedup();
-    let hw = if names.is_empty() { "no sensors".to_string() } else { names.join(", ") };
+    let hw = if names.is_empty() { "none".to_string() } else { names.join(", ") };
     t.sources = format!("hwmon: {hw} \u{b7} thermal zones: {}", if zone_count == 0 { "none".to_string() } else { zone_count.to_string() });
     t
 }
@@ -794,7 +794,7 @@ HugePages_Total:       0
         assert!(t.zones.is_empty());
         let t = fold_thermal(&[], vec![]);
         assert_eq!((t.max_c(), t.cpu), (None, None));
-        assert_eq!(t.sources, "hwmon: no sensors \u{b7} thermal zones: none");
+        assert_eq!(t.sources, "hwmon: none \u{b7} thermal zones: none");
     }
 
     #[test]

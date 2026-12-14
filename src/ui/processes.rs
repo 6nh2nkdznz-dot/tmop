@@ -1645,8 +1645,8 @@ impl App {
                 let res_h = 156.0;
                 let shown_conns = conns.len().min(6);
                 let net_h = 18.0 + 22.0 + 30.0 + shown_conns.max(1) as f32 * 34.0 + 16.0;
-                let path_text = r.path.clone().unwrap_or_else(|| if r.pid <= 4 { "\u{2014}".into() } else { "Access denied".into() });
-                let cmd_text = r.command_line.clone().unwrap_or_else(|| if r.pid <= 4 { "\u{2014}".into() } else { "Access denied".into() });
+                let path_text = r.path.clone().unwrap_or_else(|| if r.pid <= 4 { NONE_TEXT.into() } else { "Access denied".into() });
+                let cmd_text = r.command_line.clone().unwrap_or_else(|| if r.pid <= 4 { NONE_TEXT.into() } else { "Access denied".into() });
                 let code_h = |t: &str| 20.0 + (p.layout(t.to_string(), theme::mono(12.0), pal.text_code(), (aside_w - 44.0 - 52.0).max(20.0)).size().y + 20.0).clamp(40.0, 150.0);
                 let (path_h, cmd_h) = (code_h(&path_text), code_h(&cmd_text));
                 let kv_h = facts.len() as f32 * 28.0;
@@ -1766,7 +1766,7 @@ impl App {
 
     /// Rows of "About this process": label, text, mono, colour.
     fn facts(&self, r: &ProcessRow, group: &str, group_n: usize, parent: Option<&str>, logical: usize, st: &theme::Status) -> Vec<(&'static str, String, bool, Option<Color32>)> {
-        let dash = || "\u{2014}".to_string();
+        let dash = || NONE_TEXT.to_string();
         let started = started_text(r.create_time, SystemTime::now());
         let kind = if r.has_window { "App" } else { "Background" };
         let ty = match r.user.as_deref() {
@@ -1949,7 +1949,7 @@ fn ago_text(secs: u64) -> String {
 
 /// "Today 09:14 \u{b7} 5 h 02 m ago" from a creation FILETIME (a dash when unknown).
 fn started_text(create_time: i64, now: SystemTime) -> String {
-    let dash = || "\u{2014}".to_string();
+    let dash = || NONE_TEXT.to_string();
     let Some(ticks) = create_time.checked_sub(FILETIME_UNIX).filter(|t| *t > 0) else { return dash() };
     let Some(started) = UNIX_EPOCH.checked_add(Duration::from_nanos((ticks as u64).saturating_mul(100))) else { return dash() };
     let stamp = crate::pro::diskspace::local_stamp(started);

@@ -202,7 +202,11 @@ an app, a user) is the sum of the members with a reading, marked "≥" when some
 (`Total`); and sorting puts no reading after every figure in either direction, in a total
 order. Rule 49: every battery figure the system gives as "unknown" (or out of range) is no
 reading, a rate of 0 only where the system reported it, and the low-power mode follows the power
-source alone, an unknown one counting as mains. They are checked with generated inputs in `reading.rs`,
+source alone, an unknown one counting as mains. Rule 50: one wording for no reading: "—" in a
+value slot (`NONE_TEXT`), "No reading" as a caption (`NONE_CAPTION`), `n/a` in `--dump`, an empty
+CSV cell; a figure the system never gives is hidden. `reading::wording` scans the source for the
+spellings it replaced ("N/A", "no sensor", "not reported", ...) and lists each exception with its
+reason. They are checked with generated inputs in `reading.rs`,
 `src/metrics/props.rs`, `src/ui/mod.rs`, `src/ui/health.rs`, `src/ui/processes.rs`,
 `src/pro/recorder.rs`, `src/pro/power/parse.rs`, `src/alerts.rs` and `src/dump.rs`.
 

@@ -507,12 +507,12 @@ pub fn offer_hwinfo_temps(adapters: &mut [GpuAdapter], readings: &[super::hwinfo
 }
 
 /// The sources of the GPUs' temperatures for the Thermals subtitle: "GPU: HWiNFO, WDDM", or
-/// "GPU: not reported".
+/// "GPU: none" (a list of sources, empty).
 pub fn gpu_sources(adapters: &[GpuAdapter]) -> String {
     let mut by: Vec<&str> = adapters.iter().flat_map(|a| a.temps.iter().map(|t| t.source)).collect();
     by.sort_unstable();
     by.dedup();
-    format!("GPU: {}", if by.is_empty() { "not reported".to_string() } else { by.join(", ") })
+    format!("GPU: {}", if by.is_empty() { "none".to_string() } else { by.join(", ") })
 }
 
 /// The GPUs' temperatures for [`super::ThermalSample::gpu`]: "<name> · <reading> (<source>)". A

@@ -6,7 +6,7 @@
 //! `n/a` (#110), never 0 and never Rust syntax.
 
 use crate::metrics::drive_temp::DriveTemp;
-use crate::metrics::reading::Reading;
+use crate::metrics::reading::{Reading, NONE_PLAIN};
 use crate::metrics::{GpuAdapter, GpuRead, Snapshot, Sources};
 use crate::platform::Os;
 use crate::pro::power::PowerInfo;
@@ -15,13 +15,13 @@ use std::io::{self, Write};
 
 /// A value that may be absent: the bare value, or `n/a`.
 pub fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
-    v.map_or_else(|| crate::metrics::reading::NONE_PLAIN.to_string(), |v| v.to_string())
+    v.map_or_else(|| NONE_PLAIN.to_string(), |v| v.to_string())
 }
 
 /// `(name, number)` pairs as `name 1.5<unit>, name 2.0<unit>`; `n/a` for none.
 fn pairs(v: &[(String, f32)], unit: &str) -> String {
     if v.is_empty() {
-        return "n/a".to_string();
+        return NONE_PLAIN.to_string();
     }
     v.iter().map(|(k, n)| format!("{k} {n:.1}{unit}")).collect::<Vec<_>>().join(", ")
 }
@@ -30,7 +30,7 @@ fn pairs(v: &[(String, f32)], unit: &str) -> String {
 /// (Apple Silicon) is printed as such, not as dedicated or shared (rule 43); a held reading or a
 /// GPU asleep says so at the end (rule 44).
 fn adapter_text(a: &GpuAdapter) -> String {
-    let temps = if a.temps.is_empty() { "n/a".to_string() } else { a.temps.iter().map(|t| format!("{} {:.1} C ({})", t.kind.label(), t.c, t.source)).collect::<Vec<_>>().join(", ") };
+    let temps = if a.temps.is_empty() { NONE_PLAIN.to_string() } else { a.temps.iter().map(|t| format!("{} {:.1} C ({})", t.kind.label(), t.c, t.source)).collect::<Vec<_>>().join(", ") };
     let memory = if a.unified {
         format!("unified {} bytes", opt(a.shared_used))
     } else {
@@ -54,7 +54,7 @@ fn adapter_text(a: &GpuAdapter) -> String {
 
 /// A drive's temperature with its other sensors and its own limits; `n/a` for none.
 fn drive_temp_text(t: Option<&DriveTemp>) -> String {
-    let Some(t) = t else { return "n/a".to_string() };
+    let Some(t) = t else { return NONE_PLAIN.to_string() };
     let sensors = if t.sensors.is_empty() { String::new() } else { format!("  sensors {}", t.sensors.iter().map(|c| format!("{c:.1} C")).collect::<Vec<_>>().join(", ")) };
     format!("{:.1} C{sensors}  warning {}  critical {}  level {:?} ({})", t.c, opt(t.warning_c.map(|c| format!("{c:.0} C"))), opt(t.critical_c.map(|c| format!("{c:.0} C"))), t.level(), t.source)
 }
@@ -75,7 +75,7 @@ fn rate(r: Reading<f64>, unit: &str) -> String {
 pub fn battery_line(power: &Result<PowerInfo, String>) -> String {
     let info = match power {
         Ok(info) => info,
-        Err(e) => return format!("Battery  n/a ({e})"),
+        Err(e) => return format!("Battery  {NONE_PLAIN} ({e})"),
     };
     let ac = opt(info.ac_online.map(|a| if a { "yes" } else { "no" }));
     let Some(b) = &info.battery else { return format!("Battery  none  ac {ac}") };
@@ -120,7 +120,7 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
             let packages: String = p.packages.iter().map(|(n, w)| format!("  package {n} {w:.1} W")).collect();
             writeln!(out, "Power    {package} {:.1} W{packages}  [{}]", p.watts, p.source)?;
         }
-        None => writeln!(out, "Power    {package} not reported")?,
+        None => writeln!(out, "Power    {package} {NONE_PLAIN}")?,
     }
     if package_w.is_some() {
         // The "Power (est.)" column (#226): the biggest estimates and what no process was given.
@@ -367,7 +367,7 @@ Groups   3 by app, largest: System (4) 1, busy.exe (1200) 1, idle.exe (1300) 1
         let want = "\
 CPU        n/a  kernel   n/a  cores 2  clock 3400 MHz
 Clock    base 3000 MHz  max 4000  boost n/a  live true  scaling 1.5
-Power    CPU package (est.) not reported
+Power    CPU package (est.) n/a
 Battery  64%  not charging  rate -9.2 W  energy 32000 / 49420 mWh  left 12600 s (est.)  health 87% (est.)  cycles 245  ac no
 Memory    25.0%  4294967296 / 17179869184 bytes
 Swap     n/a / 1073741824 bytes  commit n/a / n/a
