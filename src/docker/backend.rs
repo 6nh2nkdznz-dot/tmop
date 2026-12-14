@@ -85,8 +85,9 @@
 //!     and not "Could not start name: " with no reason; any other failure keeps the engine's words.
 //! 72. Opening a recording reads and prepares it on a worker thread: the click only starts it
 //!     (microseconds on the UI thread, where a week of rows at one a second took about 0.4 s), the
-//!     card says "Loading", and picking another file or closing the playback tells the worker to
-//!     give up and drops its result; an error is the page's status as before. Checked in
+//!     card says "Loading", and picking another file or "Cancel" tells the worker to give up and
+//!     drops its result (Cancel shows again what was there before); a worker that panics is an
+//!     error, and an error is the page's status as before. Checked in
 //!     [`crate::ui::recorder_page`] (the worker waits for the test's own signal; no sleeps).
 
 use super::client::{self, Connection};

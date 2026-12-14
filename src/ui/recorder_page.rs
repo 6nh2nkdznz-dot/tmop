@@ -177,9 +177,7 @@ impl App {
             });
         });
         if close_playback {
-            // "Close playback" is "Cancel" while a recording is still being read.
-            self.pro.loading = None;
-            self.retire_playback();
+            self.pro.close_or_cancel();
         }
         match click {
             Some(RecordingClick::Open(path)) => self.open_recording(ui.ctx(), path),
@@ -193,38 +191,62 @@ impl App {
     /// Starts reading `path` for playback on a worker. A recording being read at the time (the
     /// same file again included) is given up.
     fn open_recording(&mut self, ctx: &egui::Context, path: PathBuf) {
-        if self.pro.loading.as_ref().is_some_and(|l| l.path == path) {
-            return;
-        }
         let ctx = ctx.clone();
-        self.pro.loading = Some(PlaybackLoad::start(path, move || ctx.request_repaint()));
+        self.pro.open_recording(path, move || ctx.request_repaint());
     }
 
     /// Takes the result of the worker when it has one: the recording is played back, or the error
     /// is the page's status as it always was.
     fn poll_recording(&mut self, ctx: &egui::Context) {
-        let Some(load) = &self.pro.loading else { return };
-        match load.poll() {
-            Some(Ok(pb)) => {
-                self.pro.loading = None;
-                self.retire_playback();
-                self.pro.playback = Some(pb);
-            }
-            Some(Err(e)) => {
-                self.pro.loading = None;
-                self.status = e;
-            }
-            None => ctx.request_repaint_after(Duration::from_millis(250)),
+        match self.pro.take_loaded() {
+            Some(Err(e)) => self.status = e,
+            Some(Ok(())) => {}
+            None if self.pro.loading.is_some() => ctx.request_repaint_after(Duration::from_millis(250)),
+            None => {}
+        }
+    }
+}
+
+impl super::pro_pages::ProState {
+    /// Starts reading `path` for playback on a worker (rule 72); `repaint` runs when it is done. A
+    /// recording being read at the time is given up; the same file again is left to go on.
+    pub(super) fn open_recording(&mut self, path: PathBuf, repaint: impl Fn() + Send + 'static) {
+        if self.loading.as_ref().is_some_and(|l| l.path == path) {
+            return;
+        }
+        self.loading = Some(PlaybackLoad::start(path, repaint));
+    }
+
+    /// Takes the worker's result when it has one: the recording read is played back (the one
+    /// before is dropped off the UI thread), or its error is returned for the page's status.
+    /// `None` while it is still being read, or when nothing is.
+    pub(super) fn take_loaded(&mut self) -> Option<Result<(), String>> {
+        let result = self.loading.as_ref()?.poll()?;
+        self.loading = None;
+        Some(result.map(|pb| {
+            self.retire_playback();
+            self.playback = Some(pb);
+        }))
+    }
+
+    /// The click on the graph card's corner: "Cancel" while a recording is being read gives up that
+    /// read and shows again what was there before it (the recording played back before, or the
+    /// flight ring); "Close playback" closes the recording shown.
+    pub(super) fn close_or_cancel(&mut self) {
+        if self.loading.take().is_none() {
+            self.retire_playback();
         }
     }
 
     /// Drops the recording shown, on a worker: freeing a week of rows is no business of a frame.
     fn retire_playback(&mut self) {
-        if let Some(pb) = self.pro.playback.take() {
+        if let Some(pb) = self.playback.take() {
             let _ = std::thread::Builder::new().name("tmop-recording-free".into()).spawn(move || drop(pb));
         }
     }
+}
 
+impl App {
     /// The "Process events" card: the newest starts and exits, as many as fit.
     fn events_card(&self, p: &egui::Painter, rect: Rect, pal: &theme::Palette) {
         let st = theme::status(pal);
@@ -773,6 +795,73 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
         let e = load.poll().unwrap().err().unwrap();
         assert_eq!(Some(e), recorder::load(&missing).err(), "the same error as a read on the click had");
+    }
+
+    /// A load whose worker waits for the returned sender before it reads `path`; its repaint sends
+    /// on the first receiver, and the end of its work (given up or not) on the second.
+    #[allow(clippy::type_complexity)]
+    fn gated_load(path: &std::path::Path) -> (PlaybackLoad, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Receiver<()>) {
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+        let file = path.to_path_buf();
+        let load = PlaybackLoad::start_with(path.to_path_buf(), move || { let _ = done_tx.send(()); }, move |cancel| {
+            let _ = go_rx.recv();
+            let recs = recorder::load_until(&file, cancel);
+            let _ = end_tx.send(());
+            Ok(Playback::new(file.clone(), recs?))
+        });
+        (load, go_tx, done_rx, end_rx)
+    }
+
+    /// Rule 72 in the page's state: a result is taken once and played back; picking another file
+    /// while one is read gives the first up, and its result never shows, even when its worker
+    /// finishes after the second one's; "Cancel" gives up the read and keeps what was shown before
+    /// (the recording played back before), and only "Close playback" then closes that.
+    #[test]
+    fn a_stale_or_cancelled_load_never_replaces_what_is_shown() {
+        let a = temp_recording("stale-a", 10);
+        let b = temp_recording("stale-b", 20);
+        let mut pro = crate::ui::pro_pages::ProState::default();
+        assert!(pro.take_loaded().is_none(), "nothing is being read");
+        // A playback is shown; reading another starts, then is cancelled: the first stays.
+        pro.playback = Some(Playback::new(a.clone(), recorder::load(&a).unwrap()));
+        let (load, go_a, _, _) = gated_load(&b);
+        pro.loading = Some(load);
+        assert!(pro.take_loaded().is_none(), "still being read");
+        pro.close_or_cancel();
+        assert!(pro.loading.is_none());
+        assert_eq!(pro.playback.as_ref().map(|p| p.path.clone()), Some(a.clone()), "Cancel shows again what was there");
+        drop(go_a);
+        // Pick b, and before it is read pick a: b's worker finishes last, and is never shown.
+        let (load_b, go_b, _, end_b) = gated_load(&b);
+        pro.loading = Some(load_b);
+        let (load_a, go_a, done_a, _) = gated_load(&a);
+        pro.loading = Some(load_a);
+        go_a.send(()).unwrap();
+        done_a.recv_timeout(std::time::Duration::from_secs(30)).expect("a is read");
+        go_b.send(()).unwrap();
+        end_b.recv_timeout(std::time::Duration::from_secs(30)).expect("b's worker is done too");
+        assert_eq!(pro.take_loaded(), Some(Ok(())));
+        assert_eq!(pro.playback.as_ref().map(|p| (p.path.clone(), p.recs.len())), Some((a.clone(), 10)));
+        assert!(pro.take_loaded().is_none() && pro.loading.is_none(), "taken once");
+        // "Close playback" closes it.
+        pro.close_or_cancel();
+        assert!(pro.playback.is_none());
+        for p in [a, b] {
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
+    }
+
+    /// Rule 72: a worker that panics leaves no "Loading" for ever: the page gets an error.
+    #[test]
+    fn a_load_that_panics_is_an_error() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let loading = Some(PlaybackLoad::start_with("x.csv".into(), move || tx.send(()).unwrap(), |_| panic!("a reader bug")));
+        let mut pro = crate::ui::pro_pages::ProState { loading, ..Default::default() };
+        rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the window is asked to repaint");
+        assert_eq!(pro.take_loaded(), Some(Err("could not read the recording".to_string())));
+        assert!(pro.loading.is_none(), "the card is no longer \"Loading\"");
     }
 
     /// The civil date is the inverse of the day count `stamp_secs` uses.
