@@ -309,10 +309,11 @@ impl Totals {
     /// standing. No reading only when no sample has one; with no sample at all, nothing runs and
     /// every sum is 0.
     pub fn sum<'a>(mut self, samples: impl IntoIterator<Item = &'a StatsSample> + Clone) -> Self {
-        fn all<T: std::iter::Sum<T>>(it: impl Iterator<Item = Option<T>>) -> Option<T> {
+        fn all<T: std::iter::Sum<T> + Default>(it: impl Iterator<Item = Option<T>>) -> Option<T> {
             let mut it = it.peekable();
             if it.peek().is_none() {
-                return Some(std::iter::empty::<T>().sum());
+                // Not an empty `sum()`: that is -0.0 for a float, and printed "-0.00".
+                return Some(T::default());
             }
             let known: Vec<T> = it.flatten().collect();
             (!known.is_empty()).then(|| known.into_iter().sum())
@@ -582,6 +583,7 @@ mod tests {
         assert_eq!((t.cpu_pct, t.mem_used, t.net_rx_bps, t.blk_read_bps), (Some(29.0), Some(300), Some(56.0), Some(87.0)));
         let none = Totals::default().sum(std::iter::empty::<&StatsSample>());
         assert_eq!((none.cpu_pct, none.mem_used, none.blk_write_bps), (Some(0.0), Some(0), Some(0.0)));
+        assert!(none.cpu_pct.unwrap().is_sign_positive() && none.blk_write_bps.unwrap().is_sign_positive(), "an empty float sum is -0.0, which prints as \"-0.00\"");
     }
 
     #[test]

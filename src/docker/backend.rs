@@ -49,6 +49,12 @@
 //!     no limit and so no share of one. Block I/O: the storage's read and write bytes, as rates
 //!     like every counter (rule 63). Network as for Linux. PIDs: none. Fixtures:
 //!     `fixtures/stats_windows.json`; property: `docker::props`.
+//! 67. The Flight Recorder's Docker columns (`docker_cpu_pct`, `docker_memory_bytes`) hold what
+//!     the totals say: a total no container has the figure for, or no engine at all, is an empty
+//!     cell, never 0; an empty cell (or one that is not a number, or a column that is not there)
+//!     loads as no reading and never drops the row; a 0 an older TMOP wrote stays 0; a nothing
+//!     running total is 0, a real reading (and never "-0.00"). TMOP 0.24.0 reads an empty cell
+//!     as 0 and keeps the row. Checked in [`crate::pro::recorder`].
 
 use super::client::{self, Connection};
 use super::context::Context;
