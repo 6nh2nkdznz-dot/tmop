@@ -670,7 +670,11 @@ mod tests {
     fn the_root_file_system_counts_on_its_disk() {
         let mounts = crate::pro::mounts::parse_mountinfo(&read("/proc/self/mountinfo").unwrap());
         // In a container `/` is an overlay, on no block device.
-        let Some(root) = procfs::block_mounts(&mounts).into_iter().find(|m| m.point == "/") else { return };
+        let root = procfs::block_mounts(&mounts).into_iter().find(|m| m.point == "/");
+        if !crate::testenv::check(crate::testenv::BLOCK_ROOT, root.is_none().then_some("/ is on no block device")) {
+            return;
+        }
+        let root = root.unwrap();
         let dev = block_name(root).unwrap_or_else(|| panic!("no block device for {root:?}"));
         let disks = procfs::physical_disks(whole_disks(&dev, 0));
         let spaces = disk_spaces();

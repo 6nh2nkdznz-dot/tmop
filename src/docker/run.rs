@@ -8,7 +8,7 @@
 use super::backend::err_text;
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum};
 use bollard::query_parameters::{
-    CreateContainerOptions, CreateImageOptionsBuilder, RemoveContainerOptions, SearchImagesOptions,
+    CreateContainerOptions, CreateImageOptionsBuilder, InspectImageOptions, RemoveContainerOptions, SearchImagesOptions,
 };
 use bollard::Docker;
 use futures_util::StreamExt;
@@ -593,7 +593,7 @@ pub async fn search(docker: &Docker, term: &str, limit: u32) -> Result<Vec<Searc
 pub async fn run(docker: &Docker, spec: &RunSpec, progress: Arc<Mutex<PullProgress>>) -> Result<String, String> {
     let (opts, body) = build_create(spec)?;
     let image = spec.image.trim();
-    if docker.inspect_image(image).await.is_err() {
+    if docker.inspect_image(image, None::<InspectImageOptions>).await.is_err() {
         if !spec.pull {
             return Err(format!("Image not found locally: {image}"));
         }

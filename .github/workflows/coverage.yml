@@ -67,11 +67,19 @@ jobs:
           echo "TMOP_TEST_X11_DISPLAY=:99" >> "$GITHUB_ENV"
 
       # The same run as `cargo test --locked` in the CI workflow (default features, all targets),
-      # instrumented. --ignore-run-fail: a failing test still gives a report.
+      # instrumented. --ignore-run-fail: a failing test still gives a report. On Linux the Docker
+      # suites must really run (an empty value leaves a TMOP_TEST_REQUIRE_* variable off), so
+      # the src/docker/ figure counts them; the summary says how many tests with a precondition ran.
       - name: Test with coverage
         id: test
         continue-on-error: true
-        run: cargo llvm-cov --locked --no-report --ignore-run-fail
+        env:
+          TMOP_TEST_REQUIRE_DOCKER: ${{ runner.os == 'Linux' && '1' || '' }}
+          TMOP_TEST_REQUIRE_X11: ${{ runner.os == 'Linux' && steps.xvfb.outcome == 'success' && '1' || '' }}
+          TMOP_TEST_REPORT: ${{ runner.temp }}/test-report.txt
+        run: |
+          cargo llvm-cov --locked --no-report --ignore-run-fail
+          scripts/test-report.sh "$TMOP_TEST_REPORT" "Tests with a precondition (${{ matrix.name }})" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Reports
         id: reports

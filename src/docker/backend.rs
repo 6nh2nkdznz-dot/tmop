@@ -18,6 +18,7 @@ use super::model::{
 };
 use super::MAX_TRACKED;
 use crate::metrics::Series;
+use bollard::container::{StartContainerResult, StopContainerResult};
 use bollard::errors::Error as BollardError;
 use bollard::models as api;
 use bollard::query_parameters::{
@@ -577,14 +578,14 @@ async fn connect_engine(inner: &Inner, name: &str) -> Result<Box<Connected>, Str
         resolve_context(&s.contexts, name)?
     };
     let endpoint = context.endpoint.clone();
-    let conn = tokio::task::spawn_blocking(move || client::connect(&endpoint))
+    let mut conn = tokio::task::spawn_blocking(move || client::connect(&endpoint))
         .await
         .map_err(|e| e.to_string())??;
-    let docker = conn.docker.clone();
-    time::timeout(PING_TIMEOUT, docker.ping())
+    let docker = time::timeout(PING_TIMEOUT, client::negotiate(conn.docker.clone()))
         .await
         .map_err(|_| "the engine did not answer within 5 seconds".to_string())?
         .map_err(|e| client::connect_error(&context.endpoint, &e))?;
+    conn.docker = docker.clone();
     let version = docker.version().await.map_err(|e| err_text(&e))?;
     let info = docker.info().await.map_err(|e| err_text(&e))?;
     Ok(Box::new(Connected {
@@ -836,10 +837,20 @@ async fn container_action(docker: &Docker, id: &str, name: &str, action: &Contai
         ContainerAction::Remove { .. } => ("remove", "Removed"),
     };
     let result: Result<(), BollardError> = match action {
-        ContainerAction::Start => docker.start_container(id, None::<StartContainerOptions>).await,
+        ContainerAction::Start => {
+            let started = docker.start_container(id, None::<StartContainerOptions>).await;
+            started.and_then(|r| match r {
+                StartContainerResult::Started => Ok(()),
+                StartContainerResult::AlreadyStarted => Err(not_modified()),
+            })
+        }
         ContainerAction::Stop => {
             let opts = StopContainerOptions { t: Some(STOP_TIMEOUT_SECS), signal: None };
-            docker.stop_container(id, Some(opts)).await
+            let stopped = docker.stop_container(id, Some(opts)).await;
+            stopped.and_then(|r| match r {
+                StopContainerResult::Stopped => Ok(()),
+                StopContainerResult::AlreadyStopped => Err(not_modified()),
+            })
         }
         ContainerAction::Restart => {
             let opts = RestartContainerOptions { t: Some(STOP_TIMEOUT_SECS), signal: None };
@@ -898,6 +909,12 @@ async fn prune(docker: &Docker, kind: &PruneKind) -> Result<String, String> {
 fn pruned(what: &str, count: usize, reclaimed: Option<i64>) -> String {
     let bytes = reclaimed.unwrap_or(0).max(0) as u64;
     format!("Pruned {count} {what}, reclaimed {}", super::model::format_bytes(bytes))
+}
+
+/// bollard 0.22 reports the engine's 304 ("already in that state") as a result, not an error.
+/// A single start or stop keeps failing on it as before, with the same error.
+fn not_modified() -> BollardError {
+    BollardError::DockerResponseServerError { status_code: 304, message: String::new() }
 }
 
 fn fail(verb: &str, name: &str, e: &BollardError) -> String {

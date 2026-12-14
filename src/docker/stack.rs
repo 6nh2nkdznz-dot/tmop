@@ -104,14 +104,14 @@ async fn container_action(docker: &Docker, id: &str, action: StackAction) -> Res
         Err(e) => Err(err_text(&e)),
     };
     match action {
-        StackAction::Start => ok_or(docker.start_container(id, None).await),
+        StackAction::Start => ok_or(docker.start_container(id, None).await.map(|_| ())),
         StackAction::Stop => {
-            ok_or(docker.stop_container(id, None).await)?;
+            ok_or(docker.stop_container(id, None).await.map(|_| ()))?;
             wait_exited(docker, id).await
         }
         StackAction::Restart => ok_or(docker.restart_container(id, None).await),
         StackAction::Down { .. } => {
-            ok_or(docker.stop_container(id, None).await)?;
+            ok_or(docker.stop_container(id, None).await.map(|_| ()))?;
             wait_exited(docker, id).await?;
             let opts = RemoveContainerOptions { force: true, ..Default::default() };
             docker.remove_container(id, Some(opts)).await.map_err(|e| err_text(&e))

@@ -31,7 +31,7 @@ png = "0.18"
 # Checks an installed font parses before egui gets it (egui panics on one it cannot parse).
 ab_glyph = "0.2"
 raw-window-handle = "0.6"
-bollard = "0.21.1"
+bollard = "0.22.0"
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "sync", "time", "io-util", "macros", "process", "net"] }
 futures-util = "0.3.34"
 tar = "0.4.46"
