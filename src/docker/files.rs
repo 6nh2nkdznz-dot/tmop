@@ -19,7 +19,7 @@ use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, HostConfig, VolumeCreateRequest};
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, DownloadFromContainerOptions, ListContainersOptionsBuilder,
-    RemoveContainerOptionsBuilder, RemoveVolumeOptions, UploadToContainerOptionsBuilder,
+    InspectImageOptions, RemoveContainerOptionsBuilder, RemoveVolumeOptions, UploadToContainerOptionsBuilder,
 };
 use bollard::{body_full, body_try_stream, Docker};
 use bytes::Bytes;
@@ -633,7 +633,7 @@ fn from_volume_path(path: &str) -> String {
 }
 
 async fn ensure_image(docker: &Docker, image: &str) -> Result<(), String> {
-    if docker.inspect_image(image).await.is_ok() {
+    if docker.inspect_image(image, None::<InspectImageOptions>).await.is_ok() {
         return Ok(());
     }
     let options = CreateImageOptionsBuilder::default().from_image(image).build();
