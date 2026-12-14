@@ -81,8 +81,11 @@
 //!     exactly the figures it shows that are held, and never a live one: the temperature in
 //!     Thermals ("· held" after it, and after the hottest reading's source), the popout's TEMP
 //!     tile and its GPU tile ("held" under a held utilisation), the header readout (drawn faint,
-//!     with a hover), the Summary GPU card ("Held ·" when its utilisation is held). Checked in
-//!     [`crate::metrics`], [`crate::metrics::procfs`], [`crate::ui`] (popout) and [`crate::dump`].
+//!     with a hover), the Summary GPU card ("Held ·" when its utilisation is held). A held
+//!     temperature is no input to the temperature alert, which takes the readings of this sample
+//!     only ([`crate::metrics::ThermalSample::hottest_now`]): repeated, a GPU's last reading would
+//!     set the alert off or hold it up while the idle GPU cools. Checked in [`crate::metrics`],
+//!     [`crate::metrics::procfs`], [`crate::ui`] (popout), [`crate::alerts`] and [`crate::dump`].
 //! 45. The estimate mark goes in a label (a card title, a tile label, a column header: "CPU
 //!     package power (est.)", "Power (est.)") or after the value in running text ("1 h 30 min
 //!     left (est.)"), never in a unit slot or a narrow cell: [`Reading::text_unit`] never marks,

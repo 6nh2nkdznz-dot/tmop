@@ -638,8 +638,19 @@ impl ThermalSample {
 
     /// What [`ThermalSample::max_c`] is, named.
     pub fn hottest(&self) -> Option<Hottest> {
+        self.hottest_of(true)
+    }
+
+    /// The hottest reading taken this sample, a held GPU temperature (its last reading, rule 44)
+    /// left out: the temperature alert's input. A held reading is not new evidence: repeated, it
+    /// would hold an alert up (or set one off) on an idle GPU that has been cooling since.
+    pub fn hottest_now(&self) -> Option<Hottest> {
+        self.hottest_of(false)
+    }
+
+    fn hottest_of(&self, with_held: bool) -> Option<Hottest> {
         let cpu = self.cpu.iter().map(|c| ("CPU".to_string(), c.1, self.cpu_source.clone().unwrap_or_else(|| SOURCES.sensor.to_string()), false));
-        let gpu = self.gpu.iter().filter(|g| g.kind == GpuTempKind::Gpu).map(|g| ("GPU".to_string(), g.c, g.source.to_string(), g.held));
+        let gpu = self.gpu.iter().filter(|g| g.kind == GpuTempKind::Gpu && (with_held || !g.held)).map(|g| ("GPU".to_string(), g.c, g.source.to_string(), g.held));
         let zones = self.zones.iter().map(|z| (z.0.clone(), z.1, SOURCES.sensor.to_string(), false));
         // The first of equals: CPU, then GPU, then the zones.
         cpu.chain(gpu).chain(zones).fold(None::<Hottest>, |best, (what, c, source, held)| match best {
