@@ -9,8 +9,6 @@ name: Nightly properties
 # Scheduled workflows run only from the default branch, and GitHub disables them after 60 days
 # without repository activity (see TESTING.md).
 on:
-  push:
-    branches: [ci/nightly-properties-251]   # TEMPORARY trial trigger
   schedule:
     - cron: '47 2 * * *'
   workflow_dispatch:
