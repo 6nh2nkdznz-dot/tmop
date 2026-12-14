@@ -222,7 +222,9 @@ impl Enumerator {
             // The last reading of the same process (a reused PID is another process); a process
             // not in the last enumeration started since, its counters from 0 (rule 46).
             let p = self.prev.get(&pid).filter(|p| p.create_time == spi.create_time);
-            let cpu_pct = super::cpu_share(p.map(|p| p.cpu_time), cpu_time, elapsed_s, logical_cpus);
+            // The System Idle Process's "CPU time" is the processors' idle time, not work: no share
+            // (it was 0 before #243; Task Manager shows the idle share there, TMOP shows none).
+            let cpu_pct = if pid == 0 { None } else { super::cpu_share(p.map(|p| p.cpu_time), cpu_time, elapsed_s, logical_cpus) };
             let read_bps = super::counter_rate(p.map(|p| p.read), read, elapsed_s);
             let write_bps = super::counter_rate(p.map(|p| p.write), write, elapsed_s);
             let net_send_bps = super::counter_rate(p.map(|p| p.net.sent), net.sent, elapsed_s).filter(|_| net_on);
@@ -286,25 +288,6 @@ impl Enumerator {
         self.prev = next_prev;
         self.last = Some(now);
         Ok((rows, totals))
-    }
-}
-
-/// Facts about a protected process this Windows reports through `NtQuerySystemInformation` alone
-/// (#243): run `cargo test --lib -- --ignored --nocapture unreadable_processes_here` to list the
-/// processes `OpenProcess` refuses and the figures TMOP shows for them.
-#[cfg(test)]
-#[test]
-#[ignore = "prints facts about this machine"]
-fn unreadable_processes_here() {
-    let mut e = Enumerator::new();
-    let _ = e.collect(16, None).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let (rows, _) = e.collect(16, None).unwrap();
-    for r in rows.iter().filter(|r| r.user.is_none() || r.path.is_none()) {
-        println!(
-            "{:>6} {:<28} user {:?} path {} cpu {:?} mem {:?} threads {:?} handles {:?} io {:?} faults {:?} prio {}",
-            r.pid, r.name, r.user, r.path.is_some(), r.cpu_pct, r.private_working_set, r.threads, r.handles, r.io_bps, r.page_faults, r.base_priority
-        );
     }
 }
 
@@ -720,6 +703,25 @@ pub(super) mod tests {
         let _ = c.kill();
         let _ = c.wait();
         assert_eq!(rows.iter().find(|r| r.pid == c.id()).map(|r| r.create_time), Some(start));
+    }
+
+    /// Rule 46 on this machine: the first enumeration has no rates; the second has them for
+    /// every process, protected ones included (their figures come from the system's process
+    /// list, not `OpenProcess`), except the System Idle Process's CPU share, which is idle time.
+    #[test]
+    fn every_process_has_its_figures_after_two_enumerations() {
+        let mut e = Enumerator::new();
+        let first = e.collect(4, None).unwrap().0;
+        assert!(first.iter().all(|r| r.cpu_pct.is_none() && r.io_bps.is_none()));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let rows = e.collect(4, None).unwrap().0;
+        let idle = rows.iter().find(|r| r.pid == 0).expect("the System Idle Process");
+        assert_eq!(idle.cpu_pct, None);
+        // A process that started between the two counts from 0, so every other row has all.
+        for r in rows.iter().filter(|r| r.pid != 0) {
+            let all = [r.cpu_pct.is_some(), r.io_bps.is_some(), r.private_working_set.is_some(), r.threads.is_some(), r.handles.is_some(), r.cpu_time.is_some()];
+            assert!(all.iter().all(|&a| a), "{} ({}) {all:?}", r.name, r.pid);
+        }
     }
 
     #[test]

@@ -87,7 +87,8 @@
 //! 46. A figure of one process that TMOP could not read is no reading, never 0: another user's
 //!     process without the rights (Linux: its I/O and open files; macOS: its CPU, memory,
 //!     threads, page faults, open files and disk I/O), a figure the system keeps no value of for
-//!     it, and a rate before TMOP has two readings of its process list (the first sample after
+//!     it (Windows: the System Idle Process's CPU share, whose "CPU time" is idle time; it was 0),
+//!     and a rate before TMOP has two readings of its process list (the first sample after
 //!     start). It is "—" in the table and the details, an empty CSV cell, `n/a` in `--dump` and a
 //!     gap in its trend, and it never names a process as the busiest (alerts, Summary, popout,
 //!     Flight Recorder). A process read that used nothing is 0. A process started since the
