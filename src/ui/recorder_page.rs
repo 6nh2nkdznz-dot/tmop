@@ -1,7 +1,8 @@
 //! Flight Recorder page: live graph, process events and recordings.
 
 use super::kit::{self, empty_state, hsplit, section_card, vsplit};
-use super::pro_pages::{clock_of, TOOLBAR_H, TOOLBAR_ROW_GAP, fmt_span, hm_of, list_row, mono_input, page_layout, stamp_secs, swatch_legend, swatch_legend_width, toolbar, RowLook, Swatch, LIMITS};
+use super::graph_map;
+use super::pro_pages::{clock_of, TOOLBAR_H, TOOLBAR_ROW_GAP, fmt_span, list_row, mono_input, page_layout, stamp_secs, swatch_legend, swatch_legend_width, toolbar, RowLook, Swatch, LIMITS};
 use super::theme::{self, with_alpha};
 use super::widgets::{self, draw_graph, Button, ButtonKind, Graph, GraphLine, Icon, ScrollArea029 as _};
 use super::{fmt_hms, App, FrameData};
@@ -177,7 +178,7 @@ impl App {
         }
         match click {
             Some(RecordingClick::Open(path)) => match recorder::load(&path) {
-                Ok(recs) => self.pro.playback = Some((path, recs)),
+                Ok(recs) => self.pro.playback = Some(Playback::new(path, recs)),
                 Err(e) => self.status = e,
             },
             Some(RecordingClick::Reveal(path)) => {
@@ -227,7 +228,7 @@ impl App {
         for (i, r) in self.pro.recordings.iter().take((list.height() / 42.0).floor() as usize).enumerate() {
             let rr = Rect::from_min_size(pos2(list.left(), list.top() + i as f32 * 42.0), vec2(list.width(), 38.0));
             let resp = ui.interact(rr, ui.scope_id().with(("recording", i)), Sense::click());
-            let playing = self.pro.playback.as_ref().map(|(pp, _)| *pp == r.path).unwrap_or(false);
+            let playing = self.pro.playback.as_ref().is_some_and(|pb| pb.path == r.path);
             let live = writing.as_deref().is_some_and(|n| r.path.file_name() == Some(n));
             if live {
                 widgets::tinted_card(&p, rr, pal, st.danger);
@@ -253,29 +254,39 @@ impl App {
 
     /// The graph card of the flight ring (or of an opened recording). True when "Close playback"
     /// was clicked.
+    ///
+    /// The rows are placed by when they were taken (#256): the flight ring by the sampler's own
+    /// clock where its stamps cover it, a recording (and the ring otherwise) by the wall-clock time
+    /// each row was written with ([`graph_map::wall_times`], rules 60 and 61). The whole span fits
+    /// the width; where the recording was interrupted (TMOP closed, a sleep, rows skipped) the
+    /// lines break. A recording with more rows than pixels is drawn with peaks kept (rule 62).
     fn flight_graph(&self, ui: &mut egui::Ui, rect: Rect, fd: &FrameData<'_>) -> bool {
         let pal = fd.pal;
         let st = theme::status(&pal);
         let p = ui.painter().clone();
         let playing = self.pro.playback.is_some();
-        let records: Vec<&Record> = match &self.pro.playback {
-            Some((_, recs)) => recs.iter().collect(),
-            None => self.recorder.ring.iter().collect(),
+        let live_line;
+        let (records, line): (Vec<&Record>, &Timeline) = match &self.pro.playback {
+            Some(pb) => (pb.recs.iter().collect(), &pb.line),
+            None => {
+                let recs: Vec<&Record> = self.recorder.ring.iter().collect();
+                live_line = Timeline::new(&recs);
+                (recs, &live_line)
+            }
         };
         let n = records.len();
-        // Span of the samples and the time between two of them.
-        let span_secs = match (records.first(), records.last()) {
-            (Some(a), Some(b)) if n > 1 => stamp_secs(&b.time).zip(stamp_secs(&a.time)).map(|(b, a)| (b - a).max(0) as u64),
-            _ => None,
+        // The ring's own stamps where they cover it (sub-second, suspend-aware); the recorded
+        // wall-clock times otherwise.
+        let clock = match self.pro.ring_stamps.clock().filter(|c| !playing && c.covers(n)) {
+            Some(c) => Some(c),
+            None => line.wall.clock(),
         };
-        let interval = if playing {
-            span_secs.filter(|_| n > 1).map(|s| fmt_interval(Duration::from_secs_f32(s as f32 / (n - 1) as f32)))
-        } else {
-            self.interval().map(fmt_interval)
-        };
+        // Span of the samples and the time between two of them, as the axis places them.
+        let span_secs = clock.filter(|_| n > 1).map(|c| c.secs(n - 1).round() as u64);
+        let interval = if playing { clock.filter(|_| n > 1).map(|c| fmt_interval(Duration::from_secs_f32(c.step()))) } else { self.interval().map(fmt_interval) };
         // The heading, from the fullest wording to the barest.
         let titles: Vec<String> = match (&self.pro.playback, span_secs) {
-            (Some((path, _)), _) => vec![format!("Playback {}", path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()), "Playback".to_string()],
+            (Some(pb), _) => vec![format!("Playback {}", pb.path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()), "Playback".to_string()],
             (None, Some(s)) => {
                 let span = format!("Flight recorder \u{b7} last {}", fmt_span(s));
                 let full = interval.map(|i| format!("{span} \u{b7} 1 sample / {i}"));
@@ -285,7 +296,7 @@ impl App {
         };
         let mut legend: Vec<(&str, Swatch)> = vec![("CPU", Swatch::Line(fd.metric("cpu"))), ("Memory", Swatch::Line(fd.metric("memory"))), ("Disk", Swatch::Line(fd.metric("disk")))];
         // No GPU in the legend of a recording without a single GPU reading (#243, rule 42).
-        let any_gpu = records.iter().any(|r| r.gpu_reading().value().is_some());
+        let any_gpu = line.any_gpu;
         if any_gpu {
             legend.push(("GPU", Swatch::Line(fd.metric("gpu"))));
         }
@@ -308,22 +319,25 @@ impl App {
             p.rect_stroke(graph, 0.0, Stroke::new(1.0_f32, pal.grid), egui::StrokeKind::Outside);
             empty_state(&p, graph, &pal, "Collecting samples\u{2026}");
         } else {
-            let px = (graph.width() / (n - 1) as f32).clamp(0.25, 16.0);
-            let x_of = |idx: usize| graph.right() - (n - 1 - idx) as f32 * px;
-            // Time labels (six, evenly spaced) with a faint vertical line each.
+            // The whole span across the width, by time.
+            let px = graph_map::fit_px(graph.width(), n, clock);
+            let at = graph_map::Placement { clock, axis: graph_map::TimeAxis::new(graph.right(), graph.width(), px, 1), offset: 0.0 };
+            let x_of_row = |i: usize| at.axis.x_of(clock.filter(|c| c.covers(n)).map_or((n - 1 - i) as f32, |c| c.age(n - 1 - i)));
+            // Time labels (six, evenly spaced) with a faint vertical line each: the recorded time
+            // of the row nearest each, plus the distance to it on the axis (rule 60).
+            let wall_span = line.wall_secs.first().copied().flatten().zip(line.wall_secs.last().copied().flatten());
+            let fmt = LabelFormat::of(wall_span, span_secs.unwrap_or(0));
             for k in 0..6 {
                 let x = graph.left() + graph.width() * k as f32 / 5.0;
-                let idx = (n - 1).saturating_sub(((graph.right() - x) / px).round() as usize);
-                if x_of(idx) - x > px + 0.5 {
-                    continue; // left of the oldest sample
-                }
+                let Some((age, off)) = graph_map::time_at(&at, n, x) else { continue };
+                let Some(wall) = line.wall_secs[n - 1 - age] else { continue };
                 p.vline(x, graph.y_range(), Stroke::new(1.0_f32, with_alpha(pal.text, 0.05)));
                 let anchor = match k {
                     0 => Align2::LEFT_CENTER,
                     5 => Align2::RIGHT_CENTER,
                     _ => Align2::CENTER_CENTER,
                 };
-                p.text(pos2(x, graph.bottom() + 12.0), anchor, hm_of(&records[idx].time), theme::mono(10.0), pal.text_faint);
+                p.text(pos2(x, graph.bottom() + 12.0), anchor, fmt.text(wall + off.round() as i64), theme::mono(10.0), pal.text_faint);
             }
             for (k, label) in ["100%", "75", "50", "25", "0"].iter().enumerate() {
                 let y = graph.top() + graph.height() * k as f32 / 4.0;
@@ -336,20 +350,9 @@ impl App {
                 p.text(pos2(graph.left() - 8.0, y), Align2::RIGHT_CENTER, label, theme::mono(10.0), pal.text_faint);
             }
             p.hline(graph.x_range(), graph.bottom(), Stroke::new(1.0_f32, with_alpha(pal.text, 0.14)));
-            let series = |f: &dyn Fn(&Record) -> f32| {
-                let mut s = Series::new(n.max(2));
-                for r in &records {
-                    s.push(f(r));
-                }
-                s
-            };
-            let (cpu, mem, disk, gpu) = (series(&|r| r.cpu_reading().graph()), series(&|r| r.mem_pct), series(&|r| r.disk_reading().graph()), series(&|r| r.gpu_reading().graph()));
-            let smooth = self.settings.graphs.smooth_curves;
-            // TODO(#242): the records are placed one step apart. The ring and the recorded files
-            // keep a wall-clock time to the second only, so samples taken faster than once a second
-            // (or across a change of the system time) cannot be placed by it; that needs a
-            // monotonic time in `Record` and, for files, a new column. The time labels and event
-            // marks above count records the same way, so the picture is consistent with itself.
+            // More rows than pixels: at most four points per pixel column, peaks kept, not smoothed.
+            let dense = n as f32 > graph.width();
+            let smooth = self.settings.graphs.smooth_curves && !dense;
             let trace = |s: &Series, color: Color32, width: f32, fill: f32| {
                 let mut g = Graph::new(vec![GraphLine { series: s, color, range: (0.0, 100.0) }]);
                 g.regions = 1;
@@ -357,37 +360,36 @@ impl App {
                 g.bloom = 0.0;
                 g.markers = false;
                 g.smooth = smooth;
+                g.dense = dense;
                 g.line_width = width;
                 g.fill = fill;
+                g.clock = clock;
                 draw_graph(&p, graph, &g);
             };
-            trace(&mem, fd.metric("memory"), 1.6, 0.0);
-            trace(&disk, fd.metric("disk"), 1.4, 0.0);
-            trace(&gpu, fd.metric("gpu"), 1.4, 0.0);
-            trace(&cpu, fd.metric("cpu"), 1.8, 0.10);
-            // Process starts and exits of the flight ring, at the sample of their second.
+            trace(&line.mem, fd.metric("memory"), 1.6, 0.0);
+            trace(&line.disk, fd.metric("disk"), 1.4, 0.0);
+            trace(&line.gpu, fd.metric("gpu"), 1.4, 0.0);
+            trace(&line.cpu, fd.metric("cpu"), 1.8, 0.10);
+            // Process starts and exits of the flight ring, at the first sample of their second.
             if !playing && !self.recorder.events.is_empty() {
                 let mut first: HashMap<&str, usize> = HashMap::new();
                 for (i, r) in records.iter().enumerate() {
                     first.entry(r.time.as_str()).or_insert(i);
                 }
-                let mut xs: Vec<f32> = self.recorder.events.iter().filter_map(|e| first.get(e.time.as_str())).map(|i| x_of(*i)).collect();
+                let mut xs: Vec<f32> = self.recorder.events.iter().filter_map(|e| first.get(e.time.as_str())).map(|i| x_of_row(*i)).collect();
                 xs.dedup_by(|a, b| (*a - *b).abs() < 1.0);
                 for x in xs {
                     p.extend(egui::Shape::dashed_line(&[pos2(x, graph.top()), pos2(x, graph.bottom())], Stroke::new(1.0_f32, with_alpha(st.warn, 0.7)), 3.0, 3.0));
                 }
             }
-            // Hover: a line over the graph, its sample in the readout below.
-            let hovered = ui.ctx().pointer_hover_pos().filter(|h| graph.contains(*h)).and_then(|hp| {
-                let age = ((graph.right() - hp.x) / px).round() as usize;
-                (age < n).then_some((hp.x, n - 1 - age))
-            });
-            if let Some((x, _)) = hovered {
-                p.vline(x, graph.y_range(), Stroke::new(1.0_f32, with_alpha(pal.text, 0.5)));
+            // Hover: a line at the row whose point is nearest the pointer, that row in the readout.
+            let hovered = ui.ctx().pointer_hover_pos().filter(|h| graph.contains(*h)).and_then(|hp| graph_map::hover(&at, n, hp.x));
+            if let Some(h) = hovered {
+                p.vline(h.x, graph.y_range(), Stroke::new(1.0_f32, with_alpha(pal.text, 0.5)));
             }
-            let r = records[hovered.map(|h| h.1).unwrap_or(n - 1)];
+            let r = records[n - 1 - hovered.map_or(0, |h| h.age)];
             let top = r.top.split('|').next().unwrap_or("");
-            let mut text = format!("{} \u{b7} CPU {} \u{b7} RAM {:.0}% \u{b7} Disk {}", clock_of(&r.time), r.cpu_reading().text(pct0), r.mem_pct, r.disk_reading().text(pct0));
+            let mut text = format!("{} \u{b7} CPU {} \u{b7} RAM {:.0}% \u{b7} Disk {}", fmt.row_text(&r.time), r.cpu_reading().text(pct0), r.mem_pct, r.disk_reading().text(pct0));
             if any_gpu {
                 text.push_str(&format!(" \u{b7} GPU {}", r.gpu_reading().text(pct0)));
             }
@@ -413,6 +415,113 @@ impl App {
     }
 }
 
+/// A recording opened for playback, with what its graph needs worked out once when it is opened.
+pub struct Playback {
+    pub path: PathBuf,
+    pub recs: Vec<Record>,
+    line: Timeline,
+}
+
+impl Playback {
+    pub fn new(path: PathBuf, recs: Vec<Record>) -> Self {
+        let line = Timeline::new(&recs.iter().collect::<Vec<_>>());
+        Self { path, recs, line }
+    }
+}
+
+/// The series of a recording's rows and where the rows sit in time.
+pub(super) struct Timeline {
+    pub(super) cpu: Series,
+    pub(super) mem: Series,
+    pub(super) disk: Series,
+    pub(super) gpu: Series,
+    /// Any row with a GPU reading (#243, rule 42).
+    pub(super) any_gpu: bool,
+    /// The recorded time of each row, in seconds (local time read as UTC; `None` if it does not read).
+    pub(super) wall_secs: Vec<Option<i64>>,
+    /// The rows placed by their recorded times (rules 60 and 61).
+    pub(super) wall: graph_map::WallTimes,
+}
+
+impl Timeline {
+    pub(super) fn new(records: &[&Record]) -> Self {
+        let series = |f: &dyn Fn(&Record) -> f32| {
+            let mut s = Series::new(records.len().max(2));
+            for r in records {
+                s.push(f(r));
+            }
+            s
+        };
+        let wall_secs: Vec<Option<i64>> = records.iter().map(|r| stamp_secs(&r.time)).collect();
+        Timeline {
+            cpu: series(&|r| r.cpu_reading().graph()),
+            mem: series(&|r| r.mem_pct),
+            disk: series(&|r| r.disk_reading().graph()),
+            gpu: series(&|r| r.gpu_reading().graph()),
+            any_gpu: records.iter().any(|r| r.gpu_reading().value().is_some()),
+            wall: graph_map::wall_times(&wall_secs),
+            wall_secs,
+        }
+    }
+}
+
+/// How the time labels and the readout of a recording write a time: with the date when the
+/// recording spans more than one day, with seconds when it is short.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum LabelFormat {
+    /// "14:05"
+    Minutes,
+    /// "14:05:09"
+    Seconds,
+    /// "12-14 14:05"
+    Dated,
+}
+
+impl LabelFormat {
+    /// For a recording from `wall_span` (first and last recorded time, seconds) over `span_secs`
+    /// on its axis.
+    pub(super) fn of(wall_span: Option<(i64, i64)>, span_secs: u64) -> Self {
+        match wall_span {
+            Some((a, b)) if a.div_euclid(86_400) != b.div_euclid(86_400) => Self::Dated,
+            _ if span_secs < 600 => Self::Seconds,
+            _ => Self::Minutes,
+        }
+    }
+
+    pub(super) fn text(self, secs: i64) -> String {
+        let (_, mo, d) = civil_of(secs.div_euclid(86_400));
+        let s = secs.rem_euclid(86_400);
+        let (h, mi, se) = (s / 3600, s % 3600 / 60, s % 60);
+        match self {
+            Self::Minutes => format!("{h:02}:{mi:02}"),
+            Self::Seconds => format!("{h:02}:{mi:02}:{se:02}"),
+            Self::Dated => format!("{mo:02}-{d:02} {h:02}:{mi:02}"),
+        }
+    }
+
+    /// The readout's time of a row: its clock time, with the date in a dated recording.
+    pub(super) fn row_text(self, stamp: &str) -> String {
+        match self {
+            Self::Dated => stamp.get(5..).unwrap_or(stamp).to_string(),
+            _ => clock_of(stamp).to_string(),
+        }
+    }
+}
+
+/// The civil date (year, month, day) of `days` since 1970-01-01 (proleptic Gregorian); the
+/// inverse of the day count in [`stamp_secs`].
+fn civil_of(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
 /// "250 ms" or "1 s": the time between two samples.
 fn fmt_interval(d: Duration) -> String {
     if d.as_millis() < 1000 {
@@ -427,6 +536,55 @@ fn fmt_interval(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A recording written by TMOP 0.24.0 (the row format of `git show v0.24.0:src/pro/recorder.rs`:
+    /// every cell a number, the time to the second) loads and is placed by its times: one line
+    /// for the first stretch, a gap where TMOP was closed for 20 minutes, the rows of each second
+    /// spread over it; the labels print the recorded times.
+    #[test]
+    fn an_old_recording_is_placed_by_its_times() {
+        let row = |t: &str, cpu: f32| format!("{t},{cpu:.2},3.00,2400,55.00,1000,1.00,0,0,0,0,0.00,45.0,120,a 1.0%|b 2.0%,0,0.00,0,,");
+        let mut text = format!("{}\n", recorder::CSV_HEADER);
+        for k in 0..4 {
+            text.push_str(&row(&format!("2026-10-15 23:59:5{}", 6 + k), 10.0 + k as f32));
+            text.push('\n');
+        }
+        // Two rows a second (500 ms), then TMOP closed for 20 minutes, across midnight.
+        for k in 0..4 {
+            text.push_str(&row(&format!("2026-10-16 00:20:0{}", k / 2), 50.0));
+            text.push('\n');
+        }
+        let dir = std::env::temp_dir().join(format!("tmop-old-rec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tmop-20261015-235956.csv");
+        std::fs::write(&path, &text).unwrap();
+        let recs = recorder::load(&path).expect("an old recording loads");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(recs.len(), 8);
+        let pb = Playback::new(path, recs);
+        let w = &pb.line.wall;
+        assert_eq!(w.stamps.iter().map(|s| s.gap).collect::<Vec<_>>(), [false, false, false, false, true, false, false, false]);
+        // 23:59:59 to 00:20:00 is 20 min 1 s.
+        assert_eq!(w.stamps.iter().map(|s| s.t).collect::<Vec<_>>(), [0.0, 1.0, 2.0, 3.0, 1204.0, 1204.5, 1205.0, 1205.5]);
+        // The labels of a recording across midnight carry the date.
+        let fmt = LabelFormat::of(pb.line.wall_secs[0].zip(pb.line.wall_secs[7]), 1205);
+        assert_eq!(fmt, LabelFormat::Dated);
+        assert_eq!(fmt.text(pb.line.wall_secs[4].unwrap()), "10-16 00:20");
+        assert_eq!(fmt.row_text(&pb.recs[0].time), "10-15 23:59:56");
+        assert_eq!(LabelFormat::of(Some((0, 59)), 59).text(3661), "01:01:01");
+        assert_eq!(LabelFormat::of(Some((0, 3600)), 3600).text(3661), "01:01");
+        assert_eq!((pb.line.cpu.values[0], pb.line.mem.values[4]), (10.0, 55.0));
+    }
+
+    /// The civil date is the inverse of the day count `stamp_secs` uses.
+    #[test]
+    fn civil_dates_invert_the_day_count() {
+        for stamp in ["1970-01-01 00:00:00", "2000-02-29 12:00:00", "2026-12-14 23:59:59", "2100-03-01 00:00:00"] {
+            let secs = stamp_secs(stamp).unwrap();
+            let (y, m, d) = civil_of(secs.div_euclid(86_400));
+            assert_eq!(format!("{y:04}-{m:02}-{d:02}"), stamp[..10]);
+        }
+    }
 
     #[test]
     fn sample_interval_text() {

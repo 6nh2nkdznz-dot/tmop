@@ -8,16 +8,38 @@
 //! Per-session tasks (poller, event stream, one stats stream per tracked container)
 //! are aborted when the session ends. Each task also checks a generation counter
 //! before writing, so a context switch cannot leave stale values in the snapshot.
+//!
+//! **Rules of the container stats** (#256; continuing the numbered list of
+//! [`crate::ui::graph_map`], checked by the tests below and the live test in
+//! `tests/docker_stats.rs`):
+//! 63. A sample's figures come from one stats message and the one before it in the same stream:
+//!     the CPU share from the engine's own pair (`cpu_stats` against `precpu_stats`), the network
+//!     and block I/O rates from the counters' change over the time between the two messages'
+//!     `read` stamps (the engine's clock; the time between their arrival only where the engine
+//!     stamps none). The first message of a stream, a counter that went back, no time between the
+//!     two and a figure the message does not carry give no reading, never 0; a counter read both
+//!     times that did not move is 0. Rates are finite and never negative. A message that carries
+//!     no stats (what the engine streams for a stopped container) is not a sample.
+//! 64. Each sample is placed by the engine's `read` stamp, on an axis that never goes back (rule
+//!     60). A gap lies before it when it is the first of a new stream (the container started,
+//!     restarted or was unpaused; the engine reconnected), when a message was missed (its
+//!     `preread` is not the `read` of the one before), when it is late (more than 1.5 intervals
+//!     plus [`GAP_SLACK`] after the one before: a stalled engine, the PC asleep) and when the
+//!     engine's clock went back. A container that stops or pauses keeps its history while it
+//!     exists, so its graphs continue after a gap.
+//! 65. A total over the containers (CPU, memory, rates) is a reading only when every tracked
+//!     container has that reading; with none running it is 0. Totals are placed by when they were
+//!     summed, on TMOP's sample clock, a gap after a late poll.
 
 use super::client::{self, Connection};
 use super::context::Context;
 use super::files;
 use super::model::{
-    cpu_percent, rate, stacks_from, Container, ContainerState, EngineInfo, EngineStatus, Image, Network, PortMapping,
-    Stack, StatsSample, Totals, Volume,
+    cpu_percent, parse_engine_time, rate, stacks_from, Container, ContainerState, EngineInfo, EngineStatus, Image,
+    Network, PortMapping, Stack, StatsSample, Totals, Volume,
 };
 use super::MAX_TRACKED;
-use crate::metrics::Series;
+use crate::metrics::{Clock, Series, Stamp};
 use bollard::container::{StartContainerResult, StopContainerResult};
 use bollard::errors::Error as BollardError;
 use bollard::models as api;
@@ -71,9 +93,74 @@ const LABEL_SERVICE: &str = "com.docker.compose.service";
 const LABEL_CONFIG_FILES: &str = "com.docker.compose.project.config_files";
 const LABEL_WORKING_DIR: &str = "com.docker.compose.project.working_dir";
 
-/// Per-container resource history.
+/// Seconds the time axis of the Docker graphs counts in: the engine streams stats once a second.
+pub const STATS_STEP: f32 = 1.0;
+
+/// How a stats message came: what the stamp of its sample is worked out from (rules 60, 64).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Arrival {
+    /// The engine's `preread`: when it took the message before this one (`None` in a stream's
+    /// first message, or when it sends none).
+    pub preread: Option<f64>,
+    /// The first message of a stats stream (a container started, unpaused, a reconnect).
+    pub fresh: bool,
+    /// When it came, on TMOP's suspend-counting sample clock ([`crate::metrics::sample_time`]),
+    /// in seconds: the time of a message the engine stamped no `read` on.
+    pub local: f64,
+}
+
+/// The clock a stamp was read from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StampSource {
+    Engine(f64),
+    Local(f64),
+}
+
+/// Where the newest sample of a container sits (for the next one's stamp).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StampState {
+    /// Its time on the graph's axis.
+    t: f64,
+    source: StampSource,
+}
+
+/// The stamp of a stats sample taken at the engine's `read` (else at `arrival.local`), after the
+/// sample of `prev` (rules 60 and 64). Its time on the axis follows the engine's clock and never
+/// goes back: a step back of that clock, or a change between the engine's clock and the local one,
+/// puts it one [`STATS_STEP`] after the one before, after a gap. A gap also lies before it when it
+/// is the first of a new stream, when a message was missed (its `preread` is not the `read` of the
+/// one before), or when it is late (more than 1.5 steps plus [`GAP_SLACK`] after the one before).
+pub fn stats_stamp(prev: Option<&StampState>, read: Option<f64>, arrival: Arrival) -> (Stamp, StampState) {
+    let source = match read {
+        Some(r) if r.is_finite() => StampSource::Engine(r),
+        _ => StampSource::Local(arrival.local),
+    };
+    let Some(p) = prev else {
+        let t = match source {
+            StampSource::Engine(v) | StampSource::Local(v) => v,
+        };
+        return (Stamp { t, gap: false }, StampState { t, source });
+    };
+    let step = STATS_STEP as f64;
+    let (t, gap) = match (p.source, source) {
+        (StampSource::Engine(a), StampSource::Engine(b)) | (StampSource::Local(a), StampSource::Local(b)) if b > a && (b - a).is_finite() => {
+            let dt = b - a;
+            let missed = matches!((p.source, arrival.preread), (StampSource::Engine(a), Some(pre)) if (pre - a).abs() > 1e-3);
+            (p.t + dt, arrival.fresh || missed || dt > 1.5 * step + GAP_SLACK)
+        }
+        _ => (p.t + step, true),
+    };
+    (Stamp { t, gap }, StampState { t, source })
+}
+
+/// Slack on top of 1.5 stats intervals before a sample counts as late (a gap).
+pub const GAP_SLACK: f64 = 0.25;
+
+/// Per-container resource history: one value per stats sample in each series, and the time of
+/// each in `times` (#256), so the graphs place them by time with a gap where samples are missing.
 #[derive(Clone, Debug)]
 pub struct ContainerStats {
+    /// The newest sample; all `None` while the container is not tracked (stopped, paused).
     pub last: StatsSample,
     pub cpu: Series,
     pub mem_pct: Series,
@@ -81,7 +168,12 @@ pub struct ContainerStats {
     pub net_tx: Series,
     pub blk_read: Series,
     pub blk_write: Series,
+    /// When each sample was taken, oldest first, on the axis of [`stats_stamp`].
+    pub times: VecDeque<Stamp>,
+    stamp: Option<StampState>,
     pub updated: Option<Instant>,
+    /// A stats stream runs for it; its newest sample counts in the totals.
+    pub tracked: bool,
 }
 
 impl Default for ContainerStats {
@@ -94,25 +186,48 @@ impl Default for ContainerStats {
             net_tx: Series::new(HISTORY_LEN),
             blk_read: Series::new(HISTORY_LEN),
             blk_write: Series::new(HISTORY_LEN),
+            times: VecDeque::with_capacity(HISTORY_LEN),
+            stamp: None,
             updated: None,
+            tracked: false,
         }
     }
 }
 
 impl ContainerStats {
-    fn push(&mut self, s: StatsSample, now: Instant) {
-        self.cpu.push(s.cpu_pct);
-        self.mem_pct.push(s.mem_pct);
-        self.net_rx.push(s.net_rx_bps as f32);
-        self.net_tx.push(s.net_tx_bps as f32);
-        self.blk_read.push(s.blk_read_bps as f32);
-        self.blk_write.push(s.blk_write_bps as f32);
+    /// Adds a sample (no reading is NaN in the series, a gap) with its time.
+    pub fn push(&mut self, s: StatsSample, arrival: Arrival, now: Instant) {
+        self.cpu.push(s.cpu().graph());
+        self.mem_pct.push(s.mem_pct().graph());
+        self.net_rx.push(s.net_rx().graph());
+        self.net_tx.push(s.net_tx().graph());
+        self.blk_read.push(s.blk_read().graph());
+        self.blk_write.push(s.blk_write().graph());
+        let (stamp, state) = stats_stamp(self.stamp.as_ref(), s.read, arrival);
+        if self.times.len() >= HISTORY_LEN {
+            self.times.pop_front();
+        }
+        self.times.push_back(stamp);
+        self.stamp = Some(state);
         self.last = s;
         self.updated = Some(now);
     }
+
+    /// Where the samples sit in time, in steps of [`STATS_STEP`].
+    pub fn clock(&self) -> Option<Clock<'_>> {
+        Clock::new(&self.times, STATS_STEP)
+    }
+
+    /// The container is no longer tracked: no newest sample; the history stays, and the next
+    /// sample (a new stream) comes after a gap.
+    fn untrack(&mut self) {
+        self.last = StatsSample::default();
+        self.tracked = false;
+    }
 }
 
-/// Engine-wide totals over time.
+/// Engine-wide totals over time, one value per poll in each series and its time in `times` (on
+/// TMOP's sample clock, so a sleep or a pause of the poll is a gap).
 #[derive(Clone, Debug)]
 pub struct TotalsHistory {
     pub cpu: Series,
@@ -122,12 +237,40 @@ pub struct TotalsHistory {
     pub net_tx: Series,
     pub blk_read: Series,
     pub blk_write: Series,
+    pub times: VecDeque<Stamp>,
 }
 
 impl Default for TotalsHistory {
     fn default() -> Self {
         let s = || Series::new(HISTORY_LEN);
-        Self { cpu: s(), mem_used: s(), net_rx: s(), net_tx: s(), blk_read: s(), blk_write: s() }
+        Self { cpu: s(), mem_used: s(), net_rx: s(), net_tx: s(), blk_read: s(), blk_write: s(), times: VecDeque::with_capacity(HISTORY_LEN) }
+    }
+}
+
+impl TotalsHistory {
+    /// Adds the totals of one poll taken at `t` seconds of the sample clock.
+    pub fn push(&mut self, t: &Totals, at: f64) {
+        self.cpu.push(t.cpu().graph());
+        self.mem_used.push(t.mem_used().graph());
+        self.net_rx.push(t.net_rx().graph());
+        self.net_tx.push(t.net_tx().graph());
+        self.blk_read.push(t.blk_read().graph());
+        self.blk_write.push(t.blk_write().graph());
+        let prev = self.times.back().map(|s| s.t);
+        // The poll runs every STATS_INTERVAL; the same rule as a container's samples.
+        let (t_axis, gap) = match prev {
+            None => (at, false),
+            Some(p) if at > p => (at, at - p > 1.5 * STATS_INTERVAL.as_secs_f64() + GAP_SLACK),
+            Some(p) => (p + STATS_STEP as f64, true),
+        };
+        if self.times.len() >= HISTORY_LEN {
+            self.times.pop_front();
+        }
+        self.times.push_back(Stamp { t: t_axis, gap });
+    }
+
+    pub fn clock(&self) -> Option<Clock<'_>> {
+        Clock::new(&self.times, STATS_STEP)
     }
 }
 
@@ -1134,9 +1277,17 @@ fn sync_stats(p: &Poller) {
     }
 
     let mut s = lock(&p.inner.shared);
-    s.stats.retain(|id, _| tracked.contains(id));
+    // A container that stops or pauses keeps its history while it exists (#256): when it runs
+    // again its samples continue after a gap, instead of the graphs starting over.
+    let existing: HashSet<String> = s.containers.iter().map(|c| c.id.clone()).collect();
+    s.stats.retain(|id, _| tracked.contains(id) || existing.contains(id));
+    for (id, st) in s.stats.iter_mut() {
+        if !tracked.contains(id) {
+            st.untrack();
+        }
+    }
     for id in &tracked {
-        s.stats.entry(id.clone()).or_default();
+        s.stats.entry(id.clone()).or_default().tracked = true;
     }
 }
 
@@ -1148,19 +1299,50 @@ fn abort_stats(stats: &Mutex<HashMap<String, JoinHandle<()>>>) {
 
 async fn stats_task(docker: Docker, id: String, gen: u64, inner: Arc<Inner>) {
     let mut stream = Box::pin(docker.stats(&id, Some(StatsOptions { stream: true, one_shot: false })));
-    let mut prev: Option<PrevStats> = None;
+    let mut reader = StatsReader::default();
     while let Some(item) = stream.next().await {
         if !is_current(&inner, gen) {
             return;
         }
         let Ok(resp) = item else { return };
         let now = Instant::now();
-        let (sample, next) = sample_from_stats(&resp, prev.as_ref(), now);
-        prev = Some(next);
+        let Some((sample, arrival)) = reader.read(&resp, now, crate::metrics::sample_time::now().as_secs_f64()) else { continue };
         if let Some(entry) = lock(&inner.shared).stats.get_mut(&id) {
-            entry.push(sample, now);
+            entry.push(sample, arrival, now);
         }
     }
+}
+
+/// Turns the messages of one stats stream into samples (#256): keeps the counters of the message
+/// before for the rates, and skips messages that are not samples.
+#[derive(Debug, Default)]
+pub struct StatsReader {
+    prev: Option<PrevStats>,
+}
+
+impl StatsReader {
+    /// The sample of `resp`, which came at `now` (`local` seconds on the sample clock), and how it
+    /// came; `None` for a message that carries no stats (the engine sends such empty messages for
+    /// a container that has stopped).
+    pub fn read(&mut self, resp: &api::ContainerStatsResponse, now: Instant, local: f64) -> Option<(StatsSample, Arrival)> {
+        if is_empty_stats(resp) {
+            return None;
+        }
+        let fresh = self.prev.is_none();
+        let (sample, next) = sample_from_stats(resp, self.prev.as_ref(), now);
+        self.prev = Some(next);
+        let preread = resp.preread.as_deref().and_then(parse_engine_time);
+        Some((sample, Arrival { preread, fresh, local }))
+    }
+}
+
+/// A message without a sample: no time stamp from the engine and no CPU or memory figures (what
+/// the engine sends for a container that is not running).
+fn is_empty_stats(resp: &api::ContainerStatsResponse) -> bool {
+    let no_read = resp.read.as_deref().and_then(parse_engine_time).is_none();
+    let no_cpu = resp.cpu_stats.as_ref().and_then(|c| c.cpu_usage.as_ref()).and_then(|u| u.total_usage).is_none_or(|u| u == 0);
+    let no_mem = resp.memory_stats.as_ref().and_then(|m| m.usage).is_none();
+    no_read && no_cpu && no_mem
 }
 
 fn publish_totals(inner: &Inner) {
@@ -1175,21 +1357,11 @@ fn publish_totals(inner: &Inner) {
             }
         }
         t.stopped = t.containers - t.running - t.paused;
-        for st in s.stats.values() {
-            t.cpu_pct += st.last.cpu_pct;
-            t.mem_used += st.last.mem_used;
-            t.net_rx_bps += st.last.net_rx_bps;
-            t.net_tx_bps += st.last.net_tx_bps;
-            t.blk_read_bps += st.last.blk_read_bps;
-            t.blk_write_bps += st.last.blk_write_bps;
-        }
-        let h = &mut s.totals_hist;
-        h.cpu.push(t.cpu_pct);
-        h.mem_used.push(t.mem_used as f32);
-        h.net_rx.push(t.net_rx_bps as f32);
-        h.net_tx.push(t.net_tx_bps as f32);
-        h.blk_read.push(t.blk_read_bps as f32);
-        h.blk_write.push(t.blk_write_bps as f32);
+        // The tracked containers: those with a stats stream (an untracked one keeps its history
+        // but has no newest sample, and is not running).
+        let tracked: Vec<&StatsSample> = s.stats.values().filter(|st| st.tracked).map(|st| &st.last).collect();
+        let t = t.sum(tracked);
+        s.totals_hist.push(&t, crate::metrics::sample_time::now().as_secs_f64());
         s.totals = t;
         s.stats_seq += 1;
     }
@@ -1522,19 +1694,30 @@ pub fn map_info(info: &api::SystemInfo, version: Option<&api::SystemVersion>) ->
     }
 }
 
-/// Counters from the previous stats sample of one container, for rates.
+/// Counters from the previous stats message of one container, for rates; `None` where that
+/// message did not carry them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PrevStats {
-    pub net_rx: u64,
-    pub net_tx: u64,
-    pub blk_read: u64,
-    pub blk_write: u64,
+    pub net_rx: Option<u64>,
+    pub net_tx: Option<u64>,
+    pub blk_read: Option<u64>,
+    pub blk_write: Option<u64>,
+    /// The engine's `read` stamp of that message (seconds since 1970).
+    pub read: Option<f64>,
+    /// When it came (for an engine that stamps no `read`).
     pub at: Option<Instant>,
 }
 
-/// Converts one stats response into a sample. Returns the sample and the counters to keep for
-/// the next call. CPU uses the response's own `precpu_stats`; rates need `prev`, so the first
-/// sample reports zero rates.
+/// Converts one stats message into a sample (rule 63). Returns the sample and the counters to keep
+/// for the next call.
+///
+/// * CPU: the engine's own pair, `cpu_stats` against `precpu_stats` (its reading of the message
+///   before), so the share covers the engine's interval. The first message of a stream has no
+///   `precpu_stats` (or zeros): no reading.
+/// * Network and block I/O: rates of the counters against those of the message before (`prev`),
+///   over the time between the engine's `read` stamps of the two; only where a message has no
+///   stamp, over the time between their arrival (`now`). The first message: no reading.
+/// * A figure the message does not carry is no reading, never 0.
 pub fn sample_from_stats(
     cur: &api::ContainerStatsResponse,
     prev: Option<&PrevStats>,
@@ -1542,10 +1725,8 @@ pub fn sample_from_stats(
 ) -> (StatsSample, PrevStats) {
     let cpu = cur.cpu_stats.as_ref();
     let precpu = cur.precpu_stats.as_ref();
-    let total = |c: Option<&api::ContainerCpuStats>| {
-        c.and_then(|c| c.cpu_usage.as_ref()).and_then(|u| u.total_usage).unwrap_or(0)
-    };
-    let system = |c: Option<&api::ContainerCpuStats>| c.and_then(|c| c.system_cpu_usage).unwrap_or(0);
+    let total = |c: Option<&api::ContainerCpuStats>| c.and_then(|c| c.cpu_usage.as_ref()).and_then(|u| u.total_usage);
+    let system = |c: Option<&api::ContainerCpuStats>| c.and_then(|c| c.system_cpu_usage);
     let online = cpu
         .and_then(|c| c.online_cpus)
         .filter(|n| *n > 0)
@@ -1560,57 +1741,44 @@ pub fn sample_from_stats(
     let cpu_pct = cpu_percent(total(cpu), total(precpu), system(cpu), system(precpu), online);
 
     let mem = cur.memory_stats.as_ref();
-    let usage = mem.and_then(|m| m.usage).unwrap_or(0);
-    let cache = mem
-        .and_then(|m| m.stats.as_ref())
-        .and_then(|s| s.get("inactive_file").or_else(|| s.get("cache")).copied())
-        .unwrap_or(0);
-    let mem_used = usage.saturating_sub(cache);
-    let mem_limit = mem.and_then(|m| m.limit).unwrap_or(0);
-    let mem_pct = if mem_limit > 0 { (mem_used as f64 * 100.0 / mem_limit as f64) as f32 } else { 0.0 };
+    // Page cache the kernel can drop is not counted as used (as `docker stats` does); a message
+    // without the figure counts all of the usage.
+    let cache = mem.and_then(|m| m.stats.as_ref()).and_then(|s| s.get("inactive_file").or_else(|| s.get("cache")).copied()).unwrap_or(0);
+    let mem_used = mem.and_then(|m| m.usage).map(|u| u.saturating_sub(cache));
+    let mem_limit = mem.and_then(|m| m.limit).filter(|l| *l > 0);
+    let mem_pct = mem_used.zip(mem_limit).map(|(u, l)| (u as f64 * 100.0 / l as f64) as f32);
 
-    let (net_rx, net_tx) = cur.networks.as_ref().map_or((0, 0), |nets| {
-        nets.values().fold((0u64, 0u64), |(rx, tx), n| {
-            (rx + n.rx_bytes.unwrap_or(0), tx + n.tx_bytes.unwrap_or(0))
+    // Summed over the interfaces; no reading when the message has none (no networking) or one
+    // lacks a counter.
+    let net = |f: fn(&api::ContainerNetworkStats) -> Option<u64>| cur.networks.as_ref().filter(|n| !n.is_empty()).and_then(|nets| nets.values().map(f).sum::<Option<u64>>());
+    let (net_rx, net_tx) = (net(|n| n.rx_bytes), net(|n| n.tx_bytes));
+    let blk = |want: &str| {
+        cur.blkio_stats.as_ref().and_then(|b| b.io_service_bytes_recursive.as_ref()).and_then(|entries| {
+            entries.iter().filter(|e| e.op.as_deref().is_some_and(|op| op.eq_ignore_ascii_case(want))).map(|e| e.value).sum::<Option<u64>>()
         })
-    });
-    let (blk_read, blk_write) = cur
-        .blkio_stats
-        .as_ref()
-        .and_then(|b| b.io_service_bytes_recursive.as_ref())
-        .map_or((0, 0), |entries| {
-            entries.iter().fold((0u64, 0u64), |(r, w), e| {
-                let v = e.value.unwrap_or(0);
-                match e.op.as_deref() {
-                    Some(op) if op.eq_ignore_ascii_case("read") => (r + v, w),
-                    Some(op) if op.eq_ignore_ascii_case("write") => (r, w + v),
-                    _ => (r, w),
-                }
-            })
-        });
-
-    let dt = prev.and_then(|p| p.at).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
-    let (net_rx_bps, net_tx_bps, blk_read_bps, blk_write_bps) = match prev {
-        Some(p) => (
-            rate(net_rx, p.net_rx, dt),
-            rate(net_tx, p.net_tx, dt),
-            rate(blk_read, p.blk_read, dt),
-            rate(blk_write, p.blk_write, dt),
-        ),
-        None => (0.0, 0.0, 0.0, 0.0),
     };
+    let (blk_read, blk_write) = (blk("read"), blk("write"));
+
+    let read = cur.read.as_deref().and_then(parse_engine_time);
+    // The interval: between the engine's stamps; between arrivals only without them.
+    let dt = prev.and_then(|p| match (read, p.read) {
+        (Some(a), Some(b)) => Some(a - b),
+        _ => p.at.map(|t| now.saturating_duration_since(t).as_secs_f64()),
+    });
+    let prev_counter = |f: fn(&PrevStats) -> Option<u64>| prev.and_then(f);
     let sample = StatsSample {
         cpu_pct,
         mem_used,
         mem_limit,
         mem_pct,
-        net_rx_bps,
-        net_tx_bps,
-        blk_read_bps,
-        blk_write_bps,
-        pids: cur.pids_stats.as_ref().and_then(|p| p.current).unwrap_or(0),
+        net_rx_bps: rate(net_rx, prev_counter(|p| p.net_rx), dt),
+        net_tx_bps: rate(net_tx, prev_counter(|p| p.net_tx), dt),
+        blk_read_bps: rate(blk_read, prev_counter(|p| p.blk_read), dt),
+        blk_write_bps: rate(blk_write, prev_counter(|p| p.blk_write), dt),
+        pids: cur.pids_stats.as_ref().and_then(|p| p.current),
+        read,
     };
-    let next = PrevStats { net_rx, net_tx, blk_read, blk_write, at: Some(now) };
+    let next = PrevStats { net_rx, net_tx, blk_read, blk_write, read, at: Some(now) };
     (sample, next)
 }
 
@@ -1837,17 +2005,250 @@ mod tests {
         };
         let t0 = Instant::now();
         let (first, prev) = sample_from_stats(&stats(3000, 4000), None, t0);
-        assert!((first.cpu_pct - 100.0).abs() < 1e-3, "500 / 2000 * 4 * 100");
-        assert_eq!(first.mem_used, 400, "usage minus inactive file");
-        assert!((first.mem_pct - 40.0).abs() < 1e-4);
-        assert_eq!(first.net_rx_bps, 0.0, "no rate without a previous sample");
-        assert_eq!(first.pids, 7);
+        assert!((first.cpu_pct.unwrap() - 100.0).abs() < 1e-3, "500 / 2000 * 4 * 100");
+        assert_eq!(first.mem_used, Some(400), "usage minus inactive file");
+        assert!((first.mem_pct.unwrap() - 40.0).abs() < 1e-4);
+        assert_eq!(first.net_rx_bps, None, "no rate without a previous sample (never 0)");
+        assert_eq!(first.blk_write_bps, None);
+        assert_eq!(first.pids, Some(7));
+        assert_eq!(first.read, None, "no read stamp in this message");
 
+        // Without engine stamps: over the time between arrivals.
         let (second, _) = sample_from_stats(&stats(5000, 8000), Some(&prev), t0 + Duration::from_secs(2));
-        assert!((second.net_rx_bps - 1000.0).abs() < 1e-6, "(5000 - 3000) / 2 s");
-        assert!((second.net_tx_bps - 500.0).abs() < 1e-6);
-        assert!((second.blk_read_bps - 2000.0).abs() < 1e-6, "(8000 - 4000) / 2 s");
-        assert_eq!(second.blk_write_bps, 0.0);
+        assert!((second.net_rx_bps.unwrap() - 1000.0).abs() < 1e-6, "(5000 - 3000) / 2 s");
+        assert!((second.net_tx_bps.unwrap() - 500.0).abs() < 1e-6);
+        assert!((second.blk_read_bps.unwrap() - 2000.0).abs() < 1e-6, "(8000 - 4000) / 2 s");
+        assert_eq!(second.blk_write_bps, Some(0.0), "read both times, nothing moved: 0");
+    }
+
+    /// A stats message as the engine streams it: stamps, counters, CPU readings.
+    fn message(read: &str, preread: &str, cpu: (u64, u64), precpu: Option<(u64, u64)>, rx: u64) -> api::ContainerStatsResponse {
+        let c = |(total, system): (u64, u64)| api::ContainerCpuStats {
+            cpu_usage: Some(api::ContainerCpuUsage { total_usage: Some(total), ..Default::default() }),
+            system_cpu_usage: Some(system),
+            online_cpus: Some(2),
+            ..Default::default()
+        };
+        api::ContainerStatsResponse {
+            read: Some(read.into()),
+            preread: Some(preread.into()),
+            cpu_stats: Some(c(cpu)),
+            // The first message of a stream: zeros, as the engine sends them.
+            precpu_stats: Some(precpu.map(c).unwrap_or_default()),
+            memory_stats: Some(api::ContainerMemoryStats { usage: Some(1000), limit: Some(4000), ..Default::default() }),
+            networks: Some(HashMap::from([("eth0".to_string(), api::ContainerNetworkStats { rx_bytes: Some(rx), tx_bytes: Some(0), ..Default::default() })])),
+            ..Default::default()
+        }
+    }
+
+    /// Rule 63: the rates run over the engine's own interval (its `read` stamps), not over when
+    /// the messages came: two messages taken 1 s apart that arrive 3 s apart (a busy machine) give
+    /// the counters' change per engine second. The first message has no CPU share and no rates.
+    #[test]
+    fn rates_use_the_engines_read_stamps() {
+        let t0 = Instant::now();
+        let mut reader = StatsReader::default();
+        let zero = "0001-01-01T00:00:00Z";
+        let (first, a) = reader.read(&message("2026-12-14T10:00:00.000000000Z", zero, (500, 10_000), None, 1000), t0, 50.0).expect("a sample");
+        assert_eq!((first.cpu_pct, first.net_rx_bps), (None, None), "the first message: no reading, never 0");
+        assert_eq!((first.mem_used, first.mem_pct), (Some(1000), Some(25.0)), "what one message holds is there");
+        assert_eq!((a.fresh, a.preread), (true, None));
+        let (second, b) = reader
+            .read(&message("2026-12-14T10:00:01.000000000Z", "2026-12-14T10:00:00.000000000Z", (1500, 14_000), Some((500, 10_000)), 3000), t0 + Duration::from_secs(3), 53.0)
+            .expect("a sample");
+        assert_eq!(second.net_rx_bps, Some(2000.0), "(3000 - 1000) B over the engine's 1 s, not the 3 s between arrivals");
+        assert_eq!(second.cpu_pct, Some(50.0), "1000 / 4000 * 2 CPUs * 100");
+        assert!(!b.fresh);
+        assert_eq!(b.preread, parse_engine_time("2026-12-14T10:00:00Z"));
+        // The engine's message for a stopped container carries no stats: no sample.
+        let empty = api::ContainerStatsResponse { read: Some(zero.into()), preread: Some(zero.into()), ..Default::default() };
+        assert_eq!(reader.read(&empty, t0 + Duration::from_secs(4), 54.0), None);
+    }
+
+    /// A message without a figure gives no reading for it, never 0 (rule 63).
+    #[test]
+    fn a_missing_figure_is_no_reading() {
+        let t0 = Instant::now();
+        let bare = api::ContainerStatsResponse { read: Some("2026-12-14T10:00:00Z".into()), ..Default::default() };
+        let (s, prev) = sample_from_stats(&bare, None, t0);
+        assert_eq!(s, StatsSample { read: parse_engine_time("2026-12-14T10:00:00Z"), ..Default::default() });
+        let (s, _) = sample_from_stats(&bare, Some(&prev), t0 + Duration::from_secs(1));
+        assert_eq!((s.cpu_pct, s.mem_used, s.mem_limit, s.mem_pct, s.net_rx_bps, s.blk_read_bps, s.pids), (None, None, None, None, None, None, None));
+        // A limit of 0 is no limit: no share of it.
+        let mut m = message("2026-12-14T10:00:00Z", "2026-12-14T09:59:59Z", (1, 1), Some((1, 0)), 0);
+        m.memory_stats = Some(api::ContainerMemoryStats { usage: Some(10), limit: Some(0), ..Default::default() });
+        let (s, _) = sample_from_stats(&m, None, t0);
+        assert_eq!((s.mem_used, s.mem_limit, s.mem_pct), (Some(10), None, None));
+        // An interface without a counter: no network reading.
+        m.networks = Some(HashMap::from([("eth0".to_string(), api::ContainerNetworkStats { rx_bytes: None, tx_bytes: Some(5), ..Default::default() })]));
+        let (s, p) = sample_from_stats(&m, None, t0);
+        assert_eq!((p.net_rx, p.net_tx), (None, Some(5)));
+        assert_eq!(s.net_tx_bps, None, "first message");
+    }
+
+    /// Rule 64 at the named cases: steady messages are one run; a missed message, a late one, a
+    /// new stream (stop/start, pause, reconnect) and the engine's clock going back are gaps, and the
+    /// axis never goes back.
+    #[test]
+    fn stats_stamps_break_where_samples_are_missing() {
+        let eng = |t: f64, pre: Option<f64>, fresh: bool| (Some(t), Arrival { preread: pre, fresh, local: 0.0 });
+        let run = |msgs: &[(Option<f64>, Arrival)]| {
+            let mut st: Option<StampState> = None;
+            msgs.iter()
+                .map(|(r, a)| {
+                    let (s, next) = stats_stamp(st.as_ref(), *r, *a);
+                    st = Some(next);
+                    s
+                })
+                .collect::<Vec<_>>()
+        };
+        let steady = run(&[eng(100.0, None, true), eng(101.0, Some(100.0), false), eng(102.02, Some(101.0), false)]);
+        assert_eq!(steady.iter().map(|s| s.gap).collect::<Vec<_>>(), [false, false, false]);
+        assert_eq!(steady.iter().map(|s| s.t).collect::<Vec<_>>(), [100.0, 101.0, 102.02]);
+        let missed = run(&[eng(100.0, None, true), eng(102.0, Some(101.0), false)]);
+        assert!(missed[1].gap, "the message of 101 s never came");
+        let late = run(&[eng(100.0, None, true), eng(101.9, Some(100.0), false)]);
+        assert!(late[1].gap, "1.9 s after the one before");
+        let restarted = run(&[eng(100.0, None, true), eng(101.0, None, true)]);
+        assert!(restarted[1].gap, "a new stream");
+        let back = run(&[eng(100.0, None, true), eng(50.0, Some(100.0), false), eng(51.0, Some(50.0), false)]);
+        assert_eq!(back.iter().map(|s| (s.t, s.gap)).collect::<Vec<_>>(), [(100.0, false), (101.0, true), (102.0, false)], "one step on, after a gap");
+        let switched = run(&[eng(100.0, None, true), (None, Arrival { preread: None, fresh: false, local: 7.0 }), (None, Arrival { preread: None, fresh: false, local: 8.0 })]);
+        assert_eq!(switched.iter().map(|s| (s.t, s.gap)).collect::<Vec<_>>(), [(100.0, false), (101.0, true), (102.0, false)], "the local clock, without engine stamps");
+    }
+
+    /// Rules 63, 64 and the graph rules together: a container's CPU graph, fed message by message,
+    /// is one line while the samples come each second, breaks at a 10 s hole and at a stop and
+    /// start, has no point for the first sample of each stream (no reading), and the pointer over
+    /// the hole reads a real sample next to it.
+    #[test]
+    fn a_containers_graph_breaks_where_samples_are_missing() {
+        use crate::ui::graph_map::{self, Placement, TimeAxis, Trace, YScale};
+        use eframe::egui::{pos2, vec2, Rect};
+        let t0 = Instant::now();
+        let mut hist = ContainerStats::default();
+        let mut reader = StatsReader::default();
+        let stamp = |s: f64| fmt_time(1_800_000_000.0 + s);
+        let mut feed = |reader: &mut StatsReader, read: f64, pre: Option<f64>, cpu: u64| {
+            let msg = message(&stamp(read), &pre.map_or("0001-01-01T00:00:00Z".to_string(), stamp), (cpu, read as u64 * 1000 + 1000), pre.map(|p| (cpu.saturating_sub(100), p as u64 * 1000 + 1000)), 0);
+            let (s, a) = reader.read(&msg, t0, 0.0).expect("a sample");
+            hist.push(s, a, t0);
+        };
+        // A stream: 0..4 s; then 10 s without a message (missed), 15..17 s.
+        for k in 0..5 {
+            feed(&mut reader, k as f64, (k > 0).then_some(k as f64 - 1.0), 1000 + 100 * k);
+        }
+        for k in 15..18 {
+            feed(&mut reader, k as f64, Some(k as f64 - 1.0), 1000 + 100 * k);
+        }
+        // Stopped at 17 s, started again: a new stream from 30 s.
+        let mut reader = StatsReader::default();
+        for k in 30..33 {
+            feed(&mut reader, k as f64, (k > 30).then_some(k as f64 - 1.0), 5000 + 100 * k);
+        }
+        assert_eq!(hist.times.iter().map(|s| s.gap).collect::<Vec<_>>(), [false, false, false, false, false, true, false, false, true, false, false]);
+        let first_of_streams: Vec<bool> = hist.cpu.values.iter().map(|v| v.is_nan()).collect();
+        assert_eq!(first_of_streams, [true, false, false, false, false, false, false, false, true, false, false], "no CPU share in a stream's first message");
+        // 1 px per second, 40 px wide: the newest at 40, each sample at its second.
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(40.0, 100.0));
+        let at = Placement { clock: hist.clock(), axis: TimeAxis::new(40.0, 40.0, 1.0, 1), offset: 0.0 };
+        let mut t = Trace::default();
+        graph_map::trace(&mut t, &hist.cpu.values, &at, rect, YScale::new((0.0, 100.0)), false);
+        let xs: Vec<Vec<f32>> = t.iter().map(|(p, _)| p.iter().map(|q| q.x).collect()).collect();
+        assert_eq!(xs, [vec![39.0, 40.0], vec![23.0, 24.0, 25.0], vec![9.0, 10.0, 11.0, 12.0]], "three runs, placed by the engine's time");
+        // The pointer in the hole between 12 and 23 reads the nearer real sample.
+        let h = graph_map::hover(&at, hist.cpu.values.len(), 14.0).expect("a sample");
+        assert_eq!((h.x, graph_map::value_at(&hist.cpu.values, h.age).is_some()), (12.0, true));
+        let h = graph_map::hover(&at, hist.cpu.values.len(), 21.0).expect("a sample");
+        assert_eq!(h.x, 23.0);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(crate::metrics::props::config(256))]
+
+        /// Rule 64 for any stream: the axis rises strictly; a sample is after a gap exactly when it
+        /// is the first of a new stream, a message before it was missed, it came more than 1.5
+        /// steps + 0.25 s after the one before, or the engine's clock went back (worked out here
+        /// from the stamps, the oracle); and a gap never moves a sample by more than one step.
+        #[test]
+        fn stats_stamps_follow_the_engines_clock(steps in proptest::collection::vec((-3.0..4.0f64, proptest::bool::weighted(0.1), proptest::bool::weighted(0.1)), 1..60)) {
+            let mut st: Option<StampState> = None;
+            let mut read = 1_800_000_000.0;
+            let mut last: Option<(f64, f64)> = None; // (engine read, axis t)
+            for (dt, fresh, skip) in steps {
+                let prev_read = read;
+                read += dt;
+                // A skipped message: the engine took one in between that never came.
+                let pre = if skip { prev_read + dt / 2.0 } else { prev_read };
+                let (s, next) = stats_stamp(st.as_ref(), Some(read), Arrival { preread: Some(pre), fresh, local: 0.0 });
+                if let Some((r0, t0)) = last {
+                    proptest::prop_assert!(s.t > t0, "the axis goes on: {} after {}", s.t, t0);
+                    let d = read - r0;
+                    let want_gap = fresh || d <= 0.0 || (pre - r0).abs() > 1e-3 || d > 1.5 + GAP_SLACK;
+                    proptest::prop_assert_eq!(s.gap, want_gap, "step {} pre {} fresh {}", d, pre - r0, fresh);
+                    if d > 0.0 {
+                        proptest::prop_assert!((s.t - t0 - d).abs() < 1e-6, "x follows the engine's time");
+                    } else {
+                        proptest::prop_assert_eq!(s.t - t0, STATS_STEP as f64, "back: one step on");
+                    }
+                }
+                last = Some((read, s.t));
+                st = Some(next);
+            }
+        }
+
+        /// Rule 63 for any pair of messages: rates are finite and never negative, a rate is there
+        /// exactly when both messages carry the counter and the engine's time moved forward, and it
+        /// is the change over the engine's interval.
+        #[test]
+        fn rates_are_counter_changes_over_the_engine_interval(
+            a in proptest::option::of(0u64..1 << 40), b in proptest::option::of(0u64..1 << 40),
+            dt in -2.0..5.0f64, arrival_secs in 0u64..10,
+        ) {
+            let t0 = Instant::now();
+            let base = 1_800_000_000.0;
+            let msg = |rx: Option<u64>, read: f64| api::ContainerStatsResponse {
+                read: Some(fmt_time(read)),
+                networks: rx.map(|rx| HashMap::from([("eth0".to_string(), api::ContainerNetworkStats { rx_bytes: Some(rx), ..Default::default() })])),
+                ..Default::default()
+            };
+            let (_, prev) = sample_from_stats(&msg(a, base), None, t0);
+            let (s, _) = sample_from_stats(&msg(b, base + dt), Some(&prev), t0 + Duration::from_secs(arrival_secs));
+            let engine_dt = parse_engine_time(&fmt_time(base + dt)).unwrap() - parse_engine_time(&fmt_time(base)).unwrap();
+            match (a, b) {
+                (Some(a), Some(b)) if engine_dt > 0.0 && b >= a => {
+                    let r = s.net_rx_bps.expect("a rate");
+                    proptest::prop_assert!(r.is_finite() && r >= 0.0);
+                    proptest::prop_assert!((r - (b - a) as f64 / engine_dt).abs() <= 1e-6 * r.max(1.0));
+                }
+                _ => proptest::prop_assert_eq!(s.net_rx_bps, None),
+            }
+        }
+    }
+
+    /// RFC 3339 with nanoseconds, as the engine writes its stamps.
+    fn fmt_time(secs: f64) -> String {
+        let whole = secs.floor() as i64;
+        let nanos = ((secs - whole as f64) * 1e9).round().min(999_999_999.0) as i64;
+        let (days, rem) = (whole.div_euclid(86_400), whole.rem_euclid(86_400));
+        // Civil date from days since 1970 (inverse of the parser's formula).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+        format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{nanos:09}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+    }
+
+    #[test]
+    fn engine_stamps_round_trip() {
+        for t in [1_797_242_400.0, 1_800_000_000.5, 1_830_000_000.123_456] {
+            assert!((parse_engine_time(&fmt_time(t)).unwrap() - t).abs() < 1e-6, "{}", fmt_time(t));
+        }
     }
 
     #[test]

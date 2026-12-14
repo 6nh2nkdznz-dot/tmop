@@ -15,11 +15,11 @@ use super::{App, Device, FrameData};
 use crate::docker::model::{Container, EngineStatus};
 use crate::metrics::drive_temp::Level as DriveLevel;
 use crate::metrics::reading::{ghz, pct0, Reading, NONE_TEXT};
-use crate::metrics::{Clock, DiskDrive, History, SampleStamps, GpuAdapter, GpuRead, GpuTempKind, Series, SOURCES};
+use crate::metrics::{Clock, DiskDrive, History, SampleStamps, GpuAdapter, GpuRead, GpuTempKind, Series, Stamp, SOURCES};
 use crate::process::{format_bytes, format_rate};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Shape, Stroke};
 use super::widgets::ScrollArea029 as _;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 mod hard_faults;
@@ -93,13 +93,26 @@ pub struct DockerPerfCache {
     pub totals_cpu: Series,
     /// Bytes.
     pub totals_mem: Series,
-    /// CPU series of each tracked container, keyed by full id.
-    pub per_container: Vec<(String, Series)>,
+    /// When each totals sample was taken (#256).
+    pub totals_times: VecDeque<Stamp>,
+    /// CPU series of each container with a history, keyed by full id, and when each sample of it
+    /// was taken.
+    pub per_container: Vec<(String, Series, VecDeque<Stamp>)>,
 }
 
 impl Default for DockerPerfCache {
     fn default() -> Self {
-        Self { stats_seq: 0, totals_cpu: Series::new(2), totals_mem: Series::new(2), per_container: Vec::new() }
+        Self { stats_seq: 0, totals_cpu: Series::new(2), totals_mem: Series::new(2), totals_times: VecDeque::new(), per_container: Vec::new() }
+    }
+}
+
+/// A container's CPU series and when each of its samples was taken.
+type SeriesAt<'a> = (&'a Series, &'a VecDeque<Stamp>);
+
+impl DockerPerfCache {
+    /// Where the totals samples sit in time.
+    fn totals_clock(&self) -> Option<Clock<'_>> {
+        Clock::new(&self.totals_times, crate::docker::backend::STATS_STEP)
     }
 }
 
@@ -179,7 +192,8 @@ impl App {
             stats_seq: s.stats_seq,
             totals_cpu: s.totals_hist.cpu.clone(),
             totals_mem: s.totals_hist.mem_used.clone(),
-            per_container: s.stats.iter().map(|(id, st)| (id.clone(), st.cpu.clone())).collect(),
+            totals_times: s.totals_hist.times.clone(),
+            per_container: s.stats.iter().map(|(id, st)| (id.clone(), st.cpu.clone(), st.times.clone())).collect(),
         };
     }
 
@@ -457,7 +471,7 @@ impl App {
             widgets::text_fit(&p, pos2(r.right() - 12.0, r.top() + title_y), Align2::RIGHT_CENTER, &view.value, theme::mono(12.0), if active { pal.text } else { pal.text_dim }, r.width() - 24.0);
             let spark = Rect::from_min_size(pos2(r.left() + 12.0, r.top() + title_y + 15.0), vec2(r.width() - 24.0, (card_h - title_y - 23.0).min(32.0)));
             if d == Device::Docker {
-                widgets::sparkline_unsynced(&p, spark, &view.lines, 0.12);
+                widgets::sparkline_unsynced(&p, spark, &view.lines, 0.12, self.perf_docker.totals_clock());
             } else {
                 widgets::sparkline_timed(&p, spark, &view.lines, 0.12, view.dashed_second, fd.hist.sample_clock());
             }
@@ -842,20 +856,27 @@ impl App {
                 let snap = &self.docker.ui.snap;
                 let host = if snap.active.is_empty() { "N/A".to_string() } else { snap.active.clone() };
                 let engine = snap.info.as_ref().map(|i| i.server_version.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| "N/A".into());
-                let hd = Head { title: "Docker", sub: format!("Host {host} \u{b7} Engine {engine}"), value: (format!("{:.1}", t.cpu_pct), "% CPU".into()), side: format!("{} / {} running", t.running, t.containers) };
+                // The printed figures are those of the newest drawn totals (rule 31).
+                let (cpu_now, mem_now) = (value_at(&self.perf_docker.totals_cpu, 0), value_at(&self.perf_docker.totals_mem, 0));
+                let hd = Head { title: "Docker", sub: format!("Host {host} \u{b7} Engine {engine}"), value: cpu_now.text_unit(|v| format!("{v:.1}"), "% CPU"), side: format!("{} / {} running", t.running, t.containers) };
                 cy += head(&p, &pal, ix, cy, iw, &hd) + 10.0;
-                let mem_max = snap.info.as_ref().map(|i| i.mem_total as f32).filter(|m| *m > 0.0).unwrap_or(self.perf_docker.totals_mem.max()).max(1.0);
+                let mem_max = snap.info.as_ref().map(|i| i.mem_total as f32).filter(|m| *m > 0.0).unwrap_or(graph_map::peak(&self.perf_docker.totals_mem.values, 0.0)).max(1.0);
                 let lines = [PlotLine::new(&self.perf_docker.totals_cpu, c, (0.0, 100.0)), PlotLine::new(&self.perf_docker.totals_mem, mem_c, (0.0, mem_max))];
-                let readout = |age: usize| format!("{} \u{b7} {:.1}% \u{b7} {}", ago(iv, age), at(&self.perf_docker.totals_cpu, age), format_bytes(at(&self.perf_docker.totals_mem, age) as f64));
-                // Docker stats arrive on their own clock, so the plot does not glide on the sampler's.
-                let still = PlotCtx { phase: 0.0, glide: false, clock: None, ..pc };
+                // Docker totals are placed by when each was taken (#256), on their own clock: the
+                // plot does not glide on the sampler's, and its time labels and readout follow it.
+                let still = PlotCtx { phase: 0.0, glide: false, clock: self.perf_docker.totals_clock(), ..pc };
+                let readout = |age: usize| {
+                    let cpu = value_at(&self.perf_docker.totals_cpu, age).text(|v| format!("{v:.1}%"));
+                    let mem = value_at(&self.perf_docker.totals_mem, age).text(|v| format_bytes(v as f64));
+                    format!("{} \u{b7} {cpu} \u{b7} {mem}", still.ago(age))
+                };
                 let (ph, hover) = plot(ui, &still, "docker", ix, cy, gw, 160.0, 36.0, &percent_labels(), &lines, &readout);
                 if figure {
                     let known = |v: &str| dash_or((v != "N/A").then(|| v.to_string()));
                     let labels = [
                         ("Containers", format!("{} / {} running", t.running, t.containers)),
                         ("Engine", known(&engine)),
-                        ("Runtime", format!("{:.1}% CPU \u{b7} {}", t.cpu_pct, format_bytes(t.mem_used as f64))),
+                        ("Runtime", format!("{} CPU \u{b7} {}", cpu_now.text(|v| format!("{v:.1}%")), mem_now.text(|v| format_bytes(v as f64)))),
                         ("Host", known(&host)),
                     ];
                     figure_at(&p, &pal, Exploded::Docker, ix + gw, cy, 194.0, &labels);
@@ -866,12 +887,12 @@ impl App {
                 cy += 24.0;
                 let facts = vec![
                     ("Containers".to_string(), format!("{} / {}", t.running, t.containers)),
-                    ("CPU".to_string(), format!("{:.1}%", t.cpu_pct)),
-                    ("Memory".to_string(), format_bytes(t.mem_used as f64)),
-                    ("Net rx".to_string(), format_rate(t.net_rx_bps)),
-                    ("Net tx".to_string(), format_rate(t.net_tx_bps)),
-                    ("Disk read".to_string(), format_rate(t.blk_read_bps)),
-                    ("Disk write".to_string(), format_rate(t.blk_write_bps)),
+                    ("CPU".to_string(), cpu_now.text(|v| format!("{v:.1}%"))),
+                    ("Memory".to_string(), mem_now.text(|v| format_bytes(v as f64))),
+                    ("Net rx".to_string(), t.net_rx().text(format_rate)),
+                    ("Net tx".to_string(), t.net_tx().text(format_rate)),
+                    ("Disk read".to_string(), t.blk_read().text(format_rate)),
+                    ("Disk write".to_string(), t.blk_write().text(format_rate)),
                 ];
                 cy += dl(&p, &pal, ix, cy, iw, &facts);
             }
@@ -931,7 +952,7 @@ impl App {
                 Rect::from_min_size(pos2(t.left() + 14.0, t.top() + 28.0), vec2(t.width() - 28.0, 40.0))
             };
             if *d == Device::Docker {
-                widgets::sparkline_unsynced(&p, spark, &view.lines, 0.12);
+                widgets::sparkline_unsynced(&p, spark, &view.lines, 0.12, self.perf_docker.totals_clock());
             } else {
                 widgets::sparkline_timed(&p, spark, &view.lines, 0.12, view.dashed_second, fd.hist.sample_clock());
             }
@@ -1158,10 +1179,10 @@ impl App {
         let pal = fd.pal;
         let blue = fd.metric("docker");
         let snap = &self.docker.ui.snap;
-        let mut cards: Vec<(&Container, Option<&Series>)> = snap
+        let mut cards: Vec<(&Container, Option<SeriesAt<'_>>)> = snap
             .containers
             .iter()
-            .map(|c| (c, self.perf_docker.per_container.iter().find(|(id, _)| *id == c.id).map(|(_, s)| s)))
+            .map(|c| (c, self.perf_docker.per_container.iter().find(|(id, _, _)| *id == c.id).map(|(_, s, t)| (s, t))))
             .collect();
         cards.sort_by_key(|(_, s)| s.is_none());
         if cards.is_empty() {
@@ -1189,13 +1210,13 @@ impl App {
                     widgets::text_fit(&p, pos2(r.left() + 12.0, r.top() + 16.0), Align2::LEFT_CENTER, &c.name, theme::semibold(13.0), name_color, cw - 110.0);
                     p.text(pos2(r.right() - 12.0, r.top() + 16.0), Align2::RIGHT_CENTER, c.state.label(), theme::ui(11.5), if running { blue } else { pal.text_dim });
                     let line = match snap.stats_last.get(&c.id) {
-                        Some(s) if running => format!("CPU {:.1}%   Mem {}", s.cpu_pct, format_bytes(s.mem_used as f64)),
+                        Some(s) if running => format!("CPU {}   Mem {}", s.cpu().text(|v| format!("{v:.1}%")), s.mem_used().text(|v| format_bytes(v as f64))),
                         _ => c.status.clone(),
                     };
                     widgets::text_fit(&p, pos2(r.left() + 12.0, r.top() + 38.0), Align2::LEFT_CENTER, &line, theme::mono(11.0), pal.text_faint, cw - 24.0);
-                    if let (true, Some(s)) = (running, *series) {
+                    if let (true, Some((s, times))) = (running, *series) {
                         let gr = Rect::from_min_max(pos2(r.left() + 12.0, r.top() + 54.0), pos2(r.right() - 12.0, r.bottom() - 12.0));
-                        widgets::sparkline_unsynced(&p, gr, &[(s, blue, (0.0, 100.0))], 0.12);
+                        widgets::sparkline_unsynced(&p, gr, &[(s, blue, (0.0, 100.0))], 0.12, Clock::new(times, crate::docker::backend::STATS_STEP));
                     }
                 }
             });

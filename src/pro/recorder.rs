@@ -248,8 +248,11 @@ impl Recorder {
         let mut rec = Record::from_snapshot(snap, rows);
         if let Some(t) = self.docker {
             rec.docker_running = t.running as u32;
-            rec.docker_cpu = t.cpu_pct;
-            rec.docker_mem = t.mem_used;
+            // TODO(#256 follow-up): these columns hold a number in every file so far, so a total
+            // without a reading (rule 65) is still written as 0 here; an empty cell needs the
+            // recording format to change.
+            rec.docker_cpu = t.cpu_pct.unwrap_or(0.0);
+            rec.docker_mem = t.mem_used.unwrap_or(0);
         }
         self.track_processes(&rec.time, rows);
         if let Some(f) = &mut self.file {
@@ -602,7 +605,7 @@ mod tests {
         let path = rec.start(None).unwrap();
         assert!(rec.is_recording());
         rec.on_sample(&snap(2, 6.0), &[row(10, "a.exe", 1.0), row(11, "b.exe", 2.0)]);
-        rec.docker = Some(Totals { running: 2, cpu_pct: 7.5, mem_used: 100, ..Default::default() });
+        rec.docker = Some(Totals { running: 2, cpu_pct: Some(7.5), mem_used: Some(100), ..Default::default() });
         rec.on_sample(&snap(3, 7.0), &[row(11, "b.exe", 2.0)]);
         assert_eq!(rec.ring.back().map(|r| (r.docker_running, r.docker_cpu, r.docker_mem)), Some((2, 7.5, 100)));
         assert!(rec.events.iter().any(|e| e.kind == EventKind::Started && e.text.starts_with("b.exe")));
