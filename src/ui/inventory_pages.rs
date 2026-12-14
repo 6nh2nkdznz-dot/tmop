@@ -144,6 +144,13 @@ impl AppHistory {
         let mut next = HashMap::with_capacity(rows.len());
         for r in rows.iter().filter(|r| r.pid != 0 && r.pid != 4) {
             let e = self.apps.entry(r.name.to_lowercase()).or_insert_with(|| HistoryEntry { name: r.name.clone(), ..Default::default() });
+            let known = self.seen.get(&r.pid).is_some_and(|(ct, _)| *ct == r.create_time);
+            // A process seen for the first time may have no rate yet (the first sample after
+            // start has none for any process): that is not a figure TMOP cannot read, so it adds
+            // nothing rather than making the app's I/O a lower bound for good (rule 47).
+            if known || r.io_bps.is_some() {
+                e.io_bytes = e.io_bytes.sum(Total::of(r.io_bps.map(|b| b * dt)));
+            }
             match self.seen.get(&r.pid) {
                 Some((ct, prev)) if *ct == r.create_time => e.cpu_time = e.cpu_time.sum(Total::of(r.cpu_time.zip(*prev).map(|(now, before)| now.saturating_sub(before) as f64))),
                 _ => {
@@ -158,7 +165,6 @@ impl AppHistory {
                     e.path = p.clone();
                 }
             }
-            e.io_bytes = e.io_bytes.sum(Total::of(r.io_bps.map(|b| b * dt)));
             e.peak_memory = e.peak_memory.max(Total::of_reading(r.memory()));
             e.running += 1;
             e.last_seen = Some(Instant::now());
@@ -547,10 +553,10 @@ impl App {
         let mut order: Vec<usize> = (0..list.len()).filter(|i| table::matches(&st.filter, &[&list[*i].name, &list[*i].path])).collect();
         st.sort(&list, &mut order, |a, b, col| match col {
             0 => cmp_str(&a.name, &b.name),
-            // No reading sorts below every figure (rule 48).
-            1 => a.cpu_time.key().total_cmp(&b.cpu_time.key()),
-            2 => a.io_bytes.key().total_cmp(&b.io_bytes.key()),
-            3 => a.peak_memory.key().total_cmp(&b.peak_memory.key()),
+            // No reading after every figure, whichever the direction (rule 48).
+            1 => a.cpu_time.table_order(b.cpu_time, st.desc),
+            2 => a.io_bytes.table_order(b.io_bytes, st.desc),
+            3 => a.peak_memory.table_order(b.peak_memory, st.desc),
             4 => a.launches.cmp(&b.launches),
             5 => a.running.cmp(&b.running),
             _ => cmp_str(&a.path, &b.path),
@@ -741,9 +747,9 @@ impl App {
             0 => cmp_str(&a.user, &b.user),
             1 => a.session.cmp(&b.session),
             2 => a.procs.cmp(&b.procs),
-            3 | 6 => a.cpu.key().total_cmp(&b.cpu.key()),
-            4 => a.mem.key().total_cmp(&b.mem.key()),
-            5 => a.io.key().total_cmp(&b.io.key()),
+            3 | 6 => a.cpu.table_order(b.cpu, stt.desc),
+            4 => a.mem.table_order(b.mem, stt.desc),
+            5 => a.io.table_order(b.io, stt.desc),
             _ => a.is_active().cmp(&b.is_active()),
         });
 
@@ -1139,6 +1145,28 @@ mod tests {
         h.update(&[row(11, "A.exe", 2, 90), ProcessRow { pid: 12, name: "a.exe".into(), create_time: 3, ..Default::default() }], 1.0);
         let e = &h.apps["a.exe"];
         assert_eq!((e.cpu_time.value(), e.cpu_time.partial(), e.peak_memory.partial()), (Some(540.0), true, true));
+    }
+
+    /// The first sample after start has no rates for any process (rule 46): that is not a figure
+    /// TMOP cannot read, so the I/O of the apps running at start is not a lower bound ("≥") for
+    /// good. A process whose I/O stays unreadable after it was first seen makes it one.
+    #[test]
+    fn the_first_sample_does_not_make_every_app_a_lower_bound() {
+        let mut h = AppHistory::default();
+        let first = |pid, ct| ProcessRow { io_bps: None, ..row(pid, "a.exe", ct, 1000) };
+        h.update(&[first(10, 1), ProcessRow { name: "b.exe".into(), ..first(20, 2) }], 1.0);
+        h.update(&[row(10, "a.exe", 1, 1500), row(20, "b.exe", 2, 1500)], 1.0);
+        for app in ["a.exe", "b.exe"] {
+            let e = &h.apps[app];
+            assert_eq!((e.io_bytes.value(), e.io_bytes.complete()), (Some(100.0), true), "{app}");
+            assert!(!e.io_bytes.text(|v| format!("{v}")).starts_with('\u{2265}'));
+        }
+        // Another account's process, unreadable on every sample: a lower bound from its second.
+        let blind = ProcessRow { pid: 30, name: "a.exe".into(), create_time: 3, ..Default::default() };
+        h.update(&[row(10, "a.exe", 1, 1600), blind.clone()], 1.0);
+        assert!(h.apps["a.exe"].io_bytes.complete(), "first seen: no rate yet");
+        h.update(&[row(10, "a.exe", 1, 1700), blind], 1.0);
+        assert!(h.apps["a.exe"].io_bytes.partial());
     }
 
     fn user_row(pid: u32, name: &str, user: &str, session: u32, cpu: f32, mem: u64) -> ProcessRow {

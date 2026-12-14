@@ -535,9 +535,9 @@ impl Column {
     }
 }
 
-/// The order of `a` and `b` by `col`, smallest first. No reading sorts below every figure (rule
-/// 48; `Option`'s order puts `None` first, and [`sort_key`] maps it below every number), and the
-/// order is total: no NaN reaches a comparison.
+/// The order of `a` and `b` by `col`, smallest first, no reading below every figure ([`sort_key`]
+/// maps it below every number); the lists put it last in either direction (rule 48). The order is
+/// total: no NaN reaches a comparison.
 pub fn compare(a: &ProcessRow, b: &ProcessRow, col: Column) -> Ordering {
     match col {
         Column::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.pid.cmp(&b.pid)),

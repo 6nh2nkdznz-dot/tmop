@@ -253,23 +253,22 @@ fn parent_in(rows: &[ProcessRow], by_pid: &HashMap<u32, usize>, i: usize) -> Opt
 
 /// Sorts entries by `col`; an entry in `aggs` (a group) sorts by the totals it shows instead of its
 /// own process's value, so a group of busy children ranks by what its row reads (a lower bound by
-/// its known part). No reading sorts below every figure, and equal figures fall back to the name
-/// and PID: a total order, so the list does not shuffle between updates (rule 48).
+/// its known part). No reading comes after every figure in either direction, and equal figures
+/// fall back to the name and PID: a total order, so the list does not shuffle between updates
+/// (rule 48).
 fn sort_entries(v: &mut [usize], rows: &[ProcessRow], aggs: &HashMap<usize, Agg>, col: Column, desc: bool) {
     v.sort_by(|a, b| {
-        let o = match (aggs.get(a).and_then(|x| x.of(col)), aggs.get(b).and_then(|y| y.of(col))) {
+        let (x, y) = (aggs.get(a).and_then(|x| x.of(col)), aggs.get(b).and_then(|y| y.of(col)));
+        let key = |t: Option<Total>, i: usize| t.map_or_else(|| process::sort_key(&rows[i], col), Total::key);
+        let (ka, kb) = (key(x, *a), key(y, *b));
+        // Text columns have no figure at all (every key is "none"): they tie here.
+        let none_last = (ka == f64::NEG_INFINITY).cmp(&(kb == f64::NEG_INFINITY));
+        let o = match (x, y) {
             (None, None) => process::compare(&rows[*a], &rows[*b], col),
-            (x, y) => {
-                let key = |t: Option<Total>, i: usize| t.map_or_else(|| process::sort_key(&rows[i], col), Total::key);
-                key(x, *a).total_cmp(&key(y, *b))
-            }
+            _ => ka.total_cmp(&kb),
         };
         let o = o.then_with(|| process::compare(&rows[*a], &rows[*b], Column::Name)).then_with(|| rows[*a].pid.cmp(&rows[*b].pid));
-        if desc {
-            o.reverse()
-        } else {
-            o
-        }
+        none_last.then(if desc { o.reverse() } else { o })
     })
 }
 
@@ -3587,9 +3586,9 @@ mod props {
     proptest! {
         #![proptest_config(crate::metrics::props::config(256))]
 
-        /// The order is total: any starting order gives the same list, no reading is below every
-        /// figure (last when the largest come first, first otherwise), and the figures are in
-        /// order. Groups (the first rows with the next ones as members) sort by their totals.
+        /// The order is total: any starting order gives the same list, no reading comes after
+        /// every figure in both directions, and the figures are in order. Groups (the first rows
+        /// with the next ones as members) sort by their totals.
         #[test]
         fn sorting_with_missing_figures_is_a_total_order(rows in rows(), groups in 0usize..4, desc in any::<bool>(), by_mem in any::<bool>()) {
             let col = if by_mem { Column::Memory } else { Column::Cpu };
@@ -3607,18 +3606,13 @@ mod props {
             sort_entries(&mut a, &rows, &aggs, col, desc);
             sort_entries(&mut b, &rows, &aggs, col, desc);
             prop_assert_eq!(&a, &b, "the same order from any start");
-            for w in a.windows(2) {
+            // No reading after every figure, whichever the direction; the figures in order.
+            let missing: Vec<bool> = a.iter().map(|i| key(*i) == f64::NEG_INFINITY).collect();
+            let known = missing.iter().filter(|m| !**m).count();
+            prop_assert!(missing[..known].iter().all(|m| !m) && missing[known..].iter().all(|m| *m), "{:?}", missing);
+            for w in a[..known].windows(2) {
                 let (x, y) = (key(w[0]), key(w[1]));
                 prop_assert!(if desc { x >= y } else { x <= y }, "{} then {}", x, y);
-            }
-            // No reading below every figure.
-            let missing: Vec<bool> = a.iter().map(|i| key(*i) == f64::NEG_INFINITY).collect();
-            let first_known = missing.iter().position(|m| !m).unwrap_or(n);
-            let last_known = missing.iter().rposition(|m| !m);
-            if desc {
-                prop_assert!(missing.iter().skip(last_known.map_or(0, |l| l + 1)).all(|m| *m) && missing[..last_known.map_or(0, |l| l + 1)].iter().all(|m| !m));
-            } else {
-                prop_assert!(missing[..first_known].iter().all(|m| *m) && missing[first_known..].iter().all(|m| !m));
             }
         }
 

@@ -100,11 +100,11 @@
 //!     so ([`LOWER_BOUND_MARK`]: "≥ 1.2 GB"); when no member has one it is no reading. It never
 //!     exceeds what its known members give, and it is unmarked only when every member has a
 //!     reading. Checked below and in [`crate::ui`] (processes).
-//! 48. Sorting by a figure puts no reading below every value: last when the largest come first,
-//!     first when the smallest do; a group sorts by what its row shows (a lower bound by its
-//!     known part). The order is total, and equal figures fall back to the name and PID, so the
-//!     list does not shuffle between samples. Checked in [`crate::process`] and [`crate::ui`]
-//!     (processes).
+//! 48. Sorting by a figure puts no reading after every value, whichever the direction (a list
+//!     sorted to find the smallest does not open on a screen of dashes); a group sorts by what
+//!     its row shows (a lower bound by its known part). The order is total, and equal figures
+//!     fall back to the name and PID, so the list does not shuffle between samples. Checked in
+//!     [`crate::process`] and [`crate::ui`] (processes).
 //! 49. Every battery figure (charge, rate, energy now and when full, time left) is a reading the
 //!     system may not give: its "unknown" values (Windows: a charge of 255, a rate of
 //!     `BATTERY_UNKNOWN_RATE`, capacities of `BATTERY_UNKNOWN_CAPACITY`; Linux: a missing
@@ -316,6 +316,16 @@ impl Total {
         self.with(NONE_TEXT, fmt)
     }
 
+    /// The same for a sentence ("Chrome is using at least 12% of the processor"): "at least"
+    /// instead of the mark, which reads as a symbol in running text.
+    pub fn words(self, fmt: impl FnOnce(f64) -> String) -> String {
+        match self.value() {
+            None => NONE_TEXT.to_string(),
+            Some(v) if self.missing => format!("at least {}", fmt(v)),
+            Some(v) => fmt(v),
+        }
+    }
+
     /// The same in plain text (`--dump`): `n/a` for no reading, ">=" for a lower bound.
     pub fn plain(self, fmt: impl FnOnce(f64) -> String) -> String {
         match self.value() {
@@ -328,6 +338,18 @@ impl Total {
     /// The key a table sorts by: the value, and below every value for no reading (rule 48).
     pub fn key(self) -> f64 {
         self.value().unwrap_or(f64::NEG_INFINITY)
+    }
+
+    /// The order of two figures in a table that reverses the order to list the largest first
+    /// (`desc`): no reading after every value in both directions (rule 48).
+    pub fn table_order(self, o: Self, desc: bool) -> std::cmp::Ordering {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        match (self.value(), o.value()) {
+            (Some(a), Some(b)) => a.total_cmp(&b),
+            (None, None) => Equal,
+            (None, Some(_)) => if desc { Less } else { Greater },
+            (Some(_), None) => if desc { Greater } else { Less },
+        }
     }
 
     /// The length of a bar or the strength of a heat colour: the known part, 0 for no reading.
@@ -373,6 +395,19 @@ pub fn parse_cell<T: std::str::FromStr + Value>(cell: &str) -> Option<Option<T>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table that reverses the order for "largest first" still lists no reading last (rule 48).
+    #[test]
+    fn no_reading_is_last_in_a_table_both_ways() {
+        let figures = [Total::of(Some(3.0)), Total::default(), Total::of(Some(0.0)), Total::of(Some(7.0))];
+        for desc in [false, true] {
+            let mut v = figures.to_vec();
+            v.sort_by(|a, b| if desc { a.table_order(*b, desc).reverse() } else { a.table_order(*b, desc) });
+            let shown: Vec<Option<f64>> = v.iter().map(|t| t.value()).collect();
+            let want = if desc { [Some(7.0), Some(3.0), Some(0.0), None] } else { [Some(0.0), Some(3.0), Some(7.0), None] };
+            assert_eq!(shown, want, "desc {desc}");
+        }
+    }
 
     #[test]
     fn the_three_kinds_as_text() {

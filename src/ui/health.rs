@@ -301,13 +301,14 @@ pub fn cpu_text(pct: f32) -> String {
     }
 }
 
-/// The app using the most CPU, of those with a reading above 0 (rule 46), and its share.
-pub fn busiest_app(rows: &[ProcessRow]) -> Option<(String, f32)> {
+/// The app using the most CPU, of those with a reading above 0 (rule 46), and its share: a lower
+/// bound when some of its processes have no reading (rule 47).
+pub fn busiest_app(rows: &[ProcessRow]) -> Option<(String, Total)> {
     app_groups(rows, true)
         .into_iter()
-        .filter_map(|g| Some((g.cpu.value().filter(|c| *c > 0.0)? as f32, g.name)))
-        .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
-        .map(|(c, name)| (name, c))
+        .filter(|g| g.cpu.value().is_some_and(|c| c > 0.0))
+        .max_by(|a, b| a.cpu.key().total_cmp(&b.cpu.key()).then_with(|| b.name.cmp(&a.name)))
+        .map(|g| (g.name, g.cpu))
 }
 
 /// The headline and closing sentence of a good verdict, which speaks only of the readings it has
@@ -354,7 +355,7 @@ pub fn health(snap: &Snapshot, rows: &[ProcessRow], since: Option<Instant>, last
 }
 
 /// [`health`] with the busiest app (name, CPU %) given by the caller, e.g. smoothed over several samples.
-pub fn health_with(snap: &Snapshot, busiest: Option<(String, f32)>, since: Option<Instant>, lasting: Lasting) -> Health {
+pub fn health_with(snap: &Snapshot, busiest: Option<(String, Total)>, since: Option<Instant>, lasting: Lasting) -> Health {
     let mem = snap.memory.used_pct;
     // A sample without a CPU share or disk reading says nothing about the CPU or the disk (#243):
     // neither is under pressure, and a good verdict says what it covers (rule 41).
@@ -365,7 +366,8 @@ pub fn health_with(snap: &Snapshot, busiest: Option<(String, f32)>, since: Optio
     let levels = [(level_of(mem, MEMORY_LEVELS), 0), (cpu_level, 1), (disk_level, 2)];
     // The worst resource decides; on a tie memory beats CPU beats disk.
     let (level, which) = levels.iter().rev().fold((Level::Good, 0), |best, &(l, i)| if l >= best.0 && l != Level::Good { (l, i) } else { best });
-    let busy = busiest.as_ref().map(|(n, c)| format!("{n} is the busiest app right now ({c:.0}% CPU)."));
+    // "at least" where some of its processes have no reading (rule 47).
+    let busy = busiest.as_ref().map(|(n, c)| format!("{n} is the busiest app right now ({} CPU).", c.words(|v| format!("{v:.0}%"))));
     let (headline, emphasis, detail) = match (level, which) {
         (Level::Good, _) => {
             let (headline, emphasis, note) = good_verdict(snap.cpu.total().value().is_some(), snap.disk.active().value().is_some(), snap.seq <= 1);
@@ -389,7 +391,7 @@ pub fn health_with(snap: &Snapshot, busiest: Option<(String, f32)>, since: Optio
         _ => Some(Bottleneck::Disk),
     };
     let (busiest, busiest_cpu) = match busiest {
-        Some((n, c)) => (Some(n), c),
+        Some((n, c)) => (Some(n), c.bar()),
         None => (None, 0.0),
     };
     Health { level, headline, emphasis, detail, bottleneck, busiest, busiest_cpu }
@@ -465,7 +467,7 @@ mod tests {
     #[test]
     fn busiest_app_sums_a_group() {
         let rows = [row(1, "chrome.exe", 4.0, Some("Google Chrome")), row(2, "Chrome.exe", 9.0, None), row(3, "code.exe", 10.0, None), row(4, "idle.exe", 0.0, None)];
-        assert_eq!(busiest_app(&rows), Some(("Google Chrome".to_string(), 13.0)));
+        assert_eq!(busiest_app(&rows), Some(("Google Chrome".to_string(), Total::of(Some(13.0)))));
         assert_eq!(busiest_app(&[row(1, "a.exe", 0.0, None)]), None);
     }
 
@@ -505,7 +507,12 @@ mod tests {
         let none = groups.iter().find(|g| g.key == "secret.exe").expect("group");
         assert_eq!((none.cpu.value(), none.memory.text(|_| "x".into())), (None, "\u{2014}".to_string()));
         // Only an app with a reading is named the busiest.
-        assert_eq!(busiest_app(&[blind]), None);
+        assert_eq!(busiest_app(std::slice::from_ref(&blind)), None);
+        // A partial app is named with "at least" (rule 47), in words rather than the mark.
+        let mut busy = row(30, "svchost.exe", 12.0, None);
+        busy.private_working_set = Some(1);
+        let partial = health(&snap(40.0, 20.0, 5.0), &[busy, ProcessRow { pid: 31, name: "svchost.exe".into(), ..Default::default() }], None, Lasting::default());
+        assert!(partial.detail.starts_with("svchost.exe is the busiest app right now (at least 12% CPU)."), "{}", partial.detail);
         // The calm order keeps an app without a reading below the others.
         let mut s = Steady::default();
         let order: Vec<String> = s.update(1, groups).iter().map(|g| g.key.clone()).collect();

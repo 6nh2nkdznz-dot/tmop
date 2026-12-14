@@ -134,13 +134,11 @@ pub fn build(rows: &[ProcessRow], members: &[usize], filter: Option<&dyn Fn(&Pro
         }
     }
     let (col, desc) = sort;
+    // No reading after every figure in either direction (#243, rule 48).
+    let none = |i: usize| super::sort_key(&rows[i], col) == f64::NEG_INFINITY;
     let order = |a: &usize, b: &usize| -> Ordering {
         let o = compare(&rows[*a], &rows[*b], col).then_with(|| compare(&rows[*a], &rows[*b], Column::Name));
-        if desc {
-            o.reverse()
-        } else {
-            o
-        }
+        none(*a).cmp(&none(*b)).then(if desc { o.reverse() } else { o })
     };
     roots.sort_by(order);
     for c in children.iter_mut().filter(|c| c.len() > 1) {
@@ -292,6 +290,10 @@ mod tests {
         rows[4].cpu_pct = Some(50.0);
         let t = build(&rows, &all(&rows), None, (Column::Cpu, true), &HashSet::new());
         assert_eq!(shape(&rows, &t), [(9, 0), (1, 0), (3, 1), (4, 1), (2, 1)]);
+        // "root" has no CPU reading: after every figure in both directions (rule 48).
+        let t = build(&rows, &all(&rows), None, (Column::Cpu, false), &HashSet::new());
+        assert_eq!(shape(&rows, &t), [(9, 0), (1, 0), (2, 1), (4, 1), (3, 1)]);
+        rows[0].cpu_pct = Some(0.0);
         let t = build(&rows, &all(&rows), None, (Column::Cpu, false), &HashSet::new());
         assert_eq!(shape(&rows, &t), [(1, 0), (2, 1), (4, 1), (3, 1), (9, 0)]);
         // Equal values fall back to the name.

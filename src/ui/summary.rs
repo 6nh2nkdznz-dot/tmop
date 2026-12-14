@@ -83,7 +83,7 @@ impl App {
         let now = Instant::now();
         let groups = self.summary.steady.update(fd.snap.seq, app_groups(fd.rows, fd.show_self));
         // The first app in the calm order with a CPU reading above 0 (rule 46).
-        let busiest = groups.iter().find_map(|g| Some((g.name.clone(), g.cpu.value().filter(|c| *c > 0.0)? as f32)));
+        let busiest = groups.iter().find(|g| g.cpu.value().is_some_and(|c| c > 0.0)).map(|g| (g.name.clone(), g.cpu));
         let v = self.verdict(fd, busiest, now);
         let area = ui.max_rect();
         if let (true, Some([hi, mid, edge])) = (v.pressure, pal.backdrop) {
@@ -114,7 +114,7 @@ impl App {
     }
 
     /// The verdict, with the bookkeeping of how long each level has lasted.
-    fn verdict(&mut self, fd: &FrameData<'_>, busiest: Option<(String, f32)>, now: Instant) -> Verdict {
+    fn verdict(&mut self, fd: &FrameData<'_>, busiest: Option<(String, Total)>, now: Instant) -> Verdict {
         let s = fd.snap;
         let levels = [
             // No CPU share in this sample: nothing to say about the CPU (#243).
@@ -657,7 +657,7 @@ impl App {
                 Some(Bottleneck::Memory) => vec![
                     (g.name.clone(), m.clone(), pal.text),
                     (" is holding ".into(), l.clone(), pal.text),
-                    (g.memory.text(format_bytes), m.clone(), hot),
+                    (g.memory.words(format_bytes), m.clone(), hot),
                     (" of memory".into(), l.clone(), pal.text),
                     (if g.count > 1 { format!(" across {}", procs(g)) } else { String::new() }, l.clone(), pal.text),
                     (".".into(), l.clone(), pal.text),
@@ -665,7 +665,7 @@ impl App {
                 Some(Bottleneck::Cpu) => vec![
                     (g.name.clone(), m.clone(), pal.text),
                     (" is using ".into(), l.clone(), pal.text),
-                    (g.cpu.text(|c| format!("{c:.0}%")), m.clone(), hot),
+                    (g.cpu.words(|c| format!("{c:.0}%")), m.clone(), hot),
                     (" of the processor".into(), l.clone(), pal.text),
                     (if g.count > 1 { format!(" across {}", procs(g)) } else { String::new() }, l.clone(), pal.text),
                     (".".into(), l.clone(), pal.text),
@@ -673,16 +673,16 @@ impl App {
                 Some(Bottleneck::Disk) => vec![
                     (g.name.clone(), m.clone(), pal.text),
                     (" is reading and writing ".into(), l.clone(), pal.text),
-                    (g.io_bps.text(format_rate), m.clone(), hot),
+                    (g.io_bps.words(format_rate), m.clone(), hot),
                     (if g.count > 1 { format!(" across {}", procs(g)) } else { String::new() }, l.clone(), pal.text),
                     (".".into(), l.clone(), pal.text),
                 ],
                 None => vec![
                     (g.name.clone(), m.clone(), pal.text),
                     (" is the busiest app, using ".into(), l.clone(), pal.text),
-                    (g.cpu.text(|c| format!("{c:.0}%")), m.clone(), pal.text),
+                    (g.cpu.words(|c| format!("{c:.0}%")), m.clone(), pal.text),
                     (" of the processor and ".into(), l.clone(), pal.text),
-                    (g.memory.text(format_bytes), m.clone(), pal.text),
+                    (g.memory.words(format_bytes), m.clone(), pal.text),
                     (" of memory.".into(), l.clone(), pal.text),
                 ],
             },
