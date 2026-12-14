@@ -15,13 +15,37 @@
   `src/ui/drivers_page.rs`, `src/ui/diskspace_page.rs`). Nothing is shown on screen.
 - **Live tests.** They use the real machine: the real file system, processes, services, a Docker
   engine. The Docker suites are in `tests/docker_*.rs` (shared helpers in `tests/common/`); they
-  skip (and pass) when no engine answers. `tests/cli.rs` and `tests/dump_pipe.rs` run the built
-  program. Some live tests are OS-specific (`tests/startup_toggle_linux.rs`, `src/tray/win.rs`).
-- **CI-only tests.** Some tests need something a laptop does not have and only do real work on
-  the CI runner: the X11 window-owner test needs an X server (`TMOP_TEST_X11_DISPLAY`), the delete
-  and Trash tests need root and bind mounts (`TMOP_TEST_REQUIRE_MOUNT`), the service-control test
-  needs root and systemd. Without that they skip. The Linux CI job runs the root ones a second
-  time under `sudo`.
+  connect the way TMOP does and skip when no engine with Linux containers answers.
+  `tests/cli.rs` and `tests/dump_pipe.rs` run the built program. Some live tests are OS-specific
+  (`tests/startup_toggle_linux.rs`, `src/tray/win.rs`).
+- **Tests with a precondition.** Some tests need something a laptop may not have: a Docker
+  engine, an X server (`TMOP_TEST_X11_DISPLAY`), root, bind mounts, systemd, `/dev/shm` as a
+  file system of its own, `/` on a block device, launchd, an elevated Windows service, the
+  Restart Manager. They go through `src/testenv.rs`: without the precondition the test skips and
+  prints a `skipped <test> (<group>): <why>` line, which shows in a normal `cargo test` run. Where
+  a CI job provides the precondition it sets the group's variable, and a skip there is a failure
+  instead:
+
+  | Group | Variable | Required in |
+  |---|---|---|
+  | docker | `TMOP_TEST_REQUIRE_DOCKER` | Linux x86_64 (Test), Coverage Linux |
+  | x11 | `TMOP_TEST_REQUIRE_X11` | Linux x86_64 (Test), Coverage Linux |
+  | mount | `TMOP_TEST_REQUIRE_MOUNT` | Linux x86_64 (as root) |
+  | root | `TMOP_TEST_REQUIRE_ROOT` | Linux x86_64 (as root) |
+  | systemd | `TMOP_TEST_REQUIRE_SYSTEMD` | Linux x86_64 (Test and as root), Linux aarch64 |
+  | shm | `TMOP_TEST_REQUIRE_SHM` | Linux x86_64 (Test), Linux aarch64 |
+  | block-root | `TMOP_TEST_REQUIRE_BLOCK_ROOT` | Linux x86_64 (Test), Linux aarch64 |
+  | launchd | `TMOP_TEST_REQUIRE_LAUNCHD` | macOS |
+  | windows-service | `TMOP_TEST_REQUIRE_WINDOWS_SERVICE` | Windows x86_64 |
+  | restart-manager | `TMOP_TEST_REQUIRE_RESTART_MANAGER` | Windows x86_64 |
+
+  The Docker suites skip on Windows and macOS: the Windows runner's engine runs Windows
+  containers and the macOS runner has none.
+
+  With `TMOP_TEST_REPORT` set to a file, each such test appends `ran`, `skipped` or `failed`
+  with its group and name; every CI test job sets it and shows the counts per group in its
+  summary (`scripts/test-report.sh`), so a test that stopped running is visible. The Linux CI job
+  runs the root ones a second time under `sudo`.
 - **Smoke steps.** The Linux CI job also starts the built program with `--screenshot` once on a
   headless Wayland compositor (weston) and once on Xvfb (X11), and fails if the window does not
   open (`.github/workflows/ci.yml`). They are not cargo tests and are not part of the coverage
@@ -180,8 +204,11 @@ run (2026-12-13, commit `4307061`).
 | **Total** | **64.7 %** | **66.9 %** |
 
 Lines are lines the compiler produced code for (`DA` records in the lcov file); `cargo llvm-cov`'s
-own line total differs by a few tenths of a percent. Why the OSes differ: the Windows runner has
-no Docker engine, so the live Docker tests skip there (`src/docker/`); `src/engine/`,
+own line total differs by a few tenths of a percent. Why the OSes differ: the Windows runner's
+Docker engine runs Windows containers, so the live Docker tests skip there (`src/docker/`); on
+Linux they really run, and the Linux figure for `src/docker/` counts them (checked for #264: the
+18 Docker tests ran in every Linux run on main, and since then the coverage job requires them;
+72.9 % on Linux and 56.5 % on Windows on 2026-12-14, commit `12e0a59`); `src/engine/`,
 `src/tray/` and `src/taskmgr.rs` have large Windows-only or Linux-only parts; `src/ui/` is about
 42 % on both. The three large modules with the lowest coverage are `src/ui/` (about 23,000
 lines), `src/docker/` (4,100 lines; 56 % on Windows, 73 % on Linux) and, on Windows,
