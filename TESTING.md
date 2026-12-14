@@ -85,6 +85,43 @@ replays it first), and keep the smallest case as a named `#[test]` beside the co
 cannot occur is left out of the generator, with a comment saying why; a rule is never weakened to
 make it pass.
 
+### Nightly run with a random seed
+
+The gating runs use a fixed seed, so they try the same cases every time. To look elsewhere, the
+workflow `.github/workflows/nightly-properties.yml` runs the property tests once a night (02:47
+UTC) on Linux and on Windows with a random seed and 50,000 cases per property (about 3 minutes of
+test time on a laptop, the whole job under 15 minutes). It never gates a pull request. It can also
+be started by hand (Actions, Nightly properties, Run workflow) with a seed and a number of cases.
+
+- **Which tests.** `scripts/property-tests.sh` runs every test whose path contains `props::` (the
+  `props` modules: `metrics::props`, `metrics::reading::props`, `ui::graph_map::props`) plus the
+  four property tests that sit in the `tests` module of `alerts.rs`, `pro/recorder.rs` and
+  `ui/mod.rs` (listed by name in the script). Put a new property test in a module named `props`
+  and it is picked up; the script warns when a file with a `proptest!` block is not known to it.
+- **The seed** is printed in a banner at the top of the log and written to the job summary, with
+  the case count and the run time.
+- **When it fails** the job fails, its summary lists the failing tests, proptest's minimal failing
+  input and the command to reproduce, and one issue titled "Nightly property run failed" (label
+  `nightly`, created on first use) is opened, or, when one is open already, gets a comment per
+  night. The issue step runs only on the default branch, for the schedule or a manual run, with
+  only `issues: write`. The artifacts `property-failure-Linux` / `-Windows` hold the saved
+  regression file and the log.
+- **Reproduce** a failure on your machine with the seed from the summary:
+
+  ```sh
+  scripts/property-tests.sh 1737059175 50000     # seed, cases (needs a bash, Git Bash on Windows)
+  PROPTEST_RNG_SEED=1737059175 PROPTEST_CASES=50000 cargo test --locked --lib -- props::   # one module group
+  ```
+
+  The seed fixes the cases for one OS and one build; a failure found on Windows may need Windows.
+- **Commit the case.** The failing run wrote its case into `proptest-regressions/<module path>.txt`
+  (a `cc <hash>` line). Download it from the artifact, put it at the same path in the repository,
+  commit it with the fix and add the smallest input as a named `#[test]` (see above). Every run
+  replays that file first, so the case stays covered.
+- **Two limits of GitHub.** Scheduled workflows run only from the default branch (a change to the
+  schedule takes effect when it is on `main`), and GitHub disables them after 60 days without
+  repository activity: if nightly runs stop, open the Actions tab and enable the workflow again.
+
 ## Graphs
 
 Every graph turns stored samples into screen points through one pure module,
