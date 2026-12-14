@@ -86,16 +86,9 @@ impl App {
         for (i, (r, t)) in rects.iter().zip(tiles).enumerate() {
             stat_tile(&p, *r, &pal, &t.label, &t.value, &t.sub, t.bar, None);
             if let (0, Some(b)) = (i, battery) {
-                battery_icon(&p, Rect::from_min_size(pos2(r.right() - 16.0 - 54.0, r.top() + 14.0), vec2(54.0, 36.0)), pal.text_rail(), st.ok, b.percent as f32 / 100.0);
-                let sub = if b.charging && b.rate_mw <= 0 {
-                    "Charging".to_string()
-                } else if b.charging {
-                    format!("Charging {:.1} W", b.rate_mw as f32 / 1000.0)
-                } else if b.rate_mw != 0 {
-                    format!("Discharging {:.1} W", -(b.rate_mw as f32) / 1000.0)
-                } else {
-                    "Idle".to_string()
-                };
+                // No charge reading: the outline alone, never an empty battery drawn as 0%.
+                battery_icon(&p, Rect::from_min_size(pos2(r.right() - 16.0 - 54.0, r.top() + 14.0), vec2(54.0, 36.0)), pal.text_rail(), st.ok, b.charge().value().map_or(0.0, |c| c as f32 / 100.0));
+                let sub = battery_sub(b, info.as_ref().and_then(|i| i.ac_online));
                 widgets::text_fit(&p, pos2(r.left() + 16.0, r.top() + 62.0), Align2::LEFT_TOP, &sub, theme::ui(12.0), st.ok, r.width() - 32.0);
             }
         }
@@ -479,7 +472,8 @@ fn battery_icon(p: &egui::Painter, rect: Rect, color: Color32, fill: Color32, fr
 }
 
 /// The battery tiles in front of the clock tiles: "Battery" (first, the page draws its icon),
-/// "Power source" and, where the health is known, "Battery health".
+/// "Power source" and, where the health is known, "Battery health". A charge the system does not
+/// report is a dash (#243, rule 49).
 fn battery_tiles(battery: Option<&Battery>, ac: Option<bool>) -> Vec<StatTile> {
     let Some(b) = battery else {
         return vec![StatTile::new("Power source", if ac == Some(false) { "Battery" } else { "AC" }, "No battery reported")];
@@ -489,7 +483,7 @@ fn battery_tiles(battery: Option<&Battery>, ac: Option<bool>) -> Vec<StatTile> {
         Some(false) => "On battery",
         None => "\u{2014}",
     };
-    let mut tiles = vec![StatTile::new("Battery", format!("{}%", b.percent), ""), StatTile::new("Power source", source, battery_time(b))];
+    let mut tiles = vec![StatTile::new("Battery", b.charge().text(|p| format!("{p}%")), ""), StatTile::new("Power source", source, battery_time(b))];
     if let Some((value, sub)) = health_tile(b) {
         // The fuel gauge's learned full-charge capacity: an estimate (rule 45).
         tiles.push(StatTile::new(Kind::Estimated.label("Battery health"), value, sub));
@@ -497,11 +491,25 @@ fn battery_tiles(battery: Option<&Battery>, ac: Option<bool>) -> Vec<StatTile> {
     tiles
 }
 
+/// The "Battery" tile's sub line: the direction and the rate where the system gives one; only
+/// the direction without a rate, never a made-up 0 W. "Idle" only for a rate of 0 the system
+/// reported.
+fn battery_sub(b: &Battery, ac: Option<bool>) -> String {
+    match b.rate_w().value() {
+        Some(w) if w > 0.0 => format!("Charging {w:.1} W"),
+        Some(w) if w < 0.0 => format!("Discharging {:.1} W", -w),
+        _ if b.charging => "Charging".into(),
+        Some(_) => "Idle".into(),
+        None if ac == Some(false) => "Discharging".into(),
+        None => String::new(),
+    }
+}
+
 /// The "Battery health" tile's value and sub line, `None` (no tile) when the design capacity
 /// (or the driver's relative health) is unknown. Over 100% is shown as it is.
 fn health_tile(b: &Battery) -> Option<(String, String)> {
     let percent = b.health()?;
-    let capacities = b.design_mwh.map(|d| format!("{:.1} of {:.1} Wh design", b.full_mwh as f64 / 1000.0, d as f64 / 1000.0));
+    let capacities = b.design_mwh.zip(b.full_mwh).map(|(d, f)| format!("{:.1} of {:.1} Wh design", f as f64 / 1000.0, d as f64 / 1000.0));
     let cycles = b.cycles.map(|c| if c == 1 { "1 cycle".to_string() } else { format!("{c} cycles") });
     let sub: Vec<String> = capacities.into_iter().chain(cycles).collect();
     Some((format!("{percent}%"), sub.join(" \u{b7} ")))
@@ -510,15 +518,19 @@ fn health_tile(b: &Battery) -> Option<(String, String)> {
 /// What the "Power source" tile says under "Plugged in" / "On battery".
 fn battery_time(b: &Battery) -> String {
     if b.charging {
-        let minutes = b.seconds_left.map(|s| s / 60).or_else(|| (b.rate_mw > 0 && b.full_mwh > b.remaining_mwh).then(|| ((b.full_mwh - b.remaining_mwh) as u64 * 60 / b.rate_mw as u64) as u32));
-        match minutes {
+        // From the rate only when the system gives it and the capacities (#243, rule 49).
+        let by_rate = match (b.rate_mw, b.remaining_mwh, b.full_mwh) {
+            (Some(rate), Some(now), Some(full)) if rate > 0 && full > now => Some(((full - now) as u64 * 60 / rate as u64) as u32),
+            _ => None,
+        };
+        match b.seconds_left.map(|s| s / 60).or(by_rate) {
             // The OS's or this division's guess at the rate staying as it is: an estimate (rule 45).
             Some(m) => Reading::estimated(Some(m)).text(|m| format!("full in {m} min")),
             None => "Charging".into(),
         }
-    } else if let Some(s) = b.seconds_left {
-        Reading::estimated(Some(s)).text(|s| format!("{} h {} min left", s / 3600, s / 60 % 60))
-    } else if b.percent >= 100 {
+    } else if b.seconds_left.is_some() {
+        b.time_left().text(|s| format!("{} h {} min left", s / 3600, s / 60 % 60))
+    } else if b.charge().value() == Some(100) {
         "Fully charged".into()
     } else {
         String::new()
@@ -601,20 +613,40 @@ mod tests {
 
     #[test]
     fn battery_text() {
-        let b = Battery { percent: 82, charging: true, rate_mw: 41_200, remaining_mwh: 40_000, full_mwh: 50_000, seconds_left: None, ..Default::default() };
+        let b = Battery { percent: Some(82), charging: true, rate_mw: Some(41_200), remaining_mwh: Some(40_000), full_mwh: Some(50_000), seconds_left: None, ..Default::default() };
         assert_eq!(battery_time(&b), "full in 14 min (est.)");
         assert_eq!(battery_time(&Battery { seconds_left: Some(1500), ..b.clone() }), "full in 25 min (est.)");
         assert_eq!(battery_time(&Battery { charging: false, seconds_left: Some(5400), ..b.clone() }), "1 h 30 min left (est.)");
-        assert_eq!(battery_time(&Battery { charging: false, percent: 100, ..b }), "Fully charged");
+        assert_eq!(battery_time(&Battery { charging: false, percent: Some(100), ..b.clone() }), "Fully charged");
+        // Without a rate (or a capacity) no time is made up, and an unknown charge is not full.
+        assert_eq!(battery_time(&Battery { rate_mw: None, ..b.clone() }), "Charging");
+        assert_eq!(battery_time(&Battery { full_mwh: None, ..b.clone() }), "Charging");
+        assert_eq!(battery_time(&Battery { charging: false, percent: None, ..b }), "");
     }
 
     fn labels(tiles: &[StatTile]) -> Vec<&str> {
         tiles.iter().map(|t| t.label.as_str()).collect()
     }
 
+    /// A charge or rate the system does not report is a dash or left out, never 0 % or 0 W
+    /// (#243, rule 49); "Idle" only for a rate of 0 the system reported.
+    #[test]
+    fn unknown_battery_figures_show_no_number() {
+        let unknown = Battery { charging: false, ..Default::default() };
+        let tiles = battery_tiles(Some(&unknown), Some(false));
+        assert_eq!((tiles[0].label.as_str(), tiles[0].value.as_str()), ("Battery", "\u{2014}"));
+        assert_eq!(tiles[1].sub, "", "no time, no \"Fully charged\"");
+        assert_eq!(battery_sub(&unknown, Some(false)), "Discharging");
+        assert_eq!(battery_sub(&unknown, Some(true)), "");
+        assert_eq!(battery_sub(&Battery { charging: true, ..unknown.clone() }, Some(true)), "Charging");
+        assert_eq!(battery_sub(&Battery { rate_mw: Some(0), ..unknown.clone() }, Some(true)), "Idle");
+        assert_eq!(battery_sub(&Battery { rate_mw: Some(-9_200), ..unknown.clone() }, Some(false)), "Discharging 9.2 W");
+        assert_eq!(battery_sub(&Battery { charging: true, rate_mw: Some(41_200), ..unknown }, Some(true)), "Charging 41.2 W");
+    }
+
     #[test]
     fn health_tile_only_with_a_design_capacity() {
-        let worn = Battery { percent: 64, full_mwh: 41_200, design_mwh: Some(47_500), cycles: Some(312), ..Default::default() };
+        let worn = Battery { percent: Some(64), full_mwh: Some(41_200), design_mwh: Some(47_500), cycles: Some(312), ..Default::default() };
         let tiles = battery_tiles(Some(&worn), Some(false));
         assert_eq!(labels(&tiles), ["Battery", "Power source", "Battery health (est.)"]);
         assert_eq!((tiles[2].value.as_str(), tiles[2].sub.as_str()), ("87%", "41.2 of 47.5 Wh design \u{b7} 312 cycles"));
@@ -622,15 +654,15 @@ mod tests {
         assert_eq!(health_tile(&Battery { cycles: None, ..worn.clone() }), Some(("87%".into(), "41.2 of 47.5 Wh design".into())));
         assert_eq!(health_tile(&Battery { cycles: Some(1), ..worn.clone() }).unwrap().1, "41.2 of 47.5 Wh design \u{b7} 1 cycle");
         // A new cell above its design is shown as it is.
-        assert_eq!(health_tile(&Battery { full_mwh: 52_000, design_mwh: Some(50_000), ..worn.clone() }).unwrap().0, "104%");
+        assert_eq!(health_tile(&Battery { full_mwh: Some(52_000), design_mwh: Some(50_000), ..worn.clone() }).unwrap().0, "104%");
         // Unknown design (or no full charge to compare): no tile at all.
         let unknown = Battery { design_mwh: None, ..worn.clone() };
         assert_eq!(health_tile(&unknown), None);
         assert_eq!(labels(&battery_tiles(Some(&unknown), Some(true))), ["Battery", "Power source"]);
-        assert_eq!(health_tile(&Battery { full_mwh: 0, ..worn.clone() }), None);
+        assert_eq!(health_tile(&Battery { full_mwh: None, ..worn.clone() }), None);
         assert_eq!(health_tile(&Battery { design_mwh: Some(0), ..worn.clone() }), None);
         // Relative capacities (Windows): the percent only, plus the cycles where known.
-        let relative = Battery { full_mwh: 0, design_mwh: None, relative_health: Some(93), cycles: None, ..worn };
+        let relative = Battery { full_mwh: None, design_mwh: None, relative_health: Some(93), cycles: None, ..worn };
         assert_eq!(health_tile(&relative), Some(("93%".into(), String::new())));
         // No battery: only the power source.
         assert_eq!(labels(&battery_tiles(None, Some(true))), ["Power source"]);

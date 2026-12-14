@@ -84,6 +84,40 @@
 //!     health (the fuel gauge's learned full-charge capacity). Not estimates: network
 //!     utilisation (two readings divided) and per-process GPU and network use (counted by the
 //!     OS). Checked below and in [`crate::dump`].
+//! 46. A figure of one process that TMOP could not read is no reading, never 0: another user's
+//!     process without the rights (Linux: its I/O and open files; macOS: its CPU, memory,
+//!     threads, page faults, open files and disk I/O), a figure the system keeps no value of for
+//!     it (Windows: the System Idle Process's CPU share, whose "CPU time" is idle time; it was 0),
+//!     and a rate before TMOP has two readings of its process list (the first sample after
+//!     start). It is "—" in the table and the details, an empty CSV cell, `n/a` in `--dump` and a
+//!     gap in its trend, and it never names a process as the busiest (alerts, Summary, popout,
+//!     Flight Recorder). A process read that used nothing is 0. A process started since the
+//!     last reading has its rates from its counters alone: they started at 0 with it, inside the
+//!     interval, so they are exact. Checked in [`crate::process`] and [`crate::dump`].
+//! 47. A figure of several processes (a group row, a user, an app, the Summary's consumers) is the
+//!     figure of the members with a reading: their sum ([`Total::sum`]; the busiest one's for
+//!     GPU use, [`Total::max`]). When some member has no reading it is a lower bound and marked
+//!     so ([`LOWER_BOUND_MARK`]: "≥ 1.2 GB"); when no member has one it is no reading. It never
+//!     exceeds what its known members give, and it is unmarked only when every member has a
+//!     reading. Checked below and in [`crate::ui`] (processes).
+//! 48. Sorting by a figure puts no reading after every value, whichever the direction (a list
+//!     sorted to find the smallest does not open on a screen of dashes); a group sorts by what
+//!     its row shows (a lower bound by its known part). The order is total, and equal figures
+//!     fall back to the name and PID, so the list does not shuffle between samples. Checked in
+//!     [`crate::process`] and [`crate::ui`] (processes).
+//! 49. Every battery figure (charge, rate, energy now and when full, time left) is a reading the
+//!     system may not give: its "unknown" values (Windows: a charge of 255, a rate of
+//!     `BATTERY_UNKNOWN_RATE`, capacities of `BATTERY_UNKNOWN_CAPACITY`; Linux: a missing
+//!     `capacity`, `power_now`/`current_now` or `energy_*`/`charge_*`; macOS: a missing charge or
+//!     amperage) and a charge far outside 0-100 % are no reading, never 0 or 100 %: "—" in the
+//!     battery tile with no unit after it, `n/a` in `--dump`. A charge just over 100 % (up to
+//!     110: a fuel gauge past the full charge it learned) is 100 %. A rate of 0 is shown only
+//!     where the system reported it (or said that no energy flows). Several batteries add up a
+//!     figure only when each has it, and their time left is all their energy at their combined
+//!     rate. A machine without a battery shows no battery figures, only the power source. The
+//!     low-power mode's "on battery" takes no battery figure: it follows the power source alone,
+//!     and an unknown source counts as mains, so a missing reading never switches it on. Checked
+//!     in [`crate::pro::power`] and [`crate::dump`].
 
 /// The text for no reading.
 pub const NONE_TEXT: &str = "\u{2014}";
@@ -206,6 +240,140 @@ impl<T: Value> Reading<T> {
     }
 }
 
+/// What goes in front of a figure of several processes of which some have no reading: it is the
+/// figure of the others, a lower bound (rule 47).
+pub const LOWER_BOUND_MARK: &str = "\u{2265} ";
+
+/// A figure of several processes (a group, a user, an app), some of which may have no reading
+/// (rule 47): the sum (or maximum) of the members with one, whether any has one, and whether any
+/// has none. Copy and allocation free, so a table of hundreds of rows can build one per row.
+/// The default is the figure of no members: no reading, nothing missing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Total {
+    value: f64,
+    known: bool,
+    missing: bool,
+}
+
+impl Total {
+    /// One member's figure: `None` or a value that is not finite is a member without a reading.
+    pub fn of(v: Option<f64>) -> Self {
+        match v.filter(|v| v.is_finite()) {
+            Some(value) => Self { value, known: true, missing: false },
+            None => Self { value: 0.0, known: false, missing: true },
+        }
+    }
+
+    /// One member's reading.
+    pub fn of_reading<T: Value>(r: Reading<T>) -> Self {
+        Self::of(r.value().map(Value::to_f64))
+    }
+
+    /// The same members' figure with its value changed (averaged over samples, scaled to another
+    /// unit); which members have a reading stays.
+    #[must_use]
+    pub fn map(self, f: impl FnOnce(f64) -> f64) -> Self {
+        if self.known {
+            Self { value: f(self.value), ..self }
+        } else {
+            self
+        }
+    }
+
+    /// Both together, added up.
+    #[must_use]
+    pub fn sum(self, o: Self) -> Self {
+        Self { value: self.value + o.value, known: self.known || o.known, missing: self.missing || o.missing }
+    }
+
+    /// Both together, the larger figure (GPU use: the busiest member's).
+    #[must_use]
+    pub fn max(self, o: Self) -> Self {
+        let value = match (self.known, o.known) {
+            (true, true) => self.value.max(o.value),
+            (true, false) => self.value,
+            _ => o.value,
+        };
+        Self { value, known: self.known || o.known, missing: self.missing || o.missing }
+    }
+
+    /// The figure of the members with a reading; `None` when none has one.
+    pub fn value(self) -> Option<f64> {
+        self.known.then_some(self.value)
+    }
+
+    /// Some members have a reading and some do not: the value is a lower bound.
+    pub fn partial(self) -> bool {
+        self.known && self.missing
+    }
+
+    /// Every member has a reading (or there are none).
+    pub fn complete(self) -> bool {
+        !self.missing
+    }
+
+    /// Text for the UI: `fmt` of the value, after [`LOWER_BOUND_MARK`] when it is a lower bound,
+    /// [`NONE_TEXT`] for no reading.
+    pub fn text(self, fmt: impl FnOnce(f64) -> String) -> String {
+        self.with(NONE_TEXT, fmt)
+    }
+
+    /// The same for a sentence ("Chrome is using at least 12% of the processor"): "at least"
+    /// instead of the mark, which reads as a symbol in running text.
+    pub fn words(self, fmt: impl FnOnce(f64) -> String) -> String {
+        match self.value() {
+            None => NONE_TEXT.to_string(),
+            Some(v) if self.missing => format!("at least {}", fmt(v)),
+            Some(v) => fmt(v),
+        }
+    }
+
+    /// The same in plain text (`--dump`): `n/a` for no reading, ">=" for a lower bound.
+    pub fn plain(self, fmt: impl FnOnce(f64) -> String) -> String {
+        match self.value() {
+            None => NONE_PLAIN.to_string(),
+            Some(v) if self.missing => format!(">={}", fmt(v)),
+            Some(v) => fmt(v),
+        }
+    }
+
+    /// The key a table sorts by: the value, and below every value for no reading (rule 48).
+    pub fn key(self) -> f64 {
+        self.value().unwrap_or(f64::NEG_INFINITY)
+    }
+
+    /// The order of two figures in a table that reverses the order to list the largest first
+    /// (`desc`): no reading after every value in both directions (rule 48).
+    pub fn table_order(self, o: Self, desc: bool) -> std::cmp::Ordering {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        match (self.value(), o.value()) {
+            (Some(a), Some(b)) => a.total_cmp(&b),
+            (None, None) => Equal,
+            (None, Some(_)) => if desc { Less } else { Greater },
+            (Some(_), None) => if desc { Greater } else { Less },
+        }
+    }
+
+    /// The length of a bar or the strength of a heat colour: the known part, 0 for no reading.
+    pub fn bar(self) -> f32 {
+        self.value().unwrap_or(0.0) as f32
+    }
+
+    fn with(self, none: &str, fmt: impl FnOnce(f64) -> String) -> String {
+        match self.value() {
+            None => none.to_string(),
+            Some(v) if self.missing => format!("{LOWER_BOUND_MARK}{}", fmt(v)),
+            Some(v) => fmt(v),
+        }
+    }
+}
+
+impl std::iter::Sum for Total {
+    fn sum<I: Iterator<Item = Total>>(iter: I) -> Self {
+        iter.fold(Total::default(), Total::sum)
+    }
+}
+
 /// A percentage as the UI writes it: whole percent ("42%").
 pub fn pct0(v: f32) -> String {
     format!("{v:.0}%")
@@ -229,6 +397,19 @@ pub fn parse_cell<T: std::str::FromStr + Value>(cell: &str) -> Option<Option<T>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table that reverses the order for "largest first" still lists no reading last (rule 48).
+    #[test]
+    fn no_reading_is_last_in_a_table_both_ways() {
+        let figures = [Total::of(Some(3.0)), Total::default(), Total::of(Some(0.0)), Total::of(Some(7.0))];
+        for desc in [false, true] {
+            let mut v = figures.to_vec();
+            v.sort_by(|a, b| if desc { a.table_order(*b, desc).reverse() } else { a.table_order(*b, desc) });
+            let shown: Vec<Option<f64>> = v.iter().map(|t| t.value()).collect();
+            let want = if desc { [Some(7.0), Some(3.0), Some(0.0), None] } else { [Some(0.0), Some(3.0), Some(7.0), None] };
+            assert_eq!(shown, want, "desc {desc}");
+        }
+    }
 
     #[test]
     fn the_three_kinds_as_text() {
@@ -349,6 +530,46 @@ mod props {
                     prop_assert!((y - x).abs() <= 0.005 + x.abs() * f32::EPSILON * 4.0, "{x} came back as {y}");
                 }
             }
+        }
+
+        /// Rule 47: a figure of several members is the figure of the known ones, marked as a lower
+        /// bound when some are missing and no reading when all are; whatever the missing members
+        /// really used (`fill`, never below 0), the shown figure never exceeds the true one.
+        #[test]
+        fn a_total_is_what_its_known_members_give(members in proptest::collection::vec(prop_oneof![2 => Just(None), 6 => (0.0..1e9f64).prop_map(Some), 1 => Just(Some(f64::NAN))], 1..40), fill in proptest::collection::vec(0.0..1e9f64, 40)) {
+            let known: Vec<f64> = members.iter().flatten().copied().filter(|v| v.is_finite()).collect();
+            let missing = members.len() - known.len();
+            let sum: Total = members.iter().map(|m| Total::of(*m)).sum();
+            let max = members.iter().map(|m| Total::of(*m)).fold(Total::default(), Total::max);
+            let fmt = |v: f64| format!("{v:.1} B");
+            for (t, want) in [(sum, known.iter().sum::<f64>()), (max, known.iter().copied().fold(0.0, f64::max))] {
+                match (known.is_empty(), missing) {
+                    (true, _) => {
+                        prop_assert_eq!(t.value(), None);
+                        prop_assert_eq!(t.text(fmt), NONE_TEXT);
+                        prop_assert_eq!(t.plain(fmt), NONE_PLAIN);
+                        prop_assert_eq!(t.key(), f64::NEG_INFINITY, "rule 48: below every value");
+                    }
+                    (false, 0) => {
+                        prop_assert!(t.complete() && !t.partial());
+                        prop_assert_eq!(t.text(fmt), fmt(want), "every member known: no mark");
+                    }
+                    (false, _) => {
+                        prop_assert!(t.partial());
+                        prop_assert_eq!(t.text(fmt), format!("{LOWER_BOUND_MARK}{}", fmt(want)));
+                    }
+                }
+                if let Some(v) = t.value() {
+                    prop_assert!((v - want).abs() <= want.abs() * 1e-9, "{v} vs {want}");
+                }
+            }
+            // The true figures: the missing members filled in with anything they could have used.
+            let mut fills = fill.iter();
+            let truth: Vec<f64> = members.iter().map(|m| m.filter(|v| v.is_finite()).unwrap_or_else(|| *fills.next().unwrap_or(&0.0))).collect();
+            let true_sum: f64 = truth.iter().sum();
+            let true_max = truth.iter().copied().fold(0.0, f64::max);
+            prop_assert!(sum.value().unwrap_or(0.0) <= true_sum * (1.0 + 1e-9), "never more than the members justify");
+            prop_assert!(max.value().unwrap_or(0.0) <= true_max);
         }
     }
 }

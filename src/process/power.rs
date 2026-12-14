@@ -98,16 +98,18 @@ pub fn split(rows: &mut [ProcessRow], package_w: Option<f32>, idle_w: Option<f32
         }
         return;
     };
-    let share = |r: &ProcessRow| if r.cpu_pct.is_finite() { r.cpu_pct.max(0.0) } else { 0.0 };
+    // A process without a CPU reading (another user's on macOS, the first sample) gets no share
+    // and no figure (#243, rule 46): its work stays with what is not attributed.
+    let share = |r: &ProcessRow| r.cpu().value().map(|c| c.max(0.0));
     // Shares can add up to a little more than the machine (readings a moment apart).
-    let busy: f32 = rows.iter().map(share).sum();
+    let busy: f32 = rows.iter().filter_map(share).sum();
     let capacity_part = package * (busy / 100.0).min(1.0);
     // The listed processes' part of all the CPU's work in the sample.
     let listed = if cpu_total_pct.is_finite() && cpu_total_pct > busy { busy / cpu_total_pct } else { 1.0 };
     let above_idle = valid(idle_w).map_or(0.0, |idle| (package - idle) * listed);
     let given = capacity_part.max(above_idle).clamp(0.0, package);
     for r in rows.iter_mut() {
-        r.power_w = Some(if busy > 0.0 { given * share(r) / busy } else { 0.0 });
+        r.power_w = share(r).map(|s| if busy > 0.0 { given * s / busy } else { 0.0 });
     }
 }
 
@@ -151,7 +153,7 @@ mod tests {
     use super::*;
 
     fn row(pid: u32, cpu: f32) -> ProcessRow {
-        ProcessRow { pid, create_time: pid as i64, cpu_pct: cpu, ..Default::default() }
+        ProcessRow { pid, create_time: pid as i64, cpu_pct: Some(cpu), ..Default::default() }
     }
 
     fn watts(rows: &[ProcessRow]) -> Vec<f32> {
@@ -211,12 +213,13 @@ mod tests {
         let sum: f32 = watts(&rows).iter().sum();
         assert!(sum <= 90.0 + 1e-3 && close(sum, 90.0), "{sum}");
         assert_eq!(unattributed(&rows, Some(90.0)), Some(0.0));
-        // Whatever the idle level, even a broken one, and with broken shares (counted as none).
+        // Whatever the idle level, even a broken one, and with broken shares: a share that is not a
+        // number is no CPU reading and gets no figure (rule 46), a negative one counts as none.
         let mut rows = vec![row(1, f32::NAN), row(2, -5.0), row(3, 50.0)];
         for idle in [None, Some(-10.0), Some(f32::NAN), Some(0.0)] {
             split(&mut rows, Some(60.0), idle, 0.0);
-            let w = watts(&rows);
-            assert!(w[0] == 0.0 && w[1] == 0.0 && w[2] <= 60.0, "{idle:?}: {w:?}");
+            let w: Vec<Option<f32>> = rows.iter().map(|r| r.power_w).collect();
+            assert!(w[0].is_none() && w[1] == Some(0.0) && w[2].is_some_and(|w| w <= 60.0), "{idle:?}: {w:?}");
         }
         // Nothing ran: nothing given.
         let mut rows = vec![row(1, 0.0)];
@@ -247,7 +250,7 @@ mod tests {
         let mut first = vec![row(7, 40.0), row(8, 10.0)];
         split(&mut first, Some(50.0), None, 0.0);
         assert!(close(first[0].power_w.unwrap(), 20.0));
-        let reused = ProcessRow { pid: 7, create_time: 99, cpu_pct: 0.0, ..Default::default() };
+        let reused = ProcessRow { pid: 7, create_time: 99, cpu_pct: Some(0.0), ..Default::default() };
         let mut second = vec![reused, row(8, 10.0)];
         split(&mut second, Some(50.0), None, 0.0);
         assert_eq!(second[0].power_w, Some(0.0));

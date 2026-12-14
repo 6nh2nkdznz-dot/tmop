@@ -3,8 +3,8 @@
 //!
 //! `proc_pidinfo(PROC_PIDTASKALLINFO)`, `proc_pid_rusage` and `KERN_PROCARGS2` only answer for
 //! processes of the same user unless TMOP runs as root; for the others the row keeps what every
-//! user may read (`PROC_PIDT_SHORTBSDINFO`, `proc_pidpath`, `kinfo_proc`) and leaves CPU, memory
-//! and threads at zero.
+//! user may read (`PROC_PIDT_SHORTBSDINFO`, `proc_pidpath`, `kinfo_proc`) and has no reading of
+//! CPU, memory, threads, page faults, open files and disk I/O (#243, rule 46), never 0.
 
 use super::darwin::{bundle_name, filetime, join_args, mach_to_100ns, parse_extern_proc, parse_procargs2, ExternProc, KINFO_PROC_SIZE};
 use super::{Priority, ProcessRow, Status, Totals};
@@ -270,9 +270,10 @@ mod cg {
 #[derive(Clone, Copy)]
 struct Prev {
     create_time: i64,
-    cpu_time: u64,
-    read: u64,
-    write: u64,
+    /// `None` where the task info could not be read.
+    cpu_time: Option<u64>,
+    /// Disk bytes read and written; `None` without `proc_pid_rusage`.
+    io: Option<(u64, u64)>,
 }
 
 /// Facts about a process that do not change while it runs.
@@ -307,8 +308,8 @@ impl Enumerator {
     pub fn collect(&mut self, logical_cpus: usize, gpu_by_pid: Option<&HashMap<u32, f32>>) -> Result<(Vec<ProcessRow>, Totals), String> {
         let pids = list_pids()?;
         let now = Instant::now();
-        let elapsed_100ns = self.last.map(|t| now.duration_since(t).as_nanos() as f64 / 100.0).unwrap_or(0.0);
-        let elapsed_s = elapsed_100ns / 1e7;
+        // `None` on the first enumeration: no rates yet (#243, rule 39).
+        let elapsed_s = self.last.map(|t| now.duration_since(t).as_secs_f64());
         let (numer, denom) = timebase();
         let efficiency = super::efficiency_marks();
         let windowed = cg::owners();
@@ -331,22 +332,27 @@ impl Enumerator {
             };
             let create_time = if start.0 > 0 { filetime(start.0, start.1) } else { 0 };
             let ri = all.as_ref().and_then(|_| rusage(pid));
-            let cpu_time = all.as_ref().map(|a| mach_to_100ns(a.ptinfo.pti_total_user.saturating_add(a.ptinfo.pti_total_system), numer, denom)).unwrap_or(0);
-            let (read, write) = ri.as_ref().map(|r| (r.ri_diskio_bytesread, r.ri_diskio_byteswritten)).unwrap_or((0, 0));
-            let (cpu_pct, read_bps, write_bps) = match self.prev.get(&upid) {
-                Some(p) if p.create_time == create_time && elapsed_100ns > 0.0 => (
-                    (cpu_time.saturating_sub(p.cpu_time) as f64 / elapsed_100ns / logical_cpus.max(1) as f64 * 100.0) as f32,
-                    read.saturating_sub(p.read) as f64 / elapsed_s.max(1e-3),
-                    write.saturating_sub(p.write) as f64 / elapsed_s.max(1e-3),
-                ),
-                _ => (0.0, 0.0, 0.0),
+            // Without the task info (another user's process) none of these has a reading (#243).
+            let cpu_time = all.as_ref().map(|a| mach_to_100ns(a.ptinfo.pti_total_user.saturating_add(a.ptinfo.pti_total_system), numer, denom));
+            let io = ri.as_ref().map(|r| (r.ri_diskio_bytesread, r.ri_diskio_byteswritten));
+            // The last reading of the same process; one not in the last enumeration started since,
+            // its counters from 0 (rule 46). A reading missing either time gives no rate.
+            let p = self.prev.get(&upid).filter(|p| p.create_time == create_time);
+            let before = |pick: fn(&Prev) -> Option<u64>| -> Option<Option<u64>> {
+                match p {
+                    Some(p) => pick(p).map(Some),
+                    None => Some(None),
+                }
             };
-            next_prev.insert(upid, Prev { create_time, cpu_time, read, write });
-            let handles = all.as_ref().and_then(|a| fd_count(pid, a.pbsd.pbi_nfiles, &mut self.fd_buf)).unwrap_or(0);
-            let threads = all.as_ref().map(|a| a.ptinfo.pti_threadnum.max(0) as u32).unwrap_or(0);
+            let cpu_pct = cpu_time.zip(before(|p| p.cpu_time)).and_then(|(now, b)| super::cpu_share(b, now, elapsed_s, logical_cpus));
+            let read_bps = io.zip(before(|p| p.io.map(|i| i.0))).and_then(|((r, _), b)| super::counter_rate(b, r, elapsed_s));
+            let write_bps = io.zip(before(|p| p.io.map(|i| i.1))).and_then(|((_, w), b)| super::counter_rate(b, w, elapsed_s));
+            next_prev.insert(upid, Prev { create_time, cpu_time, io });
+            let handles = all.as_ref().and_then(|a| fd_count(pid, a.pbsd.pbi_nfiles, &mut self.fd_buf));
+            let threads = all.as_ref().map(|a| a.ptinfo.pti_threadnum.max(0) as u32);
             totals.processes += 1;
-            totals.threads += threads as usize;
-            totals.handles += handles as usize;
+            totals.threads += threads.unwrap_or(0) as usize;
+            totals.handles += handles.unwrap_or(0) as usize;
             let key = (upid, create_time);
             let args_buf = &mut self.args_buf;
             let id = self
@@ -367,8 +373,8 @@ impl Enumerator {
                 .map(str::to_string)
                 .or_else(|| all.as_ref().map(|a| c_name(&a.pbsd.pbi_name)).filter(|n| !n.is_empty()))
                 .unwrap_or_else(|| c_name(&short.pbsi_comm));
-            let resident = all.as_ref().map(|a| a.ptinfo.pti_resident_size).unwrap_or(0);
-            let footprint = ri.as_ref().map(|r| r.ri_phys_footprint).unwrap_or(resident);
+            let resident = all.as_ref().map(|a| a.ptinfo.pti_resident_size);
+            let footprint = ri.as_ref().map(|r| r.ri_phys_footprint).or(resident);
             rows.push(ProcessRow {
                 pid: upid,
                 parent_pid: short.pbsi_ppid,
@@ -381,10 +387,14 @@ impl Enumerator {
                 status: if short.pbsi_status == libc::SSTOP { Status::Suspended } else { Status::Running },
                 read_bps,
                 write_bps,
-                net_send_bps: 0.0,
-                net_recv_bps: 0.0,
-                peak_working_set: ri.as_ref().map(|r| r.ri_lifetime_max_phys_footprint).unwrap_or(0).max(footprint),
-                page_faults: all.as_ref().map(|a| a.ptinfo.pti_faults.max(0) as u32).unwrap_or(0),
+                // No per-process network source here.
+                net_send_bps: None,
+                net_recv_bps: None,
+                peak_working_set: match (ri.as_ref().map(|r| r.ri_lifetime_max_phys_footprint), footprint) {
+                    (Some(peak), now) => Some(peak.max(now.unwrap_or(0))),
+                    (None, now) => now,
+                },
+                page_faults: all.as_ref().map(|a| a.ptinfo.pti_faults.max(0) as u32),
                 threads,
                 handles,
                 session_id: 0,
@@ -393,9 +403,9 @@ impl Enumerator {
                 private_working_set: footprint,
                 working_set: resident,
                 commit: footprint,
-                cpu_pct: cpu_pct.clamp(0.0, 100.0),
+                cpu_pct,
                 cpu_time,
-                io_bps: read_bps + write_bps,
+                io_bps: read_bps.zip(write_bps).map(|(r, w)| r + w),
                 gpu_pct: gpu_by_pid.and_then(|m| m.get(&upid).copied()),
                 create_time,
                 efficiency: efficiency.contains(&key),
@@ -582,8 +592,16 @@ mod tests {
             assert_eq!(r.user.as_deref(), Some(user.as_str()));
         }
         assert!(r.command_line.as_deref().unwrap().contains(&*exe.file_name().unwrap().to_string_lossy()), "{:?}", r.command_line);
-        assert!(r.threads >= 1 && r.handles >= 3 && r.private_working_set > 0 && r.working_set > 0, "{r:?}");
-        assert!(r.cpu_time > 0 && r.parent_pid > 0 && !r.arch.is_empty(), "{r:?}");
+        assert!(r.threads >= Some(1) && r.handles >= Some(3) && r.private_working_set > Some(0) && r.working_set > Some(0), "{r:?}");
+        assert!(r.cpu_time > Some(0) && r.parent_pid > 0 && !r.arch.is_empty(), "{r:?}");
+        // The own process is read every time: rates from the second enumeration on.
+        assert!(r.cpu_pct.is_some() && r.read_bps.is_some(), "{r:?}");
+        // Without root another user's task info is unreadable: no reading, never 0 (#243).
+        if !crate::platform::is_elevated() {
+            if let Some(launchd) = rows.iter().find(|r| r.pid == 1) {
+                assert_eq!((launchd.cpu_time, launchd.private_working_set, launchd.threads), (None, None, None), "{launchd:?}");
+            }
+        }
         assert_eq!(r.status, Status::Running);
         // Started within the last day, as a FILETIME.
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();

@@ -4,6 +4,7 @@ use super::processes::{app_label, key_once};
 use super::theme::{self, Palette};
 use super::widgets::Icon;
 use super::{kit, App};
+use crate::metrics::reading::Total;
 use crate::process::{self, format_bytes, Action, Priority, ProcessRow};
 use eframe::egui::{self, Color32};
 use kit::DialogButton;
@@ -199,14 +200,18 @@ impl App {
         let mut answer = None;
         let row = &p.row;
         let app = app_label(row);
-        let cpu_text = |pct: f32| format!("{:.1}% CPU", self.shown_cpu(pct, logical));
+        // What ending frees, from the figures TMOP could read: a lower bound ("≥") when some
+        // member has none, a dash when none has (#243, rules 46 and 47).
+        let none = crate::metrics::reading::NONE_TEXT;
+        let cpu_text = |t: Total| if t.value().is_some() { t.text(|pct| format!("{:.1}% CPU", self.shown_cpu(pct as f32, logical))) } else { format!("CPU {none}") };
+        let mem_text = |t: Total| if t.value().is_some() { t.text(format_bytes) } else { format!("memory {none}") };
         kit::dialog(ctx, "confirm", |ui| {
             ui.spacing_mut().item_spacing.y = 18.0;
             match &p.kind {
                 Confirm::EndTree { members } => {
                     let n = members.len();
-                    let mem: u64 = members.iter().map(|m| m.private_working_set).sum();
-                    let cpu: f32 = members.iter().map(|m| m.cpu_pct).sum();
+                    let mem: Total = members.iter().map(|m| Total::of(m.memory().value().map(|v| v as f64))).sum();
+                    let cpu: Total = members.iter().map(|m| Total::of(m.cpu().value().map(f64::from))).sum();
                     let windows = members.iter().filter(|m| m.has_window).count();
                     let system = members.iter().filter(|m| process::is_system_account(m.user.as_deref())).count();
                     kit::dialog_header(
@@ -216,7 +221,7 @@ impl App {
                         &format!("End {app} and all **{n} processes**?"),
                         &format!("Every {app} window closes at once. Unsaved data in those processes is lost."),
                     );
-                    let frees = format!("{} \u{b7} {}", format_bytes(mem as f64), cpu_text(cpu));
+                    let frees = format!("{} \u{b7} {}", mem_text(mem), cpu_text(cpu));
                     let open = format!("{windows} window{}", if windows == 1 { "" } else { "s" });
                     let sys = if system == 0 { "None affected".to_string() } else { format!("{system} process{}", if system == 1 { "" } else { "es" }) };
                     kit::fact_box(ui, pal, &[("Frees about", &frees, Some(st.ok)), ("Open windows", &open, None), ("System processes", &sys, (system > 0).then_some(st.warn))]);
@@ -237,7 +242,7 @@ impl App {
                         &format!("End **{}**?", row.name),
                         &format!("{} (PID {}) is closed at once. Unsaved data in it is lost.", row.name, row.pid),
                     );
-                    let frees = format!("{} \u{b7} {}", format_bytes(row.private_working_set as f64), cpu_text(row.cpu_pct));
+                    let frees = format!("{} \u{b7} {}", mem_text(Total::of(row.memory().value().map(|v| v as f64))), cpu_text(Total::of(row.cpu().value().map(f64::from))));
                     kit::fact_box(ui, pal, &[("Frees about", &frees, Some(st.ok))]);
                     let end = format!("End {}", row.name);
                     answer = match kit::dialog_buttons(ui, pal, &[DialogButton::Ghost("Cancel"), DialogButton::Danger(&end)]) {

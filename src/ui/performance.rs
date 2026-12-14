@@ -318,11 +318,12 @@ impl App {
             match self.perf.top_spark.get_mut(&g.key) {
                 Some(s) => {
                     s.resize(cap);
-                    s.push(g.cpu);
+                    // A gap where no member had a reading (rule 46).
+                    s.push(g.cpu.value().map_or(f32::NAN, |c| c as f32));
                 }
-                None if g.cpu > 0.0 => {
+                None if g.cpu.bar() > 0.0 => {
                     let mut s = Series::new(cap);
-                    s.push(g.cpu);
+                    s.push(g.cpu.bar());
                     self.perf.top_spark.insert(g.key.clone(), s);
                 }
                 None => {}
@@ -1098,7 +1099,7 @@ impl App {
             if let Some(series) = self.perf.top_spark.get(&g.key) {
                 spark_fixed(&p, spark, series, pal.accent, (0.0, hi), cap, 0.0, self.settings.graphs.smooth_curves, clock);
             }
-            p.text(pos2(row.right(), cy), Align2::RIGHT_CENTER, cpu_text(g.cpu), theme::mono(12.0), pal.text_table());
+            p.text(pos2(row.right(), cy), Align2::RIGHT_CENTER, g.cpu.text(|c| cpu_text(c as f32)), theme::mono(12.0), pal.text_table());
             if resp.clicked() {
                 if let Some(r) = fd.rows.get(g.top) {
                     *act = Some(Act::Select(r.pid, r.create_time));

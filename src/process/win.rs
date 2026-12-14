@@ -181,8 +181,8 @@ impl Enumerator {
     pub fn collect(&mut self, logical_cpus: usize, gpu_by_pid: Option<&HashMap<u32, f32>>) -> Result<(Vec<ProcessRow>, Totals), String> {
         let buf = query_system_information(SYSTEM_PROCESS_INFORMATION_CLASS, 1 << 20)?;
         let now = Instant::now();
-        let elapsed_100ns = self.last.map(|t| now.duration_since(t).as_nanos() as f64 / 100.0).unwrap_or(0.0);
-        let elapsed_s = elapsed_100ns / 1e7;
+        // `None` on the first enumeration: no rates yet (#243, rule 39).
+        let elapsed_s = self.last.map(|t| now.duration_since(t).as_secs_f64());
         let mut rows = Vec::with_capacity(512);
         let mut next_prev = HashMap::with_capacity(512);
         let mut totals = Totals { processes: 0, threads: 0, handles: 0 };
@@ -190,6 +190,8 @@ impl Enumerator {
         let mut guard = 0;
         let efficiency = super::efficiency_marks();
         let windowed = windowed_pids();
+        // Per-process network bytes only while the counting session runs (not elevated: none).
+        let net_on = super::netio::state() == super::netio::State::Running;
         let net_totals = super::netio::totals();
         loop {
             guard += 1;
@@ -217,15 +219,16 @@ impl Enumerator {
             let read = (spi.read_transfer_count.max(0) + spi.other_transfer_count.max(0) / 2) as u64;
             let write = (spi.write_transfer_count.max(0) + spi.other_transfer_count.max(0) / 2) as u64;
             let net = net_totals.get(&pid).copied().unwrap_or_default();
-            let (cpu_pct, read_bps, write_bps, (net_send_bps, net_recv_bps)) = match self.prev.get(&pid) {
-                Some(p) if p.create_time == spi.create_time && elapsed_100ns > 0.0 && pid != 0 => (
-                    ((cpu_time.saturating_sub(p.cpu_time)) as f64 / elapsed_100ns / logical_cpus.max(1) as f64 * 100.0) as f32,
-                    read.saturating_sub(p.read) as f64 / elapsed_s.max(1e-3),
-                    write.saturating_sub(p.write) as f64 / elapsed_s.max(1e-3),
-                    super::netio::rates(p.net, net, elapsed_s.max(1e-3)),
-                ),
-                _ => (0.0, 0.0, 0.0, (0.0, 0.0)),
-            };
+            // The last reading of the same process (a reused PID is another process); a process
+            // not in the last enumeration started since, its counters from 0 (rule 46).
+            let p = self.prev.get(&pid).filter(|p| p.create_time == spi.create_time);
+            // The System Idle Process's "CPU time" is the processors' idle time, not work: no share
+            // (it was 0 before #243; Task Manager shows the idle share there, TMOP shows none).
+            let cpu_pct = if pid == 0 { None } else { super::cpu_share(p.map(|p| p.cpu_time), cpu_time, elapsed_s, logical_cpus) };
+            let read_bps = super::counter_rate(p.map(|p| p.read), read, elapsed_s);
+            let write_bps = super::counter_rate(p.map(|p| p.write), write, elapsed_s);
+            let net_send_bps = super::counter_rate(p.map(|p| p.net.sent), net.sent, elapsed_s).filter(|_| net_on);
+            let net_recv_bps = super::counter_rate(p.map(|p| p.net.received), net.received, elapsed_s).filter(|_| net_on);
             next_prev.insert(pid, Prev { create_time: spi.create_time, cpu_time, read, write, net });
             let threads_at = offset + std::mem::size_of::<SystemProcessInformation>();
             let suspended = pid > 4 && all_threads_suspended(&buf, threads_at, spi.number_of_threads as usize);
@@ -250,19 +253,20 @@ impl Enumerator {
                 write_bps,
                 net_send_bps,
                 net_recv_bps,
-                peak_working_set: spi.peak_working_set_size as u64,
-                page_faults: spi.page_fault_count,
-                threads: spi.number_of_threads,
-                handles: spi.handle_count,
+                // NtQuerySystemInformation reports these for every process, protected ones too.
+                peak_working_set: Some(spi.peak_working_set_size as u64),
+                page_faults: Some(spi.page_fault_count),
+                threads: Some(spi.number_of_threads),
+                handles: Some(spi.handle_count),
                 session_id: spi.session_id,
                 base_priority: spi.base_priority,
                 priority: None,
-                private_working_set: spi.working_set_private_size.max(0) as u64,
-                working_set: spi.working_set_size as u64,
-                commit: spi.pagefile_usage as u64,
-                cpu_pct: cpu_pct.clamp(0.0, 100.0),
-                cpu_time,
-                io_bps: read_bps + write_bps,
+                private_working_set: Some(spi.working_set_private_size.max(0) as u64),
+                working_set: Some(spi.working_set_size as u64),
+                commit: Some(spi.pagefile_usage as u64),
+                cpu_pct,
+                cpu_time: Some(cpu_time),
+                io_bps: read_bps.zip(write_bps).map(|(r, w)| r + w),
                 // Every process the engine counters cover: one not in them used no engine (0);
                 // without the counters no reading (#243).
                 gpu_pct: gpu_by_pid.map(|m| m.get(&pid).copied().unwrap_or(0.0)),
@@ -699,6 +703,25 @@ pub(super) mod tests {
         let _ = c.kill();
         let _ = c.wait();
         assert_eq!(rows.iter().find(|r| r.pid == c.id()).map(|r| r.create_time), Some(start));
+    }
+
+    /// Rule 46 on this machine: the first enumeration has no rates; the second has them for
+    /// every process, protected ones included (their figures come from the system's process
+    /// list, not `OpenProcess`), except the System Idle Process's CPU share, which is idle time.
+    #[test]
+    fn every_process_has_its_figures_after_two_enumerations() {
+        let mut e = Enumerator::new();
+        let first = e.collect(4, None).unwrap().0;
+        assert!(first.iter().all(|r| r.cpu_pct.is_none() && r.io_bps.is_none()));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let rows = e.collect(4, None).unwrap().0;
+        let idle = rows.iter().find(|r| r.pid == 0).expect("the System Idle Process");
+        assert_eq!(idle.cpu_pct, None);
+        // A process that started between the two counts from 0, so every other row has all.
+        for r in rows.iter().filter(|r| r.pid != 0) {
+            let all = [r.cpu_pct.is_some(), r.io_bps.is_some(), r.private_working_set.is_some(), r.threads.is_some(), r.handles.is_some(), r.cpu_time.is_some()];
+            assert!(all.iter().all(|&a| a), "{} ({}) {all:?}", r.name, r.pid);
+        }
     }
 
     #[test]

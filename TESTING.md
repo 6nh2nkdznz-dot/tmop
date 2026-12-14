@@ -195,9 +195,16 @@ figure the system does not report is no reading (never 0 or "0 B") and a machine
 shows no GPU panel; Apple Silicon's memory is "Unified memory"; a held reading and a GPU asleep
 are marked. Rule 45: the estimate mark goes in a label ("CPU package power (est.)", "Battery
 health (est.)", "Power (est.)") or after the value in running text ("1 h 30 min left (est.)"),
-never into a unit slot. They are checked with generated inputs in `reading.rs`,
-`src/metrics/props.rs`, `src/ui/mod.rs`, `src/ui/health.rs`, `src/pro/recorder.rs`,
-`src/alerts.rs` and `src/dump.rs`.
+never into a unit slot. Rules 46-48 cover the processes: a figure of one process TMOP could not
+read (another user's process: on Linux its I/O and open files, on macOS nearly all its figures) is
+no reading and never names a process as the busiest; a figure of several processes (a group row,
+an app, a user) is the sum of the members with a reading, marked "≥" when some member has none
+(`Total`); and sorting puts no reading after every figure in either direction, in a total
+order. Rule 49: every battery figure the system gives as "unknown" (or out of range) is no
+reading, a rate of 0 only where the system reported it, and the low-power mode follows the power
+source alone, an unknown one counting as mains. They are checked with generated inputs in `reading.rs`,
+`src/metrics/props.rs`, `src/ui/mod.rs`, `src/ui/health.rs`, `src/ui/processes.rs`,
+`src/pro/recorder.rs`, `src/pro/power/parse.rs`, `src/alerts.rs` and `src/dump.rs`.
 
 `TMOP --dump` is written by a pure function of one sample (`src/dump.rs`). Its golden tests print
 a fixed sample with measured values, an estimate and values without a reading, and each GPU case
@@ -206,7 +213,7 @@ text line for line, so a change in what is printed is always deliberate: change 
 text in the same commit.
 
 ```sh
-cargo test --locked --lib -- metrics::reading dump:: pro::recorder alerts::   # the readings
+cargo test --locked --lib -- metrics::reading dump:: pro::recorder pro::power alerts:: ui::processes::props   # the readings
 ```
 
 ## Measuring coverage

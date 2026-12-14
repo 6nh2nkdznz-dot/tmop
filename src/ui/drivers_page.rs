@@ -396,7 +396,14 @@ fn service_panel(ui: &mut egui::Ui, rect: Rect, fd: &FrameData<'_>, svc: Option<
         y += 26.0;
     }
     if let Some(r) = process_row {
-        let res = format!("{:.1}% CPU \u{b7} {} \u{b7} {}", r.cpu_pct, format_bytes(r.private_working_set as f64), format_rate(r.io_bps));
+        // A figure TMOP could not read is a dash after its name, never 0 (#243, rule 46).
+        let none = crate::metrics::reading::NONE_TEXT;
+        let res = format!(
+            "{} \u{b7} {} \u{b7} {}",
+            r.cpu().value().map_or_else(|| format!("CPU {none}"), |c| format!("{c:.1}% CPU")),
+            r.memory().value().map_or_else(|| format!("memory {none}"), |m| format_bytes(m as f64)),
+            r.disk().value().map_or_else(|| format!("disk {none}"), format_rate)
+        );
         y += detail_row(&p, pal, pos2(x, y), w, "Resources", &res, true, None, 1);
     }
     if !facts.company.is_empty() {
@@ -459,7 +466,7 @@ mod tests {
             service("BITS", "Stopped", "Disabled", "Shared process", 0, "Microsoft Corporation"),
         ];
         let (snap, hist, smooth) = (Snapshot::default(), History::new(8), super::super::Smooth::default());
-        let rows = vec![ProcessRow { pid: 2112, name: "svchost.exe".into(), create_time: 7, cpu_pct: 0.1, ..Default::default() }];
+        let rows = vec![ProcessRow { pid: 2112, name: "svchost.exe".into(), create_time: 7, cpu_pct: Some(0.1), ..Default::default() }];
         let fd = FrameData { snap: &snap, hist: &hist, rows: &rows, smooth: &smooth, pal, metric_colors: Default::default(), bloom: 0.0, phase: 0.0, glide: false, time: 0.0, show_self: false, lasting: Default::default(), gpus_separated: false, disks_separated: false };
         let mut info = InfoCache::default();
         for (width, drivers, selected) in [(1500.0, false, None), (1500.0, false, Some("Dnscache")), (900.0, false, Some("Spooler")), (1500.0, true, None), (900.0, true, Some("Spooler"))] {

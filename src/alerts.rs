@@ -258,9 +258,10 @@ fn body(m: Metric, rule: &Rule, fahrenheit: bool, rows: &[ProcessRow], hottest: 
     if let Some(h) = hottest.filter(|_| m == Metric::Temperature) {
         text.push_str(&format!(" Hottest: {} {} ({})", h.what, degrees(h.c), h.source));
     }
+    // Only a process with a reading can be named the busiest (#243, rule 46).
     let busiest = match m {
-        Metric::Cpu => rows.iter().filter(|r| r.pid != 0).max_by(|a, b| a.cpu_pct.total_cmp(&b.cpu_pct)).map(|r| (r, format!("{:.0}%", r.cpu_pct))),
-        Metric::Memory => rows.iter().filter(|r| r.pid != 0).max_by_key(|r| r.private_working_set).map(|r| (r, format_bytes(r.private_working_set as f64))),
+        Metric::Cpu => rows.iter().filter(|r| r.pid != 0).filter_map(|r| Some((r, r.cpu().value()?))).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(r, c)| (r, format!("{c:.0}%"))),
+        Metric::Memory => rows.iter().filter(|r| r.pid != 0).filter_map(|r| Some((r, r.memory().value()?))).max_by_key(|x| x.1).map(|(r, m)| (r, format_bytes(m as f64))),
         Metric::Temperature => None,
     };
     if let Some((r, what)) = busiest.filter(|(r, _)| !r.name.is_empty()) {
@@ -691,7 +692,7 @@ mod tests {
     }
 
     fn row(pid: u32, name: &str, cpu: f32, mem: u64) -> ProcessRow {
-        ProcessRow { pid, name: name.into(), cpu_pct: cpu, private_working_set: mem, ..Default::default() }
+        ProcessRow { pid, name: name.into(), cpu_pct: Some(cpu), private_working_set: Some(mem), ..Default::default() }
     }
 
     fn all_on() -> Config {

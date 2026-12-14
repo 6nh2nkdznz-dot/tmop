@@ -5,10 +5,11 @@ use super::drivers_page::{driver_like_page, InfoCache};
 use super::hardware::{self, Hardware};
 use super::kit::{self, category_color, empty_state, section_card, StatTile, STAT_GAP, STAT_TILE_H};
 use super::pro_pages::{page_layout, toolbar};
-use super::table::{self, cmp_f, cmp_str, Cell, Col, TableState};
+use super::table::{self, cmp_str, Cell, Col, TableState};
 use super::theme;
 use super::widgets::{self, Button, Icon};
 use super::{App, FrameData, Page};
+use crate::metrics::reading::Total;
 use crate::metrics::{History, SampleStamps, Series};
 use crate::pro::drivers::control::{self, Action, Done, Offer};
 use crate::pro::inventory::{keys, Sections, Service, StartupApp};
@@ -98,7 +99,8 @@ impl Default for InventoryState {
 /// Per-application resource use accumulated since TMOP started.
 #[derive(Default)]
 pub struct AppHistory {
-    seen: HashMap<u32, (i64, u64)>,
+    /// pid -> (creation time, CPU time at the last sample; `None` where it could not be read).
+    seen: HashMap<u32, (i64, Option<u64>)>,
     pub apps: HashMap<String, HistoryEntry>,
     pub since: Option<Instant>,
     /// Recent CPU use (percent of the machine) summed per (account, session) for the Users page.
@@ -112,10 +114,11 @@ pub struct AppHistory {
 pub struct HistoryEntry {
     pub name: String,
     pub path: String,
-    /// CPU time used while observed (100 ns units).
-    pub cpu_time: u64,
-    pub io_bytes: f64,
-    pub peak_memory: u64,
+    /// CPU time used while observed (100 ns units). Each figure is what the readings give: a
+    /// lower bound when some process of the app could not be read (#243, rule 47).
+    pub cpu_time: Total,
+    pub io_bytes: Total,
+    pub peak_memory: Total,
     pub launches: u32,
     pub running: u32,
     pub last_seen: Option<Instant>,
@@ -141,17 +144,28 @@ impl AppHistory {
         let mut next = HashMap::with_capacity(rows.len());
         for r in rows.iter().filter(|r| r.pid != 0 && r.pid != 4) {
             let e = self.apps.entry(r.name.to_lowercase()).or_insert_with(|| HistoryEntry { name: r.name.clone(), ..Default::default() });
+            let known = self.seen.get(&r.pid).is_some_and(|(ct, _)| *ct == r.create_time);
+            // A process seen for the first time may have no rate yet (the first sample after
+            // start has none for any process): that is not a figure TMOP cannot read, so it adds
+            // nothing rather than making the app's I/O a lower bound for good (rule 47).
+            if known || r.io_bps.is_some() {
+                e.io_bytes = e.io_bytes.sum(Total::of(r.io_bps.map(|b| b * dt)));
+            }
             match self.seen.get(&r.pid) {
-                Some((ct, prev)) if *ct == r.create_time => e.cpu_time += r.cpu_time.saturating_sub(*prev),
-                _ => e.launches += 1,
+                Some((ct, prev)) if *ct == r.create_time => e.cpu_time = e.cpu_time.sum(Total::of(r.cpu_time.zip(*prev).map(|(now, before)| now.saturating_sub(before) as f64))),
+                _ => {
+                    e.launches += 1;
+                    // Its time before it was seen is not counted; a process it cannot be read of
+                    // makes the app's figure a lower bound from now on.
+                    e.cpu_time = e.cpu_time.sum(Total::of(r.cpu_time.map(|_| 0.0)));
+                }
             }
             if e.path.is_empty() {
                 if let Some(p) = &r.path {
                     e.path = p.clone();
                 }
             }
-            e.io_bytes += r.io_bps * dt;
-            e.peak_memory = e.peak_memory.max(r.private_working_set);
+            e.peak_memory = e.peak_memory.max(Total::of_reading(r.memory()));
             e.running += 1;
             e.last_seen = Some(Instant::now());
             next.insert(r.pid, (r.create_time, r.cpu_time));
@@ -169,9 +183,11 @@ impl AppHistory {
         if !self.user_times.take(hist, seq, cap) {
             return;
         }
-        let mut sums: HashMap<(String, u32), f32> = HashMap::new();
+        // The CPU of the processes with a reading; a gap where none of an account's has one.
+        let mut sums: HashMap<(String, u32), Total> = HashMap::new();
         for r in rows.iter().filter(|r| r.pid != 0) {
-            *sums.entry((user_label(r), r.session_id)).or_default() += r.cpu_pct;
+            let e = sums.entry((user_label(r), r.session_id)).or_default();
+            *e = e.sum(Total::of_reading(r.cpu()));
         }
         self.user_cpu.retain(|k, _| sums.contains_key(k));
         for (k, v) in sums {
@@ -179,7 +195,7 @@ impl AppHistory {
             if s.capacity != cap {
                 s.resize(cap);
             }
-            s.push(v);
+            s.push(v.value().map_or(f32::NAN, |c| c as f32));
         }
     }
 
@@ -194,11 +210,14 @@ impl AppHistory {
     pub fn user_trend(&self, session: u32, matches: impl Fn(&str) -> bool) -> Vec<f32> {
         let series: Vec<&Series> = self.user_cpu.iter().filter(|((u, s), _)| *s == session && matches(u)).map(|(_, v)| v).collect();
         let len = series.iter().map(|s| s.values.len()).max().unwrap_or(0);
-        let mut out = vec![0.0; len];
+        let mut out = vec![f32::NAN; len];
         for s in series {
             let skip = len - s.values.len();
             for (i, v) in s.values.iter().enumerate() {
-                out[skip + i] += v;
+                if !v.is_nan() {
+                    let o = &mut out[skip + i];
+                    *o = if o.is_nan() { *v } else { *o + v };
+                }
             }
         }
         out
@@ -487,15 +506,16 @@ impl App {
         let h = &self.pro.inv.history;
         let list: Vec<HistoryEntry> = h.apps.values().cloned().collect();
         let since = h.since.map(|s| s.elapsed()).unwrap_or_default();
-        let total_cpu: u64 = list.iter().map(|e| e.cpu_time).sum();
-        let total_io: f64 = list.iter().map(|e| e.io_bytes).sum();
-        let top = list.iter().max_by_key(|e| e.cpu_time);
+        let total_cpu: Total = list.iter().map(|e| e.cpu_time).sum();
+        let total_io: Total = list.iter().map(|e| e.io_bytes).sum();
+        let time_text = |t: Total| t.text(|v| format_cpu_time(v as u64));
+        let top = list.iter().filter(|e| e.cpu_time.value().is_some()).max_by(|a, b| a.cpu_time.key().total_cmp(&b.cpu_time.key()));
         let tiles = [
             StatTile::new("Observed", super::fmt_hms(since), "since TMOP started"),
-            StatTile::new("CPU time", format_cpu_time(total_cpu), format!("{} applications", list.len())),
-            StatTile::new("Busiest", top.map(|t| t.name.clone()).unwrap_or_default(), top.map(|t| format!("{} CPU", format_cpu_time(t.cpu_time))).unwrap_or_default())
-                .bar(top.map(|t| t.cpu_time as f32 / total_cpu.max(1) as f32).unwrap_or(0.0), theme::status(&pal).danger),
-            StatTile::new("I/O", format_bytes(total_io), "read + written by apps"),
+            StatTile::new("CPU time", time_text(total_cpu), format!("{} applications", list.len())),
+            StatTile::new("Busiest", top.map(|t| t.name.clone()).unwrap_or_default(), top.map(|t| format!("{} CPU", time_text(t.cpu_time))).unwrap_or_default())
+                .bar(top.map(|t| t.cpu_time.bar() / total_cpu.bar().max(1.0)).unwrap_or(0.0), theme::status(&pal).danger),
+            StatTile::new("I/O", total_io.text(format_bytes), "read + written by apps"),
         ];
         let used = kit::stat_grid(&p, area, &pal, &tiles, 190.0);
 
@@ -505,19 +525,21 @@ impl App {
         let (_, share_h) = kit::stacked_heights(area.bottom() - area.top() - used - BLOCK_GAP, BLOCK_GAP, share_h, kit::MIN_LIST_H, share_h);
         let share = Rect::from_min_size(pos2(area.left(), area.top() + used + BLOCK_GAP), vec2(area.width(), share_h));
         if share_h > 0.0 {
-            let content = section_card(&p, share, &pal, "Share of CPU time", &format!("{} total", format_cpu_time(total_cpu)));
-            let mut ranked: Vec<&HistoryEntry> = list.iter().filter(|e| e.cpu_time > 0).collect();
-            ranked.sort_by(|a, b| b.cpu_time.cmp(&a.cpu_time).then_with(|| cmp_str(&a.name, &b.name)));
+            let content = section_card(&p, share, &pal, "Share of CPU time", &format!("{} total", time_text(total_cpu)));
+            let total_cpu = total_cpu.value().unwrap_or(0.0) as u64;
+            let time = |e: &HistoryEntry| e.cpu_time.value().unwrap_or(0.0) as u64;
+            let mut ranked: Vec<&HistoryEntry> = list.iter().filter(|e| time(e) > 0).collect();
+            ranked.sort_by(|a, b| time(b).cmp(&time(a)).then_with(|| cmp_str(&a.name, &b.name)));
             let bar = Rect::from_min_size(content.min, vec2(content.width(), 12.0));
             if ranked.is_empty() {
                 widgets::bar(&p, bar, 0.0, pal.accent);
             } else {
-                let mut parts: Vec<(f32, Color32)> = ranked.iter().take(5).enumerate().map(|(i, e)| (e.cpu_time as f32, category_color(i))).collect();
-                let top5: u64 = ranked.iter().take(5).map(|e| e.cpu_time).sum();
+                let mut parts: Vec<(f32, Color32)> = ranked.iter().take(5).enumerate().map(|(i, e)| (time(e) as f32, category_color(i))).collect();
+                let top5: u64 = ranked.iter().take(5).map(|e| time(e)).sum();
                 parts.push((total_cpu.saturating_sub(top5) as f32, pal.raise(0.18)));
                 widgets::share_bar(&p, bar, &parts, 2.0);
                 let pct = |t: u64| t as f64 * 100.0 / total_cpu.max(1) as f64;
-                let mut labels: Vec<(String, Color32)> = ranked.iter().take(5).enumerate().map(|(i, e)| (format!("{} {:.0}%", clip_name(&e.name), pct(e.cpu_time)), category_color(i))).collect();
+                let mut labels: Vec<(String, Color32)> = ranked.iter().take(5).enumerate().map(|(i, e)| (format!("{} {:.0}%", clip_name(&e.name), pct(time(e))), category_color(i))).collect();
                 if total_cpu > top5 {
                     labels.push((format!("others {:.0}%", pct(total_cpu - top5)), pal.raise(0.18)));
                 }
@@ -531,9 +553,10 @@ impl App {
         let mut order: Vec<usize> = (0..list.len()).filter(|i| table::matches(&st.filter, &[&list[*i].name, &list[*i].path])).collect();
         st.sort(&list, &mut order, |a, b, col| match col {
             0 => cmp_str(&a.name, &b.name),
-            1 => a.cpu_time.cmp(&b.cpu_time),
-            2 => cmp_f(a.io_bytes, b.io_bytes),
-            3 => a.peak_memory.cmp(&b.peak_memory),
+            // No reading after every figure, whichever the direction (rule 48).
+            1 => a.cpu_time.table_order(b.cpu_time, st.desc),
+            2 => a.io_bytes.table_order(b.io_bytes, st.desc),
+            3 => a.peak_memory.table_order(b.peak_memory, st.desc),
             4 => a.launches.cmp(&b.launches),
             5 => a.running.cmp(&b.running),
             _ => cmp_str(&a.path, &b.path),
@@ -544,9 +567,9 @@ impl App {
             let e = &list[i];
             match col {
                 0 => Cell::new(&e.name).icon(Some(e.path.as_str())),
-                1 => Cell::new(format_cpu_time(e.cpu_time)),
-                2 => Cell::new(format_bytes(e.io_bytes)),
-                3 => Cell::new(format_bytes(e.peak_memory as f64)),
+                1 => Cell::new(time_text(e.cpu_time)),
+                2 => Cell::new(e.io_bytes.text(format_bytes)),
+                3 => Cell::new(e.peak_memory.text(format_bytes)),
                 4 => Cell::new(e.launches.to_string()),
                 5 if e.running == 0 => Cell::new("0").color(pal.text_faint),
                 5 => Cell::new(e.running.to_string()),
@@ -706,11 +729,11 @@ impl App {
         }
         let p = ui.painter().clone();
         let interactive = list.iter().filter(|u| u.is_active()).count();
-        let top = list.iter().max_by(|a, b| a.cpu.total_cmp(&b.cpu));
+        let top = list.iter().filter(|u| u.cpu.value().is_some()).max_by(|a, b| a.cpu.key().total_cmp(&b.cpu.key()));
         let tiles = [
             StatTile::new("Accounts", list.len().to_string(), if sessions { "Distinct account / session pairs" } else { "Accounts with processes" }),
             StatTile::new("Signed in", interactive.to_string(), if sessions { "Sessions with app windows" } else { "Accounts with app windows" }),
-            StatTile::new("Busiest", top.map(|t| format!("{:.1}%", t.cpu)).unwrap_or_default(), top.map(|t| short_account(&t.user).to_string()).unwrap_or_default()).bar(top.map(|t| t.cpu / 100.0).unwrap_or(0.0), st.danger),
+            StatTile::new("Busiest", top.map(|t| t.cpu.text(|c| format!("{c:.1}%"))).unwrap_or_default(), top.map(|t| short_account(&t.user).to_string()).unwrap_or_default()).bar(top.map(|t| t.cpu.bar() / 100.0).unwrap_or(0.0), st.danger),
             StatTile::new("Processes", fd.rows.len().to_string(), format!("{} with windows", fd.rows.iter().filter(|r| r.has_window).count())),
         ];
         let used = kit::stat_grid(&p, area, &pal, &tiles, 190.0);
@@ -724,9 +747,9 @@ impl App {
             0 => cmp_str(&a.user, &b.user),
             1 => a.session.cmp(&b.session),
             2 => a.procs.cmp(&b.procs),
-            3 | 6 => cmp_f(a.cpu as f64, b.cpu as f64),
-            4 => a.mem.cmp(&b.mem),
-            5 => cmp_f(a.io, b.io),
+            3 | 6 => a.cpu.table_order(b.cpu, stt.desc),
+            4 => a.mem.table_order(b.mem, stt.desc),
+            5 => a.io.table_order(b.io, stt.desc),
             _ => a.is_active().cmp(&b.is_active()),
         });
 
@@ -763,9 +786,9 @@ impl App {
                 }
                 1 => Cell::new(u.session.to_string()).color(pal.text_dim),
                 2 => Cell::new(u.procs.to_string()),
-                3 => Cell::new(format!("{:.1}%", u.cpu)),
-                4 => Cell::new(format_bytes(u.mem as f64)),
-                5 => Cell::new(format_rate(u.io)),
+                3 => Cell::new(u.cpu.text(|c| format!("{c:.1}%"))),
+                4 => Cell::new(u.mem.text(format_bytes)),
+                5 => Cell::new(u.io.text(format_rate)),
                 6 => Cell::new("").spark_timed(trends[i].clone(), spark_color, true, trend_times.clone()),
                 _ if u.is_active() => Cell::new("Active \u{b7} console").dot(st.ok).color(st.ok),
                 _ if u.session == 0 && self.caps.proc.session => Cell::new("Services \u{b7} no window").color(pal.text_dim),
@@ -793,7 +816,7 @@ impl App {
                     if !fits(y) {
                         break;
                     }
-                    let right = format!("{:.1}% \u{b7} {}", a.cpu, format_bytes(a.mem as f64));
+                    let right = format!("{} \u{b7} {}", a.cpu.text(|c| format!("{c:.1}%")), a.mem.text(format_bytes));
                     let right_w = widgets::text_width(&p, &right, theme::mono(12.0));
                     p.text(pos2(x + col_w, y), Align2::RIGHT_CENTER, &right, theme::mono(12.0), pal.text_table());
                     let name = widgets::text_fit(&p, pos2(x, y), Align2::LEFT_CENTER, &a.name, theme::ui(13.0), pal.text, (col_w - right_w - 28.0).max(40.0));
@@ -962,9 +985,10 @@ struct UserRow {
     user: String,
     session: u32,
     procs: usize,
-    cpu: f32,
-    mem: u64,
-    io: f64,
+    /// Figures of the processes with a reading (rule 47).
+    cpu: Total,
+    mem: Total,
+    io: Total,
     apps: usize,
 }
 
@@ -996,9 +1020,9 @@ fn user_rows(rows: &[ProcessRow], full: bool) -> Vec<UserRow> {
         let user = shown_account(r, full);
         let e = by.entry((user.clone(), r.session_id)).or_insert_with(|| UserRow { user, session: r.session_id, ..Default::default() });
         e.procs += 1;
-        e.cpu += r.cpu_pct;
-        e.mem += r.private_working_set;
-        e.io += r.io_bps;
+        e.cpu = e.cpu.sum(Total::of_reading(r.cpu()));
+        e.mem = e.mem.sum(Total::of_reading(r.memory()));
+        e.io = e.io.sum(Total::of_reading(r.disk()));
         e.apps += r.has_window as usize;
     }
     by.into_values().collect()
@@ -1009,21 +1033,21 @@ fn user_rows(rows: &[ProcessRow], full: bool) -> Vec<UserRow> {
 struct SessionApp {
     name: String,
     count: usize,
-    cpu: f32,
-    mem: u64,
+    cpu: Total,
+    mem: Total,
 }
 
 /// The six busiest applications (processes grouped by image name) of one account's session.
 fn top_apps(rows: &[ProcessRow], full: bool, user: &str, session: u32) -> Vec<SessionApp> {
     let mut groups: HashMap<String, SessionApp> = HashMap::new();
     for r in rows.iter().filter(|r| r.pid != 0 && r.session_id == session && shown_account(r, full) == user) {
-        let e = groups.entry(r.name.to_lowercase()).or_insert_with(|| SessionApp { name: r.description.clone().filter(|d| !d.is_empty()).unwrap_or_else(|| r.name.clone()), count: 0, cpu: 0.0, mem: 0 });
+        let e = groups.entry(r.name.to_lowercase()).or_insert_with(|| SessionApp { name: r.description.clone().filter(|d| !d.is_empty()).unwrap_or_else(|| r.name.clone()), count: 0, cpu: Total::default(), mem: Total::default() });
         e.count += 1;
-        e.cpu += r.cpu_pct;
-        e.mem += r.private_working_set;
+        e.cpu = e.cpu.sum(Total::of_reading(r.cpu()));
+        e.mem = e.mem.sum(Total::of_reading(r.memory()));
     }
     let mut apps: Vec<SessionApp> = groups.into_values().collect();
-    apps.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.mem.cmp(&a.mem)).then_with(|| cmp_str(&a.name, &b.name)));
+    apps.sort_by(|a, b| b.cpu.key().total_cmp(&a.cpu.key()).then(b.mem.key().total_cmp(&a.mem.key())).then_with(|| cmp_str(&a.name, &b.name)));
     apps.truncate(6);
     apps
 }
@@ -1103,7 +1127,7 @@ mod tests {
     }
 
     fn row(pid: u32, name: &str, ct: i64, cpu_time: u64) -> ProcessRow {
-        ProcessRow { pid, name: name.into(), create_time: ct, cpu_time, io_bps: 100.0, private_working_set: 10, ..Default::default() }
+        ProcessRow { pid, name: name.into(), create_time: ct, cpu_time: Some(cpu_time), io_bps: Some(100.0), private_working_set: Some(10), ..Default::default() }
     }
 
     #[test]
@@ -1114,13 +1138,39 @@ mod tests {
         h.update(&[row(11, "A.exe", 2, 80)], 1.0);
         let e = &h.apps["a.exe"];
         assert_eq!(e.launches, 2);
-        assert_eq!(e.cpu_time, 530);
+        assert_eq!((e.cpu_time.value(), e.cpu_time.complete()), (Some(530.0), true));
         assert_eq!(e.running, 1);
-        assert!((e.io_bytes - 400.0).abs() < 1e-6);
+        assert!((e.io_bytes.value().unwrap() - 400.0).abs() < 1e-6);
+        // A process of another account TMOP cannot read: the app's figures are lower bounds.
+        h.update(&[row(11, "A.exe", 2, 90), ProcessRow { pid: 12, name: "a.exe".into(), create_time: 3, ..Default::default() }], 1.0);
+        let e = &h.apps["a.exe"];
+        assert_eq!((e.cpu_time.value(), e.cpu_time.partial(), e.peak_memory.partial()), (Some(540.0), true, true));
+    }
+
+    /// The first sample after start has no rates for any process (rule 46): that is not a figure
+    /// TMOP cannot read, so the I/O of the apps running at start is not a lower bound ("≥") for
+    /// good. A process whose I/O stays unreadable after it was first seen makes it one.
+    #[test]
+    fn the_first_sample_does_not_make_every_app_a_lower_bound() {
+        let mut h = AppHistory::default();
+        let first = |pid, ct| ProcessRow { io_bps: None, ..row(pid, "a.exe", ct, 1000) };
+        h.update(&[first(10, 1), ProcessRow { name: "b.exe".into(), ..first(20, 2) }], 1.0);
+        h.update(&[row(10, "a.exe", 1, 1500), row(20, "b.exe", 2, 1500)], 1.0);
+        for app in ["a.exe", "b.exe"] {
+            let e = &h.apps[app];
+            assert_eq!((e.io_bytes.value(), e.io_bytes.complete()), (Some(100.0), true), "{app}");
+            assert!(!e.io_bytes.text(|v| format!("{v}")).starts_with('\u{2265}'));
+        }
+        // Another account's process, unreadable on every sample: a lower bound from its second.
+        let blind = ProcessRow { pid: 30, name: "a.exe".into(), create_time: 3, ..Default::default() };
+        h.update(&[row(10, "a.exe", 1, 1600), blind.clone()], 1.0);
+        assert!(h.apps["a.exe"].io_bytes.complete(), "first seen: no rate yet");
+        h.update(&[row(10, "a.exe", 1, 1700), blind], 1.0);
+        assert!(h.apps["a.exe"].io_bytes.partial());
     }
 
     fn user_row(pid: u32, name: &str, user: &str, session: u32, cpu: f32, mem: u64) -> ProcessRow {
-        ProcessRow { pid, name: name.into(), user: Some(user.into()), session_id: session, cpu_pct: cpu, private_working_set: mem, ..Default::default() }
+        ProcessRow { pid, name: name.into(), user: Some(user.into()), session_id: session, cpu_pct: Some(cpu), private_working_set: Some(mem), ..Default::default() }
     }
 
     /// Feeds `rows` as sample `seq` of `hist`, taken at `t` seconds every second.
@@ -1186,7 +1236,8 @@ mod tests {
         let mut rows = vec![user_row(1, "chrome.exe", r"PC\alex", 1, 5.0, 100), user_row(2, "chrome.exe", r"PC\alex", 1, 6.0, 100), user_row(3, "idle.exe", r"PC\alex", 1, 0.0, 500), user_row(4, "x.exe", r"PC\bob", 1, 50.0, 1)];
         rows[0].description = Some("Google Chrome".into());
         let apps = top_apps(&rows, false, "alex", 1);
-        assert_eq!(apps, vec![SessionApp { name: "Google Chrome".into(), count: 2, cpu: 11.0, mem: 200 }, SessionApp { name: "idle.exe".into(), count: 1, cpu: 0.0, mem: 500 }]);
+        let t = |v: f64| Total::of(Some(v));
+        assert_eq!(apps, vec![SessionApp { name: "Google Chrome".into(), count: 2, cpu: t(11.0), mem: t(200.0) }, SessionApp { name: "idle.exe".into(), count: 1, cpu: t(0.0), mem: t(500.0) }]);
         assert!(top_apps(&rows, true, "alex", 1).is_empty(), "full names are matched as they are");
         let all = user_rows(&rows, false);
         assert_eq!(all.len(), 2);

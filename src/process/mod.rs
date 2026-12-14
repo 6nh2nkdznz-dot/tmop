@@ -197,6 +197,24 @@ fn service(os: Os, r: &ProcessRow) -> bool {
     !r.has_window && system_account(os, r.user.as_deref()) && (os == Os::Windows || r.parent_pid == 1)
 }
 
+/// One process of one sample.
+///
+/// Every figure that can be missing is an `Option` (#243, rule 46): `None` where TMOP could not
+/// read it (another user's process without the rights, a figure the system keeps none of for the
+/// process) and for a rate before the second reading of the process list. Never 0 for that: a
+/// `Some(0)` is a process read that used nothing. The accessors below ([`ProcessRow::cpu`], ...)
+/// are the way from a figure to text, a CSV cell or a trend ([`crate::metrics::reading`]).
+///
+/// What each backend reads, and what it cannot:
+/// * Windows: every figure comes from `NtQuerySystemInformation`, which reports all processes,
+///   protected ones (System, Registry, Memory Compression, anti-cheat and antivirus services)
+///   included. What needs `OpenProcess` and fails for those without administrator rights is
+///   text: the user, image path, command line, architecture and description.
+/// * Linux: `/proc/<pid>/stat` and `status` are readable for every process; `io` (disk read and
+///   write) and `fd` (open files) of another user's process are not without root.
+/// * macOS: `proc_pidinfo(PROC_PIDTASKALLINFO)` and `proc_pid_rusage` answer only for the
+///   user's own processes (or as root): for the others there is no CPU time or share, memory,
+///   threads, page faults, open files or disk I/O.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProcessRow {
     pub pid: u32,
@@ -204,8 +222,9 @@ pub struct ProcessRow {
     pub name: String,
     pub user: Option<String>,
     pub path: Option<String>,
-    pub threads: u32,
-    pub handles: u32,
+    pub threads: Option<u32>,
+    /// Handles (Windows) or open file descriptors.
+    pub handles: Option<u32>,
     pub session_id: u32,
     /// The OS's own scheduling number: the NT base priority on Windows, the nice value on Linux
     /// and macOS ([`Priority::from_row`] names it).
@@ -214,15 +233,16 @@ pub struct ProcessRow {
     /// it from `base_priority`.
     pub priority: Option<Priority>,
     /// Private working set (bytes) - what Windows Task Manager shows as "Memory".
-    pub private_working_set: u64,
-    pub working_set: u64,
+    pub private_working_set: Option<u64>,
+    pub working_set: Option<u64>,
     /// Commit charge (private bytes).
-    pub commit: u64,
-    pub cpu_pct: f32,
+    pub commit: Option<u64>,
+    /// Share of all logical CPUs in the sample (%).
+    pub cpu_pct: Option<f32>,
     /// Total CPU time in 100 ns units (backends convert clock ticks or Mach time).
-    pub cpu_time: u64,
+    pub cpu_time: Option<u64>,
     /// Read+write transfer rate (bytes/s); includes non-disk I/O.
-    pub io_bps: f64,
+    pub io_bps: Option<f64>,
     /// GPU use (%): the busiest engine type's running time on the process's behalf, as the OS
     /// counts it per process (Windows: the GPU engine counters). `None` without a reading: no
     /// per-process source on this system (macOS), a process TMOP could not read (Linux), no
@@ -238,15 +258,15 @@ pub struct ProcessRow {
     pub has_window: bool,
     pub status: Status,
     /// Read / write transfer rates (bytes/s), including non-disk I/O.
-    pub read_bps: f64,
-    pub write_bps: f64,
-    /// Network send / receive rates (bytes/s), loopback left out; 0 while [`netio::state`] is
-    /// not `Running`. Measured, not an estimate: the bytes the OS counted for the process
-    /// (rule 45).
-    pub net_send_bps: f64,
-    pub net_recv_bps: f64,
-    pub peak_working_set: u64,
-    pub page_faults: u32,
+    pub read_bps: Option<f64>,
+    pub write_bps: Option<f64>,
+    /// Network send / receive rates (bytes/s), loopback left out; `None` while [`netio::state`]
+    /// is not `Running` and where there is no per-process source (Linux, macOS). Measured, not an
+    /// estimate: the bytes the OS counted for the process (rule 45).
+    pub net_send_bps: Option<f64>,
+    pub net_recv_bps: Option<f64>,
+    pub peak_working_set: Option<u64>,
+    pub page_faults: Option<u32>,
     pub command_line: Option<String>,
     /// "x64", "x86", "ARM64" or empty when unknown.
     pub arch: &'static str,
@@ -257,13 +277,95 @@ pub struct ProcessRow {
     pub description: Option<String>,
 }
 
-/// The GPU share is measured: the engines' running time the OS counts for the process (#243).
-/// It is the OS's own attribution of counted time, not a model, so it carries no estimate mark;
-/// the "Power (est.)" column is the estimate here.
+/// The figures of a process as readings (#243): all of them measured (counted by the OS for the
+/// process) except the power, the model of [`power`]. The GPU share is the engines' running time
+/// the OS counts for the process: its own attribution of counted time, not a model, so it
+/// carries no estimate mark.
 impl ProcessRow {
-    pub fn gpu(&self) -> crate::metrics::reading::Reading<f32> {
-        crate::metrics::reading::Reading::measured(self.gpu_pct)
+    pub fn gpu(&self) -> Reading<f32> {
+        Reading::measured(self.gpu_pct)
     }
+
+    /// Share of all logical CPUs (%).
+    pub fn cpu(&self) -> Reading<f32> {
+        Reading::measured(self.cpu_pct)
+    }
+
+    /// CPU time in 100 ns units.
+    pub fn cpu_total(&self) -> Reading<u64> {
+        Reading::measured(self.cpu_time)
+    }
+
+    /// Private working set (the Memory column).
+    pub fn memory(&self) -> Reading<u64> {
+        Reading::measured(self.private_working_set)
+    }
+
+    pub fn working(&self) -> Reading<u64> {
+        Reading::measured(self.working_set)
+    }
+
+    pub fn peak_memory(&self) -> Reading<u64> {
+        Reading::measured(self.peak_working_set)
+    }
+
+    pub fn commit_size(&self) -> Reading<u64> {
+        Reading::measured(self.commit)
+    }
+
+    pub fn faults(&self) -> Reading<u32> {
+        Reading::measured(self.page_faults)
+    }
+
+    pub fn thread_count(&self) -> Reading<u32> {
+        Reading::measured(self.threads)
+    }
+
+    pub fn handle_count(&self) -> Reading<u32> {
+        Reading::measured(self.handles)
+    }
+
+    /// Read plus write (bytes/s).
+    pub fn disk(&self) -> Reading<f64> {
+        Reading::measured(self.io_bps)
+    }
+
+    pub fn disk_read(&self) -> Reading<f64> {
+        Reading::measured(self.read_bps)
+    }
+
+    pub fn disk_write(&self) -> Reading<f64> {
+        Reading::measured(self.write_bps)
+    }
+
+    /// Sent plus received (bytes/s); a reading only with both.
+    pub fn net(&self) -> Reading<f64> {
+        Reading::measured(self.net_send_bps.zip(self.net_recv_bps).map(|(s, r)| s + r))
+    }
+
+    /// The "Power (est.)" share, an estimate ([`power`]).
+    pub fn power(&self) -> Reading<f32> {
+        Reading::estimated(self.power_w)
+    }
+}
+
+use crate::metrics::reading::Reading;
+
+/// The rates of a process from two readings of its counters (#243, rules 39 and 46), in the
+/// units of the counters per second: `prev` is the reading of the last enumeration, `None` when
+/// the process was not in it. Without a last enumeration at all (`elapsed_s` is `None`: the
+/// first one) there is no rate. A process not in the last enumeration started since: its
+/// counters started at 0 with it, inside the interval, so they are the rate's whole numerator.
+/// A counter that went back (a reused PID is filtered out before, by the start time) gives 0.
+pub(crate) fn counter_rate(prev: Option<u64>, now: u64, elapsed_s: Option<f64>) -> Option<f64> {
+    let secs = elapsed_s.filter(|s| *s > 0.0)?;
+    Some(now.saturating_sub(prev.unwrap_or(0)) as f64 / secs.max(1e-3))
+}
+
+/// CPU share (%) of all `logical` CPUs from two readings of a process's CPU time (100 ns units),
+/// as [`counter_rate`].
+pub(crate) fn cpu_share(prev: Option<u64>, now: u64, elapsed_s: Option<f64>, logical: usize) -> Option<f32> {
+    counter_rate(prev, now, elapsed_s).map(|per_s| (per_s / 1e7 / logical.max(1) as f64 * 100.0).clamp(0.0, 100.0) as f32)
 }
 
 /// Status values: Running, Suspended, Not responding (Stopped/Exited are not shown; Unix
@@ -433,36 +535,51 @@ impl Column {
     }
 }
 
+/// The order of `a` and `b` by `col`, smallest first, no reading below every figure ([`sort_key`]
+/// maps it below every number); the lists put it last in either direction (rule 48). The order is
+/// total: no NaN reaches a comparison.
 pub fn compare(a: &ProcessRow, b: &ProcessRow, col: Column) -> Ordering {
-    let f = |x: f64, y: f64| x.partial_cmp(&y).unwrap_or(Ordering::Equal);
     match col {
         Column::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.pid.cmp(&b.pid)),
         Column::Pid => a.pid.cmp(&b.pid),
         Column::Status => a.status.cmp(&b.status),
         Column::User => a.user.cmp(&b.user),
-        Column::DiskRead => f(a.read_bps, b.read_bps),
-        Column::DiskWrite => f(a.write_bps, b.write_bps),
-        Column::PeakMemory => a.peak_working_set.cmp(&b.peak_working_set),
-        Column::PageFaults => a.page_faults.cmp(&b.page_faults),
         Column::Architecture => a.arch.cmp(b.arch),
         Column::CommandLine => a.command_line.cmp(&b.command_line),
         Column::Description => a.description.cmp(&b.description),
-        Column::Cpu => f(a.cpu_pct as f64, b.cpu_pct as f64),
-        Column::Memory => a.private_working_set.cmp(&b.private_working_set),
-        Column::Disk => f(a.io_bps, b.io_bps),
-        Column::Network => f(a.net_send_bps + a.net_recv_bps, b.net_send_bps + b.net_recv_bps),
-        Column::Gpu => f(a.gpu_pct.map_or(-1.0, f64::from), b.gpu_pct.map_or(-1.0, f64::from)),
-        // No figure sorts below every figure (a total order: no NaN reaches the comparison).
-        Column::Power => f(a.power_w.map_or(-1.0, f64::from), b.power_w.map_or(-1.0, f64::from)),
-        Column::Threads => a.threads.cmp(&b.threads),
-        Column::Handles => a.handles.cmp(&b.handles),
         Column::Session => a.session_id.cmp(&b.session_id),
         Column::Priority => a.base_priority.cmp(&b.base_priority),
         Column::ParentPid => a.parent_pid.cmp(&b.parent_pid),
-        Column::CpuTime => a.cpu_time.cmp(&b.cpu_time),
-        Column::Commit => a.commit.cmp(&b.commit),
         Column::Path => a.path.cmp(&b.path),
+        _ => sort_key(a, col).total_cmp(&sort_key(b, col)),
     }
+}
+
+/// The figure of `r` a numeric column sorts by: below every figure (`-inf`) for no reading (rule
+/// 48). Not finite values do not occur (the readings drop them).
+pub fn sort_key(r: &ProcessRow, col: Column) -> f64 {
+    let v = match col {
+        Column::Cpu => r.cpu().value().map(f64::from),
+        Column::Memory => r.memory().value().map(|v| v as f64),
+        Column::DiskRead => r.disk_read().value(),
+        Column::DiskWrite => r.disk_write().value(),
+        Column::Disk => r.disk().value(),
+        Column::Network => r.net().value(),
+        Column::Gpu => r.gpu().value().map(f64::from),
+        Column::Power => r.power().value().map(f64::from),
+        Column::PeakMemory => r.peak_memory().value().map(|v| v as f64),
+        Column::PageFaults => r.faults().value().map(f64::from),
+        Column::Threads => r.thread_count().value().map(f64::from),
+        Column::Handles => r.handle_count().value().map(f64::from),
+        Column::CpuTime => r.cpu_total().value().map(|v| v as f64),
+        Column::Commit => r.commit_size().value().map(|v| v as f64),
+        Column::Pid => Some(f64::from(r.pid)),
+        Column::ParentPid => Some(f64::from(r.parent_pid)),
+        Column::Session => Some(f64::from(r.session_id)),
+        Column::Priority => Some(f64::from(r.base_priority)),
+        _ => None,
+    };
+    v.unwrap_or(f64::NEG_INFINITY)
 }
 
 /// `pid` and all descendants (children first), using parent links validated by
@@ -867,6 +984,35 @@ mod tests {
 
     fn row(pid: u32, ppid: u32, ct: i64) -> ProcessRow {
         ProcessRow { pid, parent_pid: ppid, create_time: ct, name: format!("p{pid}"), ..Default::default() }
+    }
+
+    /// Rates of one process between two enumerations (#243, rule 46): none before the second
+    /// enumeration; a process seen before from the difference; one that started since from its
+    /// counters alone (they started at 0 inside the interval), so a new process is not "no
+    /// reading" for a sample.
+    #[test]
+    fn rates_need_two_enumerations_and_a_new_process_counts_from_zero() {
+        assert_eq!(counter_rate(None, 500, None), None, "the first enumeration");
+        assert_eq!(counter_rate(Some(100), 500, Some(2.0)), Some(200.0));
+        assert_eq!(counter_rate(None, 500, Some(2.0)), Some(250.0), "started since the last one");
+        assert_eq!(counter_rate(Some(900), 500, Some(2.0)), Some(0.0), "a counter never runs back");
+        // 1 s of CPU time (1e7 x 100 ns) in 2 s on 4 logical processors: 12.5 %.
+        assert_eq!(cpu_share(Some(0), 10_000_000, Some(2.0), 4), Some(12.5));
+        assert_eq!(cpu_share(Some(0), 10_000_000, None, 4), None);
+        // A real 0 stays 0.
+        assert_eq!(cpu_share(Some(7), 7, Some(1.0), 4), Some(0.0));
+    }
+
+    /// No reading sorts below every figure, 0 included (rule 48).
+    #[test]
+    fn no_reading_sorts_below_zero() {
+        let mut a = row(1, 0, 1);
+        a.cpu_pct = None;
+        let mut b = row(2, 0, 1);
+        b.cpu_pct = Some(0.0);
+        assert_eq!(compare(&a, &b, Column::Cpu), Ordering::Less);
+        assert_eq!(compare(&b, &a, Column::Cpu), Ordering::Greater);
+        assert_eq!(compare(&a, &a, Column::Memory), Ordering::Equal);
     }
 
     #[test]

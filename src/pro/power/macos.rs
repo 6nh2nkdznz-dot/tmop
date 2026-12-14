@@ -15,9 +15,8 @@ pub fn read() -> Result<PowerInfo, String> {
     if let Some(b) = info.battery.as_mut() {
         let smart = run_capture("ioreg", &["-rn", "AppleSmartBattery", "-a"], t).ok().and_then(|x| crate::pro::sysfmt::parse_plist_xml(&x));
         if let Some(smart) = &smart {
-            if let Some((rate, now, full)) = parse::ioreg_battery(smart) {
-                (b.rate_mw, b.remaining_mwh, b.full_mwh) = (rate, now, full);
-            }
+            // Each figure where ioreg gives it; none of them is made 0 (#243, rule 49).
+            (b.rate_mw, b.remaining_mwh, b.full_mwh) = parse::ioreg_battery(smart);
             (b.design_mwh, b.cycles) = parse::ioreg_health(smart);
         }
     }
