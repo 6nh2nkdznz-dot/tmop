@@ -108,6 +108,21 @@ fn stats_of_a_live_container_follow_the_rules() {
     // Every sample carries the engine's time, and it rises.
     let reads: Vec<f64> = running.iter().map(|s| s.read.expect("the engine stamps every message")).collect();
     assert!(reads.windows(2).all(|w| w[1] > w[0]), "read stamps rise: {reads:?}");
+    // For the CI log: the engine's intervals and which figures it sends (a figure it leaves out
+    // is no reading in TMOP, see rule 65 on totals).
+    // In CI it goes to the job summary as well, since a passing test's output is not shown.
+    let gaps: Vec<String> = reads.windows(2).map(|w| format!("{:.3}", w[1] - w[0])).collect();
+    let mut log = format!("docker stats: intervals between read stamps {gaps:?} s; axis gaps {:?}\n", hist.times.iter().map(|s| s.gap).collect::<Vec<_>>());
+    for s in &running {
+        log.push_str(&format!("docker stats: cpu {:?} mem {:?}/{:?} net {:?}/{:?} blk {:?}/{:?} pids {:?}\n", s.cpu_pct, s.mem_used, s.mem_limit, s.net_rx_bps, s.net_tx_bps, s.blk_read_bps, s.blk_write_bps, s.pids));
+    }
+    eprint!("{log}");
+    if let Ok(summary) = std::env::var("GITHUB_STEP_SUMMARY") {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(summary) {
+            let _ = writeln!(f, "\n```text\n{log}```");
+        }
+    }
     // The engine's clock is this machine's (a local engine on Linux): its stamps are now-ish.
     assert!((reads[SAMPLES - 1] - stopped_at).abs() < 60.0, "read {} vs now {stopped_at}", reads[SAMPLES - 1]);
     // The axis of the graphs rises too.
