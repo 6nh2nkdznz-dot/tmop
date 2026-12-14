@@ -699,7 +699,7 @@ mod tests {
         assert!(s.disk_known(), "no IOBlockStorageDriver statistics");
         assert!(s.net_known());
         assert_eq!(s.cpu.current_mhz, None, "no live clock on macOS");
-        assert!(s.uptime > Duration::from_secs(1));
+        assert!(s.uptime > Some(Duration::from_secs(1)));
         assert!(s.process_count > Some(1) && s.thread_count >= s.process_count);
         assert!(s.handle_count.is_some_and(|n| n > 0));
         // No live clock, so no clock meters; an Intel Mac's base clock stays a fact of its own.
