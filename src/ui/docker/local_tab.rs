@@ -155,10 +155,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: Rect, fd: &FrameData<'_>) {
             ("OS".to_string(), or_dash(&info.os), false, None),
             ("Platform".to_string(), format!("{}/{}", or_dash(&info.os_type), or_dash(&info.arch)), true, None),
             ("Kernel".to_string(), or_dash(&info.kernel), true, None),
-            ("CPUs".to_string(), info.cpus.to_string(), true, None),
-            ("Memory".to_string(), format_bytes(info.mem_total), true, None),
-            ("Containers".to_string(), format!("{} running of {}", info.containers_running, info.containers), true, None),
-            ("Images".to_string(), info.images.to_string(), true, None),
+            ("CPUs".to_string(), info.cpus().text(|v| v.to_string()), true, None),
+            ("Memory".to_string(), info.mem_total().text(format_bytes), true, None),
+        ]);
+        // Left out when the engine gave neither count (rule 68).
+        if let Some(text) = info.containers_running_of_all() {
+            items.push(("Containers".to_string(), text, true, None));
+        }
+        items.extend([
+            ("Images".to_string(), info.images().text(|v| v.to_string()), true, None),
             ("Storage driver".to_string(), or_dash(&info.driver), true, None),
         ]);
     }

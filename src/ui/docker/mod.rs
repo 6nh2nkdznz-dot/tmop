@@ -294,18 +294,19 @@ impl DockerState {
         }
         ui.last_list_seq = s.list_seq;
         ui.last_stats_seq = s.stats_seq;
-        ui.snap = snap_of(&s);
+        ui.snap = snap_of(&s, crate::metrics::sample_time::now().as_secs_f64());
     }
 }
 
-fn snap_of(s: &Shared) -> Snap {
+fn snap_of(s: &Shared, now: f64) -> Snap {
     Snap {
         containers: s.containers.clone(),
         images: s.images.clone(),
         volumes: s.volumes.clone(),
         networks: s.networks.clone(),
         stacks: s.stacks.clone(),
-        stats_last: s.stats.iter().map(|(k, v)| (k.clone(), v.last)).collect(),
+        // The current sample of each container: no reading once its stream has stalled (rule 70).
+        stats_last: s.stats.iter().map(|(k, v)| (k.clone(), v.current(now))).collect(),
         totals: s.totals,
         status: s.status,
         error: s.error.clone(),
@@ -733,5 +734,35 @@ mod hidden_tests {
         assert_eq!(many.len(), HIDDEN_NOTIFICATIONS);
         assert_eq!(many[..2], [alert(0), alert(1)]);
         assert_eq!(many[2].0, "8 more container alerts");
+    }
+}
+
+#[cfg(test)]
+mod stalled_tests {
+    use super::*;
+    use crate::docker::backend::{Arrival, ContainerStats};
+
+    /// Rule 70 in what the page reads: the snapshot's current sample of a container (table cells,
+    /// detail tiles) is its newest sample while the stream is on time and no reading once it has
+    /// stalled, and the newest sample again with the next message. The clock is a parameter
+    /// (the sampler's seconds), so no test sleeps.
+    #[test]
+    fn a_stalled_stream_is_no_reading_in_the_snapshot() {
+        let mut s = Shared::default();
+        let mut stats = ContainerStats::default();
+        stats.tracked = true;
+        let sample = |t: f64| StatsSample { cpu_pct: Some(33.0), mem_used: Some(2048), read: Some(1_800_000_000.0 + t), ..Default::default() };
+        for k in 0..4 {
+            let t = 50.0 + k as f64;
+            stats.push(sample(t), Arrival { preread: (k > 0).then_some(1_800_000_000.0 + t - 1.0), fresh: k == 0, local: t }, Instant::now());
+        }
+        s.stats.insert("c1".into(), stats);
+        let at = |s: &Shared, now: f64| snap_of(s, now).stats_last["c1"];
+        assert_eq!(at(&s, 53.5).cpu_pct, Some(33.0), "0.5 s after the newest message");
+        assert_eq!(at(&s, 55.0), StatsSample::default(), "2 s after a 1 s stream's newest: stalled, every figure a dash");
+        assert_eq!(at(&s, 55.0).cpu().text(|v| format!("{v:.1} %")), "\u{2014}");
+        s.stats.get_mut("c1").unwrap().push(sample(60.0), Arrival { preread: Some(1_800_000_000.0 + 59.0), fresh: false, local: 60.0 }, Instant::now());
+        assert_eq!(at(&s, 60.2).cpu_pct, Some(33.0), "back with the next message");
+        assert_eq!(snap_of(&s, 99.0).totals, Totals::default(), "totals are the worker's, published per poll");
     }
 }

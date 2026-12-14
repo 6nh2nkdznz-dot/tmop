@@ -337,7 +337,8 @@ fn containers(d: &mut DockerUi, icons: &mut IconCache, ui: &mut egui::Ui, rect: 
             4 => cmp_f(mem(a), mem(b)),
             5 => cmp_f(net(a), net(b)),
             6 => cmp_str(&ports_text(a), &ports_text(b)),
-            7 => a.created.cmp(&b.created),
+            // No creation time sorts below every time, as the figures above.
+            7 => a.created.unwrap_or(i64::MIN).cmp(&b.created.unwrap_or(i64::MIN)),
             _ => cmp_str(a.stack.as_deref().unwrap_or(""), b.stack.as_deref().unwrap_or("")),
         },
         |c| c.id.clone(),
@@ -376,7 +377,7 @@ fn containers(d: &mut DockerUi, icons: &mut IconCache, ui: &mut egui::Ui, rect: 
                     None => dash(),
                 },
                 6 => Cell::new(ports_text(c)).mono(),
-                7 => Cell::new(format_age(c.created, now)).dim(pal),
+                7 => Cell::new(c.created.map_or_else(|| NONE_TEXT.to_string(), |t| format_age(t, now))).dim(pal),
                 _ => Cell::new(c.stack.clone().unwrap_or_else(|| "-".into())).dim(pal),
             }
         },
@@ -490,7 +491,7 @@ fn images(d: &mut DockerUi, icons: &mut IconCache, ui: &mut egui::Ui, rect: Rect
             0 => cmp_str(&a.display_name(), &b.display_name()),
             1 => cmp_str(&a.short_id, &b.short_id),
             2 => a.size.cmp(&b.size),
-            3 => a.containers.cmp(&b.containers),
+            3 => a.container_count().value().map_or(-1, |n| n as i64).cmp(&b.container_count().value().map_or(-1, |n| n as i64)),
             _ => a.created.cmp(&b.created),
         },
         |i| i.id.clone(),
@@ -512,7 +513,7 @@ fn images(d: &mut DockerUi, icons: &mut IconCache, ui: &mut egui::Ui, rect: Rect
                 }
                 1 => Cell::new(i.short_id.clone()).dim(pal),
                 2 => Cell::new(format_bytes(i.size)),
-                3 => Cell::new(if i.containers < 0 { "-".to_string() } else { i.containers.to_string() }),
+                3 => Cell::new(i.container_count().text(|n| n.to_string())),
                 _ => Cell::new(format_age(i.created, now)),
             }
         },

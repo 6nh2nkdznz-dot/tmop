@@ -859,7 +859,7 @@ impl App {
                 let (cpu_now, mem_now) = (value_at(&self.perf_docker.totals_cpu, 0), value_at(&self.perf_docker.totals_mem, 0));
                 let hd = Head { title: "Docker", sub: format!("Host {host} \u{b7} Engine {engine}"), value: cpu_now.text_unit(|v| format!("{v:.1}"), "% CPU"), side: format!("{} / {} running", t.running, t.containers) };
                 cy += head(&p, &pal, ix, cy, iw, &hd) + 10.0;
-                let mem_max = snap.info.as_ref().map(|i| i.mem_total as f32).filter(|m| *m > 0.0).unwrap_or(graph_map::peak(&self.perf_docker.totals_mem.values, 0.0)).max(1.0);
+                let mem_max = snap.info.as_ref().and_then(|i| i.mem_total().value()).map(|m| m as f32).unwrap_or(graph_map::peak(&self.perf_docker.totals_mem.values, 0.0)).max(1.0);
                 let lines = [PlotLine::new(&self.perf_docker.totals_cpu, c, (0.0, 100.0)), PlotLine::new(&self.perf_docker.totals_mem, mem_c, (0.0, mem_max))];
                 // Docker totals are placed by when each was taken (#256), on their own clock: the
                 // plot does not glide on the sampler's, and its time labels and readout follow it.

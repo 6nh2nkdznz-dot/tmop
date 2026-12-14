@@ -1,0 +1,80 @@
+[
+  {
+    "read": "2026-12-14T09:00:00.0112008Z",
+    "preread": "0001-01-01T00:00:00Z",
+    "num_procs": 4,
+    "pids_stats": {},
+    "networks": {
+      "B2C0A8F1-2A1D-4E1B-9C3A-6F2D4E1A7C55": {
+        "rx_bytes": 10000, "rx_packets": 40, "rx_errors": 0, "rx_dropped": 0,
+        "tx_bytes": 5000, "tx_packets": 30, "tx_errors": 0, "tx_dropped": 0
+      }
+    },
+    "cpu_stats": {
+      "cpu_usage": { "total_usage": 5000000000, "usage_in_kernelmode": 1200000000, "usage_in_usermode": 3800000000 },
+      "throttling_data": { "periods": 0, "throttled_periods": 0, "throttled_time": 0 }
+    },
+    "precpu_stats": {
+      "cpu_usage": { "total_usage": 0, "usage_in_kernelmode": 0, "usage_in_usermode": 0 },
+      "throttling_data": { "periods": 0, "throttled_periods": 0, "throttled_time": 0 }
+    },
+    "memory_stats": { "commitbytes": 188743680, "commitpeakbytes": 200000000, "privateworkingset": 104857600 },
+    "blkio_stats": { "io_service_bytes_recursive": null, "io_serviced_recursive": null, "io_queue_recursive": null, "io_service_time_recursive": null, "io_wait_time_recursive": null, "io_merged_recursive": null, "io_time_recursive": null, "sectors_recursive": null },
+    "storage_stats": { "read_count_normalized": 100, "read_size_bytes": 1000000, "write_count_normalized": 50, "write_size_bytes": 2000000 },
+    "name": "/iis",
+    "id": "9f2c1d4b7a6e3f5081c2d4e6a8b0c1d3e5f708192a3b4c5d6e7f8091a2b3c4d5",
+    "os_type": "windows"
+  },
+  {
+    "read": "2026-12-14T09:00:01.0132345Z",
+    "preread": "2026-12-14T09:00:00.0112008Z",
+    "num_procs": 4,
+    "pids_stats": {},
+    "networks": {
+      "B2C0A8F1-2A1D-4E1B-9C3A-6F2D4E1A7C55": {
+        "rx_bytes": 30000, "rx_packets": 90, "rx_errors": 0, "rx_dropped": 0,
+        "tx_bytes": 15000, "tx_packets": 60, "tx_errors": 0, "tx_dropped": 0
+      }
+    },
+    "cpu_stats": {
+      "cpu_usage": { "total_usage": 5012000000, "usage_in_kernelmode": 1203000000, "usage_in_usermode": 3809000000 },
+      "throttling_data": { "periods": 0, "throttled_periods": 0, "throttled_time": 0 }
+    },
+    "precpu_stats": {
+      "cpu_usage": { "total_usage": 5000000000, "usage_in_kernelmode": 1200000000, "usage_in_usermode": 3800000000 },
+      "throttling_data": { "periods": 0, "throttled_periods": 0, "throttled_time": 0 }
+    },
+    "memory_stats": { "commitbytes": 188743680, "commitpeakbytes": 200000000, "privateworkingset": 125829120 },
+    "blkio_stats": { "io_service_bytes_recursive": null, "io_serviced_recursive": null, "io_queue_recursive": null, "io_service_time_recursive": null, "io_wait_time_recursive": null, "io_merged_recursive": null, "io_time_recursive": null, "sectors_recursive": null },
+    "storage_stats": { "read_count_normalized": 300, "read_size_bytes": 3000000, "write_count_normalized": 80, "write_size_bytes": 2500000 },
+    "name": "/iis",
+    "id": "9f2c1d4b7a6e3f5081c2d4e6a8b0c1d3e5f708192a3b4c5d6e7f8091a2b3c4d5",
+    "os_type": "windows"
+  },
+  {
+    "read": "2026-12-14T09:00:02.0152345Z",
+    "preread": "2026-12-14T09:00:01.0132345Z",
+    "num_procs": 4,
+    "pids_stats": {},
+    "networks": {
+      "B2C0A8F1-2A1D-4E1B-9C3A-6F2D4E1A7C55": {
+        "rx_bytes": 30000, "rx_packets": 90, "rx_errors": 0, "rx_dropped": 0,
+        "tx_bytes": 15000, "tx_packets": 60, "tx_errors": 0, "tx_dropped": 0
+      }
+    },
+    "cpu_stats": {
+      "cpu_usage": { "total_usage": 5012000000, "usage_in_kernelmode": 1203000000, "usage_in_usermode": 3809000000 },
+      "throttling_data": { "periods": 0, "throttled_periods": 0, "throttled_time": 0 }
+    },
+    "precpu_stats": {
+      "cpu_usage": { "total_usage": 5012000000, "usage_in_kernelmode": 1203000000, "usage_in_usermode": 3809000000 },
+      "throttling_data": { "periods": 0, "throttled_periods": 0, "throttled_time": 0 }
+    },
+    "memory_stats": { "commitbytes": 188743680, "commitpeakbytes": 200000000, "privateworkingset": 125829120 },
+    "blkio_stats": { "io_service_bytes_recursive": null, "io_serviced_recursive": null, "io_queue_recursive": null, "io_service_time_recursive": null, "io_wait_time_recursive": null, "io_merged_recursive": null, "io_time_recursive": null, "sectors_recursive": null },
+    "storage_stats": { "read_count_normalized": 300, "read_size_bytes": 3000000, "write_count_normalized": 80, "write_size_bytes": 2500000 },
+    "name": "/iis",
+    "id": "9f2c1d4b7a6e3f5081c2d4e6a8b0c1d3e5f708192a3b4c5d6e7f8091a2b3c4d5",
+    "os_type": "windows"
+  }
+]

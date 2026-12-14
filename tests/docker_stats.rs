@@ -8,6 +8,7 @@
 
 mod common;
 
+use bollard::container::{StartContainerResult, StopContainerResult};
 use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::{CreateContainerOptionsBuilder, StatsOptionsBuilder, StopContainerOptionsBuilder};
 use bollard::Docker;
@@ -50,6 +51,12 @@ async fn read_stats(docker: &Docker, name: &str) -> Result<Read, String> {
     let body = ContainerCreateBody { image: Some(TEST_IMAGE.into()), cmd: Some(vec!["sh".into(), "-c".into(), CMD.into()]), ..Default::default() };
     docker.create_container(Some(opts), body).await.map_err(|e| e.to_string())?;
     docker.start_container(name, None).await.map_err(|e| e.to_string())?;
+    // Rule 71: a second start answers "already started" (the engine's 304), which TMOP shows as
+    // information, not as a failure.
+    match docker.start_container(name, None).await.map_err(|e| e.to_string())? {
+        StartContainerResult::AlreadyStarted => {}
+        other => return Err(format!("a second start of a running container answered {other:?}")),
+    }
 
     let mut stream = docker.stats(name, Some(StatsOptionsBuilder::default().stream(true).one_shot(false).build()));
     let mut reader = StatsReader::default();
@@ -70,7 +77,12 @@ async fn read_stats(docker: &Docker, name: &str) -> Result<Read, String> {
         }
     }
 
-    docker.stop_container(name, Some(StopContainerOptionsBuilder::default().t(1).build())).await.map_err(|e| e.to_string())?;
+    let stop = || docker.stop_container(name, Some(StopContainerOptionsBuilder::default().t(1).build()));
+    stop().await.map_err(|e| e.to_string())?;
+    match stop().await.map_err(|e| e.to_string())? {
+        StopContainerResult::AlreadyStopped => {}
+        other => return Err(format!("a second stop of a stopped container answered {other:?}")),
+    }
     let stopped_at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     // What the stream sends for the next few seconds, until it ends.
     let mut after_stop = Vec::new();

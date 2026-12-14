@@ -23,5 +23,8 @@ pub mod context;
 pub mod local;
 pub mod model;
 
+#[cfg(test)]
+mod props;
+
 /// Maximum number of containers that keep their own stats history.
 pub const MAX_TRACKED: usize = 50;
