@@ -61,7 +61,9 @@ fn dump(out: &mut dyn Write) -> io::Result<()> {
     std::thread::sleep(std::time::Duration::from_secs(1));
     let (s, mut procs) = c.collect();
     // The text is a pure function of the sample, tested against a fixed one (#243).
-    tmop::dump::report(out, &s, &mut procs, tmop::platform::OS, &tmop::metrics::SOURCES)
+    // The battery as the Power & Freq page reads it (#243, rule 49).
+    let power = tmop::pro::power::read();
+    tmop::dump::report(out, &s, &mut procs, tmop::platform::OS, &tmop::metrics::SOURCES, &power)
 }
 
 #[cfg(all(windows, feature = "screensaver"))]

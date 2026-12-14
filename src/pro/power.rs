@@ -16,8 +16,11 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod parse;
+
 #[cfg(windows)]
 mod win;
+
+use crate::metrics::reading::Reading;
 
 #[cfg(target_os = "linux")]
 pub use linux::read;
@@ -32,14 +35,20 @@ pub struct PolicyRow {
     pub dc: String,
 }
 
+/// One battery, or several summed as the system does. Every figure is a reading that can be
+/// missing (#243, rule 49): `None` where the system does not report it or reports its "unknown"
+/// value, never 0. Read through the accessors, which give it as a [`Reading`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Battery {
-    pub percent: u8,
+    /// Charge in percent, 0-100; `None` when unknown (Windows 255) or out of range.
+    pub percent: Option<u8>,
     pub charging: bool,
-    /// Positive while charging, negative while discharging (mW).
-    pub rate_mw: i32,
-    pub remaining_mwh: u32,
-    pub full_mwh: u32,
+    /// Positive while charging, negative while discharging (mW); `None` when the system gives
+    /// no rate (Windows `BATTERY_UNKNOWN_RATE`, no `power_now`/`current_now`, no amperage). A 0
+    /// is a rate the system reported.
+    pub rate_mw: Option<i32>,
+    pub remaining_mwh: Option<u32>,
+    pub full_mwh: Option<u32>,
     pub seconds_left: Option<u32>,
     /// Design capacity (mWh), summed over several batteries; `None` when unknown.
     pub design_mwh: Option<u32>,
@@ -54,9 +63,34 @@ impl Battery {
     /// Full-charge against design capacity in percent; `None` when either is unknown.
     pub fn health(&self) -> Option<u32> {
         match self.design_mwh {
-            Some(design) => health_percent(self.full_mwh, design),
+            Some(design) => health_percent(self.full_mwh?, design),
             None => self.relative_health,
         }
+    }
+
+    /// The charge in percent: measured; no reading when unknown or out of 0-100.
+    pub fn charge(&self) -> Reading<u32> {
+        Reading::measured(self.percent.filter(|p| *p <= 100).map(u32::from))
+    }
+
+    /// The charge or discharge rate in watts (negative while discharging): measured.
+    pub fn rate_w(&self) -> Reading<f32> {
+        Reading::measured(self.rate_mw.map(|mw| mw as f32 / 1000.0))
+    }
+
+    /// The energy left, mWh: measured.
+    pub fn remaining(&self) -> Reading<u32> {
+        Reading::measured(self.remaining_mwh)
+    }
+
+    /// The energy when full, mWh: measured (the fuel gauge's learned figure).
+    pub fn full(&self) -> Reading<u32> {
+        Reading::measured(self.full_mwh)
+    }
+
+    /// The time left (or to full), seconds: the system's estimate at the present rate.
+    pub fn time_left(&self) -> Reading<u32> {
+        Reading::estimated(self.seconds_left)
     }
 }
 
@@ -214,26 +248,22 @@ pub fn read() -> Result<PowerInfo, String> {
             1 => Some(true),
             _ => None,
         };
-        let has_battery = st.BatteryFlag != 128 && st.BatteryFlag != 255;
-        if has_battery {
-            let mut bs = SYSTEM_BATTERY_STATE::default();
-            // SAFETY: output buffer is a SYSTEM_BATTERY_STATE.
-            let ok = unsafe {
-                CallNtPowerInformation(SystemBatteryState, None, 0, Some(&mut bs as *mut _ as *mut _), std::mem::size_of::<SYSTEM_BATTERY_STATE>() as u32)
-            }
-            .is_ok();
-            let mut b = Battery {
-                percent: st.BatteryLifePercent.min(100),
-                charging: ok && bs.Charging != 0,
-                rate_mw: if ok { bs.Rate as i32 } else { 0 },
-                remaining_mwh: if ok { bs.RemainingCapacity } else { 0 },
-                full_mwh: if ok { bs.MaxCapacity } else { 0 },
-                seconds_left: (st.BatteryLifeTime != u32::MAX).then_some(st.BatteryLifeTime),
-                ..Default::default()
-            };
+        let status = parse::WinStatus { battery_flag: st.BatteryFlag, life_percent: st.BatteryLifePercent, life_time: st.BatteryLifeTime };
+        let state = (status.battery_flag != 128 && status.battery_flag != 255)
+            .then(|| {
+                let mut bs = SYSTEM_BATTERY_STATE::default();
+                // SAFETY: output buffer is a SYSTEM_BATTERY_STATE.
+                let ok = unsafe {
+                    CallNtPowerInformation(SystemBatteryState, None, 0, Some(&mut bs as *mut _ as *mut _), std::mem::size_of::<SYSTEM_BATTERY_STATE>() as u32)
+                }
+                .is_ok();
+                ok.then_some(parse::WinState { charging: bs.Charging != 0, max_capacity: bs.MaxCapacity, remaining_capacity: bs.RemainingCapacity, rate: bs.Rate })
+            })
+            .flatten();
+        info.battery = parse::windows_battery(status, state).map(|mut b| {
             parse::apply_cells(&mut b, &win::health());
-            info.battery = Some(b);
-        }
+            b
+        });
     }
     Ok(info)
 }
@@ -328,7 +358,7 @@ mod tests {
         assert_eq!(health_percent(u32::MAX, u32::MAX), Some(100));
         assert_eq!(health_percent(0, 50_000), None);
         assert_eq!(health_percent(41_200, 0), None);
-        let b = Battery { full_mwh: 41_200, design_mwh: Some(47_500), relative_health: Some(50), ..Default::default() };
+        let b = Battery { full_mwh: Some(41_200), design_mwh: Some(47_500), relative_health: Some(50), ..Default::default() };
         assert_eq!(b.health(), Some(87), "mWh capacities win over a relative health");
         assert_eq!(Battery { design_mwh: None, ..b.clone() }.health(), Some(50));
         assert_eq!(Battery::default().health(), None);

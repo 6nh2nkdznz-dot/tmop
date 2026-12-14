@@ -9,6 +9,7 @@ use crate::metrics::drive_temp::DriveTemp;
 use crate::metrics::reading::Reading;
 use crate::metrics::{GpuAdapter, GpuRead, Snapshot, Sources};
 use crate::platform::Os;
+use crate::pro::power::PowerInfo;
 use crate::process::{group, power, ProcessRow};
 use std::io::{self, Write};
 
@@ -68,10 +69,29 @@ fn rate(r: Reading<f64>, unit: &str) -> String {
     r.plain(|v| format!("{v:.0} {unit}"))
 }
 
+/// The `Battery` line (#243, rule 49): every figure the system reports, `n/a` for one it does not
+/// ("unknown" values included), "none" without a battery. `power` is what
+/// [`crate::pro::power::read`] gave. The time left and the health are estimates, marked.
+pub fn battery_line(power: &Result<PowerInfo, String>) -> String {
+    let info = match power {
+        Ok(info) => info,
+        Err(e) => return format!("Battery  n/a ({e})"),
+    };
+    let ac = opt(info.ac_online.map(|a| if a { "yes" } else { "no" }));
+    let Some(b) = &info.battery else { return format!("Battery  none  ac {ac}") };
+    let state = if b.charging { "charging" } else { "not charging" };
+    let charge = b.charge().plain(|p| format!("{p}%"));
+    let rate = b.rate_w().plain(|w| format!("{w:.1}"));
+    let (now, full) = (b.remaining().plain(|e| e.to_string()), b.full().plain(|e| e.to_string()));
+    let left = b.time_left().plain(|s| format!("{s} s"));
+    let health = Reading::estimated(b.health()).plain(|h| format!("{h}%"));
+    format!("Battery  {charge}  {state}  rate {rate} W  energy {now} / {full} mWh  left {left}  health {health}  cycles {}  ac {ac}", opt(b.cycles))
+}
+
 /// Writes the report of sample `s` and its processes `procs` (whose "Power (est.)" figures it
 /// sets, as the sampler would without an idle level) on `os`, whose backend names its sources in
-/// `sources`.
-pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: Os, sources: &Sources) -> io::Result<()> {
+/// `sources`, with the battery from `power` after the power lines.
+pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: Os, sources: &Sources, power: &Result<PowerInfo, String>) -> io::Result<()> {
     let package_w = s.cpu.power.as_ref().map(|p| p.watts);
     // Two samples hold no idle level: the estimate here is the capacity share only.
     power::split(procs, package_w, None, s.cpu.total_pct.unwrap_or(f32::NAN));
@@ -111,6 +131,7 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
         let top: Vec<String> = by_power.iter().take(5).map(|p| format!("{} ({}) {} {}", p.name, p.pid, p.cpu().plain(|c| format!("{c:.1}%")), power::format_watts(p.power_w))).collect();
         writeln!(out, "Power    est. per process (no idle level yet): attributed {given:.2} W, not attributed {:.2} W; top: {}", unattributed.unwrap_or(0.0), top.join(", "))?;
     }
+    writeln!(out, "{}", battery_line(power))?;
     writeln!(out, "Memory   {:5.1}%  {} / {} bytes", s.memory.used_pct, s.memory.total.saturating_sub(s.memory.available), s.memory.total)?;
     if os != Os::Windows {
         writeln!(out, "Swap     {} / {} bytes  commit {} / {}", opt(s.memory.swap_used), opt(s.memory.swap_total), opt(s.memory.commit_used), opt(s.memory.commit_limit))?;
@@ -168,6 +189,7 @@ pub fn report(out: &mut dyn Write, s: &Snapshot, procs: &mut [ProcessRow], os: O
 mod tests {
     use super::*;
     use crate::metrics::cpu_power::CpuPower;
+    use crate::pro::power::Battery;
     use crate::metrics::faults::FaultSource;
     use crate::metrics::{DiskDrive, GpuTemp, GpuTempKind, GpuThermal};
 
@@ -253,9 +275,51 @@ mod tests {
         s
     }
 
+    /// A laptop on battery with every figure reported.
+    fn laptop() -> PowerInfo {
+        let b = Battery {
+            percent: Some(64),
+            charging: false,
+            rate_mw: Some(-9200),
+            remaining_mwh: Some(32_000),
+            full_mwh: Some(49_420),
+            seconds_left: Some(12_600),
+            design_mwh: Some(57_000),
+            cycles: Some(245),
+            relative_health: None,
+        };
+        PowerInfo { ac_online: Some(false), battery: Some(b), ..Default::default() }
+    }
+
+    /// The battery line (#243, rule 49) of a battery with an unknown charge and rate (Windows
+    /// 255 % and `BATTERY_UNKNOWN_RATE`, Linux without `capacity` and `power_now`), of a desktop
+    /// without one, and of a read that failed: n/a, never 0 or 100 %.
+    #[test]
+    fn the_battery_line() {
+        use crate::pro::power::parse::{windows_battery, WinState, WinStatus, BATTERY_UNKNOWN, BATTERY_UNKNOWN_RATE};
+        assert_eq!(battery_line(&Ok(laptop())), "Battery  64%  not charging  rate -9.2 W  energy 32000 / 49420 mWh  left 12600 s (est.)  health 87% (est.)  cycles 245  ac no");
+        let unknown = windows_battery(
+            WinStatus { battery_flag: 1, life_percent: 255, life_time: u32::MAX },
+            Some(WinState { charging: false, max_capacity: BATTERY_UNKNOWN, remaining_capacity: BATTERY_UNKNOWN, rate: BATTERY_UNKNOWN_RATE }),
+        );
+        let info = PowerInfo { ac_online: None, battery: unknown, ..Default::default() };
+        assert_eq!(battery_line(&Ok(info)), "Battery  n/a  not charging  rate n/a W  energy n/a / n/a mWh  left n/a  health n/a  cycles n/a  ac n/a");
+        // A rate of 0 the system reported is 0.
+        let idle = PowerInfo { ac_online: Some(true), battery: Some(Battery { percent: Some(100), rate_mw: Some(0), ..Default::default() }), ..Default::default() };
+        assert!(battery_line(&Ok(idle)).starts_with("Battery  100%  not charging  rate 0.0 W  energy n/a / n/a mWh"));
+        let desktop = PowerInfo { ac_online: Some(true), battery: None, ..Default::default() };
+        assert_eq!(battery_line(&Ok(desktop)), "Battery  none  ac yes");
+        assert_eq!(battery_line(&Err("not implemented".into())), "Battery  n/a (not implemented)");
+        // In the report, after the power lines.
+        let mut out = Vec::new();
+        report(&mut out, &full(), &mut processes(), Os::Windows, &sources(Some(FAULTS), "Handles"), &Ok(PowerInfo::default())).expect("written to memory");
+        let got = String::from_utf8(out).expect("UTF-8");
+        assert!(got.contains("[RAPL]\nPower    est.") && got.contains("\nBattery  none  ac n/a\nMemory "), "{got}");
+    }
+
     fn text(s: &Snapshot, os: Os, sources: &Sources) -> String {
         let mut out = Vec::new();
-        report(&mut out, s, &mut processes(), os, sources).expect("written to memory");
+        report(&mut out, s, &mut processes(), os, sources, &Ok(laptop())).expect("written to memory");
         String::from_utf8(out).expect("UTF-8")
     }
 
@@ -267,6 +331,7 @@ CPU      25.0%  kernel  5.5%  cores 2  clock 3400 MHz
 Clock    base 3000 MHz  MaxMhz 4000  MhzLimit n/a  %ProcessorPerformance 113.3  ProcessorFrequency n/a  live true
 Power    CPU package (est.) 20.0 W  package 0 20.0 W  [RAPL]
 Power    est. per process (no idle level yet): attributed 3.00 W, not attributed 17.00 W; top: busy.exe (1200) 12.0% 2.4 W, System (4) 3.0% 0.6 W
+Battery  64%  not charging  rate -9.2 W  energy 32000 / 49420 mWh  left 12600 s (est.)  health 87% (est.)  cycles 245  ac no
 Memory    25.0%  4294967296 / 17179869184 bytes
 Faults   hard faults n/a  pages read 2.5/s
 Disk       3.2%  read 1024 B/s  write 2048 B/s
@@ -303,6 +368,7 @@ Groups   3 by app, largest: System (4) 1, busy.exe (1200) 1, idle.exe (1300) 1
 CPU        n/a  kernel   n/a  cores 2  clock 3400 MHz
 Clock    base 3000 MHz  max 4000  boost n/a  live true  scaling 1.5
 Power    CPU package (est.) not reported
+Battery  64%  not charging  rate -9.2 W  energy 32000 / 49420 mWh  left 12600 s (est.)  health 87% (est.)  cycles 245  ac no
 Memory    25.0%  4294967296 / 17179869184 bytes
 Swap     n/a / 1073741824 bytes  commit n/a / n/a
 ";
@@ -326,7 +392,7 @@ Swap     n/a / 1073741824 bytes  commit n/a / n/a
         // A Linux daemon of another account: memory read, open files not.
         procs.push(ProcessRow { pid: 900, name: "sshd".into(), cpu_pct: Some(0.0), private_working_set: Some(2048 * 1024), threads: Some(1), cpu_time: Some(10), user: Some("root".into()), ..Default::default() });
         let mut out = Vec::new();
-        report(&mut out, &full(), &mut procs, Os::MacOs, &sources(None, "Open files")).expect("written to memory");
+        report(&mut out, &full(), &mut procs, Os::MacOs, &sources(None, "Open files"), &Ok(laptop())).expect("written to memory");
         let got = String::from_utf8(out).expect("UTF-8");
         let want = "\
 Power    est. per process (no idle level yet): attributed 3.00 W, not attributed 17.00 W; top: busy.exe (1200) 12.0% 2.4 W, System (4) 3.0% 0.6 W
