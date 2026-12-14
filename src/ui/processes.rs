@@ -2911,6 +2911,19 @@ mod tests {
         assert_eq!(flat.bg, vec![1, 2, 0]);
     }
 
+    /// Network per process (#243): on Windows the column is offered whether or not TMOP runs
+    /// elevated, so a chosen column is never hidden; without elevation every cell is "—" and the
+    /// header's hover says why once. Where the system has no per-process network it is not offered.
+    #[test]
+    fn the_network_column_stays_and_says_why() {
+        assert!(column_offered(Column::Network, &crate::platform::Caps::WINDOWS.proc, false));
+        assert!(!column_offered(Column::Network, &crate::platform::Caps::LINUX.proc, false));
+        assert_eq!(process::netio::State::NeedsAdmin.reason().as_deref(), Some("Network use per process needs TMOP running as administrator"));
+        let r = row(10, 1, 5, "app.exe");
+        let cx = CellCtx { max_mem: 1.0, max_io: 1.0, selected: false, depth: 0, kids: 0, open: false, size: 1, agg: None, logical: 4, per_core: false, trend: None, clock: None, mem_color: Color32::TRANSPARENT, st: theme::status(&theme::DARK), net_off: true, tree: false, dim: false, mark: None, exited: false };
+        assert_eq!(cell_text(&r, Column::Network, &cx), NONE_TEXT);
+    }
+
     /// "Power (est.)" (#226): offered only once the CPU package power was read, off by default, its
     /// group rows add up their members, a missing reading is a dash (never 0), and the CSV follows.
     #[test]

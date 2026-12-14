@@ -308,6 +308,26 @@ showing zeros.
 | Your skins | `%LOCALAPPDATA%\TMOP\Skins` | `~/.local/share/tmop/skins` | `~/Library/Application Support/TMOP/Skins` |
 | Installed by the install command | `%LOCALAPPDATA%\Programs\TMOP` | `~/.local/bin/tmop`, `~/.local/share/applications/tmop.desktop`, icons in `~/.local/share/icons/hicolor` | `~/Applications/TMOP.app` |
 
+## What TMOP shows when it cannot measure
+
+TMOP shows the values the operating system reports. Given those values, it computes and displays
+them by written rules in its code, and tests check those rules. When there is nothing to show,
+TMOP says so in a few fixed ways instead of showing 0:
+
+| You see | It means |
+|---|---|
+| **—** | No reading. The system gave no value this time: right after start, a counter that could not be read, another user's process TMOP may not read, a sensor that is not there. A bar or meter beside it stays empty. |
+| **No reading** | The same, under a figure or in a status line. Running text names what is missing, for example "The disk has no reading." |
+| **Taking the first readings** / **Reading the processes…** | TMOP has just started. CPU and disk use need two samples, so they show from the second one on. |
+| **(est.)** | An estimate, not a measurement: CPU package power where the system has no power sensor, the power of each process, battery health. |
+| **≥ 1.2 GB**, **at least** | A lower bound. A group of processes adds up only the members it could read. For GPU use, a group shows its busiest member, and when several members used the GPU, the real figure can be higher. |
+| **held** | The last reading of an idle GPU that TMOP reads only now and then, so it can power down. Thermals and the popout mark a held temperature, and the Summary and the popout mark a held GPU use. The header shows a held figure faint. |
+| **Asleep** | The GPU is powered down. TMOP leaves it asleep and shows no figures for it. |
+| A gap in a graph | No reading at that moment. The line breaks and does not drop to 0. |
+| A missing panel or column | This system never gives that figure, for example the Network column on Linux or the Session column on macOS. The panel or column is hidden, not filled with zeros. A column you chose that has no figures right now stays, and its header tells you why (on Windows, network use per process needs TMOP to run as administrator). |
+
+`TMOP --dump` and exports write `n/a` or an empty cell where the app shows **—**.
+
 ## Open TMOP instead of Windows Task Manager
 
 *Windows only.* In *Settings*, under *Task Manager*, turn on **Open TMOP instead of Windows Task
