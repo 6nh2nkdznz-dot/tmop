@@ -155,7 +155,7 @@
 //!     "(unavailable)" or 0 for no reading. Popout skins get the same text as the app ("—" in a
 //!     tile without a reading, also the GPU tile of a machine without a GPU), so a skin's layout
 //!     never changes. Checked below (every format, and a scan of the source for the spellings it
-//!     replaced, with the exceptions listed) and in [`crate::dump`].
+//!     replaced, with the exceptions listed and counted per file) and in [`crate::dump`].
 //! 51. The placeholder before the first sample (`Snapshot::default()`, sample 0) carries no
 //!     readings, and every page shows it so: no "RAM 0%", "0 B", "0 processes" or "Up time
 //!     00:00:00", but "—", no unit and an empty bar; the Processes page and the Summary's app
@@ -662,32 +662,33 @@ mod props {
 mod wording {
     use super::*;
 
-    /// (spelling, why it is banned).
-    const BANNED: [(&str, &str); 9] = [
-        ("\"N/A\"", "a value slot shows NONE_TEXT"),
-        ("\"n/a\"", "machine output writes NONE_PLAIN"),
+    /// (spelling, why it is banned). A quoted spelling is matched as that whole literal, exactly;
+    /// a bare one anywhere in the code, in any case (inside a longer literal, a `format!`).
+    const BANNED: [(&str, &str); 8] = [
+        ("n/a", "a value slot shows NONE_TEXT, machine output NONE_PLAIN"),
         ("\"\\u{2014}\"", "write NONE_TEXT, the one constant"),
         ("\"\u{2014}\"", "write NONE_TEXT, the one constant"),
-        ("\"(unavailable)\"", "a value slot shows NONE_TEXT"),
+        ("(unavailable)", "a value slot shows NONE_TEXT"),
         ("\"no reading\"", "a value slot shows NONE_TEXT, a caption NONE_CAPTION"),
         ("\"Unknown\"", "a reading TMOP could not take is NONE_TEXT; only the system's own answer is a word"),
         ("no sensor", "a value slot shows NONE_TEXT; an empty list of sources says \"none\""),
         ("not reported", "a value slot shows NONE_TEXT, a caption NONE_CAPTION"),
     ];
 
-    /// (file, spelling, why it stays).
-    const ALLOWED: [(&str, &str, &str); 11] = [
-        ("src/metrics/reading.rs", "\"\\u{2014}\"", "the definition of NONE_TEXT"),
-        ("src/metrics/reading.rs", "\"n/a\"", "the definition of NONE_PLAIN"),
-        ("src/ui/performance.rs", "\"N/A\"", "the Docker panel's host and engine, reworded with #269"),
-        ("src/pro/drivers.rs", "\"Unknown\"", "a service state or start type Windows reports that has no name"),
-        ("src/pro/drivers/linux.rs", "\"Unknown\"", "a unit state systemd reports that has no name"),
-        ("src/pro/drivers/macos.rs", "\"Unknown\"", "launchd does not show the state: the state shown, and the key control.rs matches"),
-        ("src/pro/drivers/control.rs", "\"Unknown\"", "matches the state above"),
-        ("src/pro/connections.rs", "\"Unknown\"", "a TCP state code without a name"),
-        ("src/pro/inventory.rs", "\"Unknown\"", "the firmware type Windows reports as unknown"),
-        ("src/pro/power.rs", "\"Unknown\"", "a boost policy value without a name"),
-        ("src/ui/power_page.rs", "not reported", "the one sentence of a card whose figures this system never gives"),
+    /// (file, spelling, how many times, why it stays). The count makes an exception cover the
+    /// occurrences it was written for, not every later one in the same file.
+    const ALLOWED: [(&str, &str, usize, &str); 11] = [
+        ("src/metrics/reading.rs", "\"\\u{2014}\"", 1, "the definition of NONE_TEXT"),
+        ("src/metrics/reading.rs", "n/a", 1, "the definition of NONE_PLAIN"),
+        ("src/ui/performance.rs", "n/a", 3, "the Docker panel's host and engine, reworded with #269"),
+        ("src/pro/drivers.rs", "\"Unknown\"", 3, "a service state or start type Windows reports that has no name"),
+        ("src/pro/drivers/linux.rs", "\"Unknown\"", 2, "a unit state systemd reports that has no name"),
+        ("src/pro/drivers/macos.rs", "\"Unknown\"", 1, "launchd does not show the state: the state shown, and the key control.rs matches"),
+        ("src/pro/drivers/control.rs", "\"Unknown\"", 2, "matches the state above"),
+        ("src/pro/connections.rs", "\"Unknown\"", 1, "a TCP state code without a name"),
+        ("src/pro/inventory.rs", "\"Unknown\"", 1, "the firmware type Windows reports as unknown"),
+        ("src/pro/power.rs", "\"Unknown\"", 1, "a boost policy value without a name"),
+        ("src/ui/power_page.rs", "not reported", 2, "the one sentence of a card whose figures this system never gives"),
     ];
 
     fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -724,24 +725,25 @@ mod wording {
         sources(&root.join("src"), &mut files);
         assert!(files.len() > 100, "the sources were found");
         let mut found = Vec::new();
-        let mut used = vec![false; ALLOWED.len()];
+        let mut seen = vec![0; ALLOWED.len()];
         for f in &files {
             let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy().replace('\\', "/");
             let text = code(&std::fs::read_to_string(f).unwrap_or_default());
+            let lower = text.to_lowercase();
             for (spelling, why) in BANNED {
-                let hit = if spelling.starts_with('"') { text.contains(spelling) } else { text.to_lowercase().contains(spelling) };
-                if !hit {
+                let hits = if spelling.starts_with('"') { text.matches(spelling).count() } else { lower.matches(spelling).count() };
+                if hits == 0 {
                     continue;
                 }
-                match ALLOWED.iter().position(|(file, s, _)| *file == rel && *s == spelling) {
-                    Some(i) => used[i] = true,
+                match ALLOWED.iter().position(|(file, s, _, _)| *file == rel && *s == spelling) {
+                    Some(i) => seen[i] = hits,
                     None => found.push(format!("{rel}: {spelling} ({why})")),
                 }
             }
         }
         assert!(found.is_empty(), "rule 50:\n{}", found.join("\n"));
-        let stale: Vec<_> = ALLOWED.iter().zip(&used).filter(|(_, u)| !**u).map(|(a, _)| format!("{}: {}", a.0, a.1)).collect();
-        assert!(stale.is_empty(), "exceptions no longer needed, remove them: {stale:?}");
+        let off: Vec<_> = ALLOWED.iter().zip(&seen).filter(|(a, n)| a.2 != **n).map(|(a, n)| format!("{}: {} found {n} times, listed {}", a.0, a.1, a.2)).collect();
+        assert!(off.is_empty(), "rule 50: an exception covers exactly the occurrences listed (remove one no longer needed, never raise a count to pass): {off:#?}");
     }
 
     /// Every format the UI, `--dump` and a CSV cell use for no reading, and the caption.
