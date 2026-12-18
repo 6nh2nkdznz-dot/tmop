@@ -147,6 +147,7 @@ pub struct Appearance {
     /// `system` (built-in Dark or Light, following Windows) or a palette id (`dark`, `nord`,
     /// a custom `.tmoptheme` id; see [`crate::palette`]).
     pub theme: String,
+    pub chinese_navigation: bool,
     pub display_font: String,
     /// `#RRGGBB` accent colour that replaces the palette's own; empty keeps the palette's.
     pub accent: String,
@@ -366,6 +367,7 @@ impl Default for Appearance {
     fn default() -> Self {
         Self {
             theme: "system".into(),
+            chinese_navigation: false,
             display_font: "Michroma".into(),
             accent: String::new(),
             bloom: true,

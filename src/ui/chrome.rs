@@ -136,7 +136,7 @@ impl App {
                     widgets::text_edit(
                         egui::TextEdit::singleline(&mut self.filter)
                             .id(id)
-                            .hint_text(egui::RichText::new("Search processes by name, PID, user, description").color(pal.text_faint))
+                            .hint_text(egui::RichText::new(if self.display_font.chinese_active { "按名称、进程 ID、用户或描述搜索进程" } else { "Search processes by name, PID, user, description" }).color(pal.text_faint))
                             .font(theme::ui(14.0))
                             .align(egui::Align2::LEFT_CENTER)
                             .desired_width(edit.width() + 8.0),
@@ -302,20 +302,21 @@ impl App {
                 if !rail_entry_visible(rect.top(), rect.bottom(), nav_rect.top(), nav_rect.bottom()) {
                     continue;
                 }
-                let resp = Self::rail_item(ui, &clip, rect, rect, page.id(), page.icon(), page.rail_label(), self.page == page, pal);
-                let tip = if page.shortcut().is_empty() { page.title().to_string() } else { format!("{}  {}", page.title(), page.shortcut()) };
+                let resp = Self::rail_item(ui, &clip, rect, rect, page.id(), page.icon(), if self.display_font.chinese_active { page.chinese_label() } else { page.rail_label() }, self.page == page, pal);
+                let title = if self.display_font.chinese_active { page.chinese_label() } else { page.title() };
+                let tip = if page.shortcut().is_empty() { title.to_string() } else { format!("{}  {}", title, page.shortcut()) };
                 if resp.on_hover_text(tip).clicked() {
                     self.page = page;
                 }
             }
             let settings = Rect::from_min_size(pos2(x, bottom_top), vec2(RAIL_ITEM.0, item_h));
-            let resp = Self::rail_item(ui, &p, settings, settings, "nav-settings", Icon::Gear, "Settings", self.page == Page::Settings, pal);
-            if resp.on_hover_text(format!("Settings  {}", Page::Settings.shortcut())).clicked() {
+            let resp = Self::rail_item(ui, &p, settings, settings, "nav-settings", Icon::Gear, if self.display_font.chinese_active { "设置" } else { "Settings" }, self.page == Page::Settings, pal);
+            if resp.on_hover_text(format!("{}  {}", if self.display_font.chinese_active { "设置" } else { "Settings" }, Page::Settings.shortcut())).clicked() {
                 self.page = Page::Settings;
             }
             let popout = Rect::from_min_size(pos2(x, bottom_top + step), vec2(RAIL_ITEM.0, item_h));
-            let resp = Self::rail_item(ui, &p, popout, popout, "nav-popout", Icon::Popout, "Popout", self.popout_open, pal);
-            if resp.on_hover_text(if self.popout_open { "Close the popout" } else { "Open the popout" }).clicked() {
+            let resp = Self::rail_item(ui, &p, popout, popout, "nav-popout", Icon::Popout, if self.display_font.chinese_active { "浮窗" } else { "Popout" }, self.popout_open, pal);
+            if resp.on_hover_text(match (self.display_font.chinese_active, self.popout_open) { (true, true) => "关闭浮窗", (true, false) => "打开浮窗", (false, true) => "Close the popout", (false, false) => "Open the popout" }).clicked() {
                 let open = !self.popout_open;
                 self.set_popout(open);
             }
