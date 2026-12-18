@@ -485,7 +485,20 @@ impl App {
             }
             let icon = Rect::from_min_size(pos2(r.right() - 20.0 - 72.0, r.top() + 22.0), vec2(72.0, 48.0));
             if end + 4.0 < icon.left() + 14.0 {
-                super::hardware::draw(&p, icon, c.hardware, pal.text_rail());
+                let flat = match c.hardware {
+                    Hardware::Cpu => Some(Icon::Cpu),
+                    Hardware::Memory => Some(Icon::Memory),
+                    Hardware::Disk | Hardware::Hdd => Some(Icon::Disk),
+                    Hardware::Gpu => Some(Icon::Gpu),
+                    Hardware::Network => Some(Icon::Network),
+                    _ => None,
+                };
+                if let Some(glyph) = flat.filter(|_| self.settings.appearance.flat_icons) {
+                    let side = icon.width().min(icon.height());
+                    super::flat_icons::draw(&p, Rect::from_center_size(icon.center(), vec2(side, side)), glyph, pal.text_rail());
+                } else {
+                    super::hardware::draw(&p, icon, c.hardware, pal.text_rail());
+                }
             }
             let spark = Rect::from_min_size(pos2(r.left() + 20.0, r.top() + 20.0 + 52.0 + 10.0), vec2(r.width() - 40.0, 40.0));
             if self.settings.graphs.dashed_summary {
