@@ -147,6 +147,8 @@ pub struct Appearance {
     /// `system` (built-in Dark or Light, following Windows) or a palette id (`dark`, `nord`,
     /// a custom `.tmoptheme` id; see [`crate::palette`]).
     pub theme: String,
+    /// Front-facing line icons on the sidebar and the summary cards instead of the isometric ones.
+    /// Optional: older files load without it (off).
     pub flat_icons: bool,
     pub display_font: String,
     /// `#RRGGBB` accent colour that replaces the palette's own; empty keeps the palette's.
@@ -946,6 +948,22 @@ mod tests {
         assert!(set.settings.window.disks_separated && !set.settings.window.gpus_separated);
         assert!(set.unknown_keys.is_empty(), "{:?}", set.unknown_keys);
         assert!(parse(&set.settings.to_json()).settings.window.disks_separated);
+    }
+
+    /// `appearance.flatIcons` is new (no migration): an older file loads with the isometric icons, the
+    /// key is known once written and it survives a save and load.
+    #[test]
+    fn flat_icons_is_off_until_set() {
+        let old = parse(r#"{"version":1,"appearance":{"theme":"dark"}}"#);
+        assert!(!old.settings.appearance.flat_icons);
+        assert!(old.unknown_keys.is_empty(), "{:?}", old.unknown_keys);
+        assert!(!parse(r#"{"version":1}"#).settings.appearance.flat_icons);
+        let set = parse(r#"{"version":1,"appearance":{"flatIcons":true}}"#);
+        assert!(set.settings.appearance.flat_icons);
+        assert!(set.unknown_keys.is_empty(), "{:?}", set.unknown_keys);
+        let back = parse(&set.settings.to_json());
+        assert!(back.settings.appearance.flat_icons && back.unknown_keys.is_empty(), "{:?}", back.unknown_keys);
+        assert_eq!(back.settings, set.settings);
     }
 
     /// `window.processTreeView` is new (no migration): older files load with the tree view off and
