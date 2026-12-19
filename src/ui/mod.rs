@@ -5,6 +5,7 @@ pub mod affinity_dialog;
 pub mod apps_page;
 pub mod bench_page;
 pub mod chrome;
+mod flat_icons;
 pub mod connections_page;
 pub mod csv;
 pub mod disk_cleanup;

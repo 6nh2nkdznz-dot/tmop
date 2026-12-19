@@ -20,6 +20,7 @@ cases=${cases:-5000}
 log=${PROPERTY_LOG:-property-tests.log}
 report=${PROPERTY_REPORT:-property-report.md}
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
+max_lines=${PROPERTY_MAX_INPUT_LINES:-400}
 
 if [ -z "$seed" ]; then
   seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' \r\n')
@@ -95,8 +96,14 @@ fi
   echo "## Minimal failing input"
   echo
   echo '```'
-  awk '/Test failed:/{p=1} p&&(/^$/||/^note:/||/^failures:/){p=0} p' "$log" | head -80
+  awk '/Test failed:/{p=1} p&&(/^$/||/^note:/||/^failures:/){p=0} p' "$log" > "$log.minimal"
+  head -n "$max_lines" "$log.minimal" | cut -c1-2000
   echo '```'
+  total=$(wc -l < "$log.minimal" | tr -d ' ')
+  if [ "$total" -gt "$max_lines" ]; then
+    echo
+    echo "_The minimal input has $total lines; the last $((total - max_lines)) are left out here. The rest is in the log of the run and in the artifact \`property-failure-*\` (file property-tests.log)._"
+  fi
   echo
   echo "## Next step"
   echo

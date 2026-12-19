@@ -678,6 +678,7 @@ impl App {
                             changed |= palette_controls(ui, &pal, s, pals, pui, &current_palette);
                             changed |= accent_row(ui, &pal, &mut s.appearance, base_accent);
                             changed |= display_font_row(ui, &pal, &mut s.appearance, font_families.as_deref(), font_missing);
+                            changed |= toggle_row(ui, &pal, &mut s.appearance.flat_icons, "Front-facing sidebar and summary icons");
                             row(ui, &pal, "Temperature", |ui| {
                                 if let Some(i) = widgets::segmented(ui, &["\u{b0}C", "\u{b0}F"], s.fahrenheit() as usize, &pal, false) {
                                     s.general.temperature_unit = if i == 0 { "celsius" } else { "fahrenheit" }.into();
