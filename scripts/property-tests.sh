@@ -33,9 +33,11 @@ EXTRA=(
   a_fire_is_backed_by_values_close_together
   a_row_keeps_whether_each_reading_was_there
   the_speed_line_never_passes_the_base_off_as_current
+  stats_stamps_follow_the_engines_clock
+  rates_are_counter_changes_over_the_engine_interval
 )
 # Files that hold property tests outside a `props` module (their tests are in EXTRA).
-KNOWN="src/alerts.rs src/pro/recorder.rs src/ui/mod.rs"
+KNOWN="src/alerts.rs src/docker/backend.rs src/pro/recorder.rs src/ui/mod.rs"
 
 # Drift check: a file with a proptest! block that is neither a props module file nor listed above.
 for f in $(grep -rl 'proptest!' src); do
