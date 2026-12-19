@@ -50,8 +50,9 @@
 //! 61. A recording's rows ([`wall_times`]) are placed by their recorded time, which is to the
 //!     second: rows of the same second are spread evenly over it. A row comes after a gap when
 //!     more time lies before it than twice the typical spacing around it (the median of the
-//!     four steps on each side, so a change of sampling rate in the recording is not a gap) plus
-//!     the second the time is rounded to, or when the time goes back.
+//!     four steps before it or of the four after it, whichever is slower, so a change of
+//!     sampling rate in the recording is not a gap) plus the second the time is rounded to, or
+//!     when the time goes back.
 //! 62. A series with more samples than pixel columns ([`trace_dense`]) is drawn with at most
 //!     four points per column of a run: the first, the lowest, the highest and the last of its
 //!     samples there, in time order, each where [`trace`] would put it. So every peak and dip is
@@ -546,9 +547,13 @@ const SPACING_WINDOW: usize = 4;
 /// for a row whose time does not read), oldest first (rules 60 and 61):
 /// * rows stamped with the same second are spread evenly over that second, in order;
 /// * a row comes after a gap when the time since the row before is more than twice the typical
-///   spacing around it (the median of the [`SPACING_WINDOW`] steps on each side) plus
-///   [`WALL_RESOLUTION`]; when the time goes back (the clock was set back, the end of summer
-///   time); and when either time does not read;
+///   spacing around it plus [`WALL_RESOLUTION`]; when the time goes back (the clock was set back,
+///   the end of summer time); and when either time does not read. The typical spacing is the
+///   median of the [`SPACING_WINDOW`] steps before the row or of those after it, whichever is
+///   slower: where the sampling rate changes, the slower rate is what the time between two rows
+///   may be (as [`crate::metrics::is_gap`] judges live samples). One median over both sides
+///   would be the faster rate when few rows follow the change, and a row of the slower rate
+///   whose time skips a second would then read as a gap (#273);
 /// * the axis never goes back: a row after a step back, or without a time, sits one typical
 ///   spacing after the row before; any other row sits as far after it as the wall clock says, so a
 ///   jump forward (a sleep, TMOP closed, the clock set forward, the start of summer time) keeps
@@ -591,8 +596,10 @@ pub fn wall_times(secs: &[Option<i64>]) -> WallTimes {
             stamps.push_back(Stamp { t, gap: false });
             continue;
         }
-        let around = steps[k.saturating_sub(SPACING_WINDOW)..k].iter().chain(&steps[(k + 1).min(n)..(k + 1 + SPACING_WINDOW).min(n)]).copied();
-        let typical = median(positive(&mut around.into_iter())).unwrap_or(global);
+        let before = median(positive(&mut steps[k.saturating_sub(SPACING_WINDOW)..k].iter().copied()));
+        let after = median(positive(&mut steps[(k + 1).min(n)..(k + 1 + SPACING_WINDOW).min(n)].iter().copied()));
+        // The slower side, of those that have a step.
+        let typical = before.into_iter().chain(after).reduce(f64::max).unwrap_or(global);
         let (dt, gap) = match steps[k] {
             Some(d) if d > 0.0 => (d, d > 2.0 * typical + WALL_RESOLUTION),
             _ => (typical, true),

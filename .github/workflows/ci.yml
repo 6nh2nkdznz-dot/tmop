@@ -68,6 +68,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The text of the nightly property issue, on sample report folders (#277).
+      - name: Check the nightly issue text script
+        run: scripts/test-nightly-issue-text.sh
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

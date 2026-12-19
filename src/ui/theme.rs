@@ -51,13 +51,13 @@ pub fn button_text(text: impl Into<egui::RichText>) -> egui::RichText {
 
 /// Installs the application fonts (see [`font_definitions`]). Takes effect from the next frame.
 pub fn install_fonts(ctx: &egui::Context, display: Option<crate::fonts::FontFile>) {
-    ctx.set_fonts(font_definitions(display));
+    ctx.set_fonts(font_definitions(display, None));
 }
 
 /// The application fonts, all embedded (SIL OFL): Inter for text, JetBrains Mono for numbers and
 /// code, and `display` (an installed font, see [`crate::fonts::resolve`]) or else Inter Light for
 /// display text. egui's bundled fonts stay behind them for symbols and emoji.
-pub fn font_definitions(display: Option<crate::fonts::FontFile>) -> FontDefinitions {
+pub fn font_definitions(display: Option<crate::fonts::FontFile>, fallback: Option<crate::fonts::FontFile>) -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     let display = match display {
         Some(f) => FontData { index: f.index, ..FontData::from_owned(f.bytes) },
@@ -85,6 +85,13 @@ pub fn font_definitions(display: Option<crate::fonts::FontFile>) -> FontDefiniti
     defs.families.insert(FontFamily::Monospace, mono_fam.clone());
     defs.families.insert(FontFamily::Name(F_MONO.into()), mono_fam.clone());
     defs.families.insert(FontFamily::Name(F_MONO_MEDIUM.into()), fam("jbmono-medium", &mono_fam));
+    if let Some(font) = fallback {
+        let data = FontData { index: font.index, ..FontData::from_owned(font.bytes) };
+        defs.font_data.insert("navigation-fallback".into(), data.into());
+        for family in defs.families.values_mut() {
+            family.push("navigation-fallback".into());
+        }
+    }
     defs
 }
 
@@ -925,12 +932,12 @@ mod tests {
     fn display_font_only_changes_the_display_family() {
         let family = |d: &FontDefinitions, f: FontFamily| d.families.get(&f).cloned().unwrap_or_default();
         let bytes = |d: &FontDefinitions| -> Vec<u8> { (*d.font_data[F_DISPLAY].font).as_ref().to_vec() };
-        let builtin = font_definitions(None);
+        let builtin = font_definitions(None, None);
         assert_eq!(bytes(&builtin), INTER_LIGHT);
-        let classic = font_definitions(crate::fonts::resolve(crate::fonts::CLASSIC, crate::fonts::load).0);
+        let classic = font_definitions(crate::fonts::resolve(crate::fonts::CLASSIC, crate::fonts::load).0, None);
         assert_eq!(bytes(&classic), MICHROMA);
         let file = crate::fonts::FontFile { family: "Other".into(), bytes: vec![7; 16], index: 2 };
-        let custom = font_definitions(Some(file));
+        let custom = font_definitions(Some(file), None);
         assert_eq!((bytes(&custom), custom.font_data[F_DISPLAY].index), (vec![7u8; 16], 2));
         for d in [&builtin, &classic, &custom] {
             let display = family(d, FontFamily::Name(F_DISPLAY.into()));

@@ -49,6 +49,27 @@ fn icon_button(ui: &mut egui::Ui, rect: Rect, id: &str, icon: Icon, pal: &Palett
     resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Where a rail entry's icon goes: a square box centred above the label. Squeezed entries (a short
+/// window) get a smaller one so the label still fits below it. The front-facing icons fill their whole box
+/// (the isometric ones leave a margin of their own), so under 40 px they get a smaller box still, set a
+/// little higher, or the label's ascenders touch them (#280).
+fn rail_glyph(rect: Rect, flat: bool) -> Rect {
+    let (glyph, top) = if flat && rect.height() < 40.0 {
+        (17.0, 2.5)
+    } else {
+        (if rect.height() >= 44.0 { 22.0 } else { 20.0 }, 3.5)
+    };
+    Rect::from_center_size(pos2(rect.center().x, rect.top() + top + glyph / 2.0), vec2(glyph, glyph))
+}
+
+/// Paints a rail entry's icon and label; returns the label's rectangle.
+fn rail_art(flat: bool, p: &egui::Painter, rect: Rect, icon: Icon, label: &str, active: bool, color: Color32) -> Rect {
+    let paint = if flat { super::flat_icons::draw } else { draw_icon };
+    paint(p, rail_glyph(rect, flat), icon, color);
+    let font = if active { theme::semibold(10.0) } else { theme::ui(10.0) };
+    widgets::tracked_text(p, pos2(rect.center().x, rect.bottom() - 4.0), Align2::CENTER_BOTTOM, label, font, color, 0.04)
+}
+
 impl App {
     /// The 64 px header bar: logo and machine name, global search, live readouts, and the pin,
     /// theme and overflow buttons. `gpu_shown`: [`super::FrameData::gpu_shown`].
@@ -136,7 +157,7 @@ impl App {
                     widgets::text_edit(
                         egui::TextEdit::singleline(&mut self.filter)
                             .id(id)
-                            .hint_text(egui::RichText::new(if self.display_font.chinese_active { "按名称、进程 ID、用户或描述搜索进程" } else { "Search processes by name, PID, user, description" }).color(pal.text_faint))
+                            .hint_text(egui::RichText::new(self.display_font.nav.words().search).color(pal.text_faint))
                             .font(theme::ui(14.0))
                             .align(egui::Align2::LEFT_CENTER)
                             .desired_width(edit.width() + 8.0),
@@ -217,7 +238,7 @@ impl App {
 
     /// One rail entry (60 x 46): icon above a tracked 10 px label. Returns the response.
     #[allow(clippy::too_many_arguments)]
-    fn rail_item(ui: &mut egui::Ui, p: &egui::Painter, rect: Rect, hit: Rect, id: &str, icon: Icon, label: &str, active: bool, pal: &Palette) -> Response {
+    fn rail_item(flat: bool, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect, hit: Rect, id: &str, icon: Icon, label: &str, active: bool, pal: &Palette) -> Response {
         let resp = ui.interact(hit, ui.scope_id().with(id), Sense::click());
         if active {
             p.rect_filled(rect, 8.0, pal.selection);
@@ -232,11 +253,7 @@ impl App {
         } else {
             pal.text_rail()
         };
-        // Squeezed entries (a short window) get a smaller icon so the label still fits below it.
-        let glyph = if rect.height() >= 44.0 { 22.0 } else { 20.0 };
-        draw_icon(p, Rect::from_center_size(pos2(rect.center().x, rect.top() + 3.5 + glyph / 2.0), vec2(glyph, glyph)), icon, color);
-        let font = if active { theme::semibold(10.0) } else { theme::ui(10.0) };
-        widgets::tracked_text(p, pos2(rect.center().x, rect.bottom() - 4.0), Align2::CENTER_BOTTOM, label, font, color, 0.04);
+        rail_art(flat, p, rect, icon, label, active, color);
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
@@ -302,21 +319,21 @@ impl App {
                 if !rail_entry_visible(rect.top(), rect.bottom(), nav_rect.top(), nav_rect.bottom()) {
                     continue;
                 }
-                let resp = Self::rail_item(ui, &clip, rect, rect, page.id(), page.icon(), if self.display_font.chinese_active { page.chinese_label() } else { page.rail_label() }, self.page == page, pal);
-                let title = if self.display_font.chinese_active { page.chinese_label() } else { page.title() };
+                let resp = Self::rail_item(self.settings.appearance.flat_icons, ui, &clip, rect, rect, page.id(), page.icon(), self.display_font.nav.page(page).0, self.page == page, pal);
+                let title = self.display_font.nav.page(page).1;
                 let tip = if page.shortcut().is_empty() { title.to_string() } else { format!("{}  {}", title, page.shortcut()) };
                 if resp.on_hover_text(tip).clicked() {
                     self.page = page;
                 }
             }
             let settings = Rect::from_min_size(pos2(x, bottom_top), vec2(RAIL_ITEM.0, item_h));
-            let resp = Self::rail_item(ui, &p, settings, settings, "nav-settings", Icon::Gear, if self.display_font.chinese_active { "设置" } else { "Settings" }, self.page == Page::Settings, pal);
-            if resp.on_hover_text(format!("{}  {}", if self.display_font.chinese_active { "设置" } else { "Settings" }, Page::Settings.shortcut())).clicked() {
+            let resp = Self::rail_item(self.settings.appearance.flat_icons, ui, &p, settings, settings, "nav-settings", Icon::Gear, self.display_font.nav.page(Page::Settings).0, self.page == Page::Settings, pal);
+            if resp.on_hover_text(format!("{}  {}", self.display_font.nav.page(Page::Settings).0, Page::Settings.shortcut())).clicked() {
                 self.page = Page::Settings;
             }
             let popout = Rect::from_min_size(pos2(x, bottom_top + step), vec2(RAIL_ITEM.0, item_h));
-            let resp = Self::rail_item(ui, &p, popout, popout, "nav-popout", Icon::Popout, if self.display_font.chinese_active { "浮窗" } else { "Popout" }, self.popout_open, pal);
-            if resp.on_hover_text(match (self.display_font.chinese_active, self.popout_open) { (true, true) => "关闭浮窗", (true, false) => "打开浮窗", (false, true) => "Close the popout", (false, false) => "Open the popout" }).clicked() {
+            let resp = Self::rail_item(self.settings.appearance.flat_icons, ui, &p, popout, popout, "nav-popout", Icon::Popout, self.display_font.nav.words().popout, self.popout_open, pal);
+            if resp.on_hover_text(self.display_font.nav.words().popout_tip[usize::from(self.popout_open)]).clicked() {
                 let open = !self.popout_open;
                 self.set_popout(open);
             }
@@ -455,6 +472,31 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::flat_icons::painted_bounds;
+
+    /// The squeezed sidebar entry (a short window: `RAIL_MIN_STEP` less the gap) with the front-facing icons
+    /// on: the lowest point of every icon is above the top of the label under it, for every page and the
+    /// gear and the popout. (#280: they used to touch it.)
+    #[test]
+    fn flat_icon_clears_the_label_in_a_short_window() {
+        assert_eq!(RAIL_MIN_STEP - RAIL_GAP, 36.0);
+        for height in [36.0, 39.9, 40.0, 43.9, 44.0, 46.0] {
+        let entry = Rect::from_min_size(pos2(12., 40.), vec2(RAIL_ITEM.0, height));
+        let mut items: Vec<(Icon, &str)> = Page::NAV.iter().map(|p| (p.icon(), p.rail_label())).collect();
+        items.extend([(Icon::Gear, "Settings"), (Icon::Popout, "Popout")]);
+        for (icon, label) in items {
+            for active in [false, true] {
+                let (_, label_rect) = painted_bounds(|p| rail_art(true, p, entry, icon, label, active, Color32::WHITE));
+                let glyph = rail_glyph(entry, true);
+                let (b, _) = painted_bounds(|p| super::super::flat_icons::draw(p, glyph, icon, Color32::WHITE));
+                let b = b.unwrap();
+                assert!(glyph.contains_rect(b.shrink(1.0)), "{label}: icon leaves its box {b:?} / {glyph:?}");
+                // Half a pixel of the tessellator's feathering is not ink.
+                assert!(b.bottom() - 0.5 <= label_rect.top(), "{label} at {height} px: the icon reaches y {} but the label starts at y {}", b.bottom(), label_rect.top());
+            }
+        }
+        }
+    }
 
     #[test]
     fn rail_shows_whole_entries_only() {

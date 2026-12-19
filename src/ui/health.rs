@@ -3,10 +3,11 @@
 //! grouped into apps (Summary top consumers, Performance top CPU consumers).
 
 use crate::metrics::reading::{pct0, Total};
-use crate::metrics::Snapshot;
+use crate::alerts::{MAX_GAP, MAX_MISSING};
+use crate::metrics::{History, Snapshot};
 use crate::process::ProcessRow;
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Memory use (percent) from which the machine counts as elevated / critical.
 pub const MEMORY_LEVELS: (f32, f32) = (75.0, 90.0);
@@ -64,39 +65,158 @@ pub fn level_of(pct: f32, (elevated, critical): (f32, f32)) -> Level {
 /// How long CPU or disk load must stay at its Critical level before the verdict calls it Critical;
 /// a shorter spike (an app launch, a scan burst) stays Elevated. Memory is Critical at once.
 pub const CRITICAL_AFTER: Duration = Duration::from_secs(30);
-
-/// How long CPU and disk have been at their Critical level without a break (zero when they are not).
+/// How long each resource has been at its level, timed by sample stamps (rule 52).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Lasting {
+    /// CPU and disk at their Critical level without a break (zero when they are not): what
+    /// [`settled`] waits [`CRITICAL_AFTER`] for.
     pub cpu: Duration,
     pub disk: Duration,
+    /// How long each resource has shown the level the newest sample shows it at (after
+    /// [`settled`]), in the order of [`LEVELS`]: CPU, memory, disk, GPU. "Elevated for 3 min",
+    /// "This has lasted 3 min". Zero without a reading.
+    pub at_level: [Duration; 4],
 }
 
-/// Follows [`Lasting`] from one sample to the next.
+/// The resources [`Pressure`] follows, and the thresholds of each, in the order of
+/// [`Lasting::at_level`].
+pub const LEVELS: [(f32, f32); 4] = [CPU_LEVELS, MEMORY_LEVELS, DISK_LEVELS, GPU_LEVELS];
+
+/// A stretch during which something stayed the same (a level), timed by the stamps of the samples
+/// that saw it, never by a clock read while drawing. The pure core of "busy for N min".
+///
+/// Rule 52 (#253): a stretch of `key` starts at the first sample with that key and lasts while
+/// the samples after it have the same key. Its length is the time from its first sample to the
+/// newest sample with a reading, so it never exceeds the time since its first sample, and never
+/// goes down while it continues.
+///
+/// * It ENDS at a sample taken more than [`MAX_GAP`] (30 s, the alerts' limit, one number for
+///   both) after the stretch's newest sample with a reading: the PC slept (the stamps count the
+///   time asleep, [`crate::metrics::sample_time`]), updates were paused for longer, the sampler
+///   stalled. What happened in between is not known, and a stretch before it is not joined to one
+///   after it. Exactly [`MAX_GAP`] is still one stretch, as for the alerts.
+/// * A late sample, a short pause, slow samples (low-power mode, a hidden window, a changed refresh
+///   interval) are less than that, and the stretch runs through them: a busy machine delays its
+///   samples, and that must not reset "busy for N min" or the wait before Critical. (This is not
+///   the graphs' gap rule, which breaks the line at about twice the interval.)
+/// * It ENDS at a sample whose time is before the stretch's newest one (a clock that went back):
+///   the two have nothing in common.
+/// * It ENDS at a different key.
+/// * A sample without a reading is no input (rules 37, 41): up to [`MAX_MISSING`] in a row change
+///   nothing (the length stays where it was, as the alerts' hold timers do) and are neither
+///   "calm" evidence nor busy; the sample that makes more than [`MAX_MISSING`] in a row ends it.
+/// * Paused updates: no samples arrive, the length stays where the last sample left it (what the
+///   page shows is as old as that sample); the first sample after the pause continues the
+///   stretch when it comes within [`MAX_GAP`] and starts a new one otherwise.
+/// * Samples the page never saw ([`Pressure::update`]: the history dropped them before it was
+///   read) end it too: the stretch starts again at the oldest sample still there. That never
+///   makes it longer than what was seen, only shorter.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Tracker {
-    cpu: Option<Instant>,
-    disk: Option<Instant>,
+pub struct Stretch<K> {
+    run: Option<Run<K>>,
+    missing: u32,
 }
 
-impl Tracker {
-    pub fn update(&mut self, snap: &Snapshot, now: Instant) -> Lasting {
-        // No reading (`None`) is no input (#243): it neither starts nor ends a stretch.
-        fn track(since: &mut Option<Instant>, pct: Option<f32>, levels: (f32, f32), now: Instant) -> Duration {
-            let Some(pct) = pct else {
-                return since.map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
-            };
-            if level_of(pct, levels) == Level::Critical {
-                now.saturating_duration_since(*since.get_or_insert(now))
-            } else {
-                *since = None;
-                Duration::ZERO
+#[derive(Clone, Copy, Debug)]
+struct Run<K> {
+    key: K,
+    start: f64,
+    newest: f64,
+}
+
+impl<K: Copy + PartialEq> Stretch<K> {
+    /// Feeds the next sample (taken at `t` seconds on the sample clock, `key`: `None` without a
+    /// reading). Returns the current stretch's key and length, if there is one.
+    pub fn step(&mut self, t: f64, key: Option<K>) -> Option<(K, Duration)> {
+        if self.run.is_some_and(|r| breaks(r.newest, t)) {
+            self.run = None;
+            self.missing = 0;
+        }
+        match key {
+            None => {
+                self.missing = self.missing.saturating_add(1);
+                if self.missing > MAX_MISSING {
+                    self.run = None;
+                }
+            }
+            Some(k) => {
+                self.missing = 0;
+                match &mut self.run {
+                    Some(r) if r.key == k => r.newest = t,
+                    run => *run = Some(Run { key: k, start: t, newest: t }),
+                }
             }
         }
-        Lasting { cpu: track(&mut self.cpu, snap.cpu.total().value(), CPU_LEVELS, now), disk: track(&mut self.disk, snap.disk.active().value(), DISK_LEVELS, now) }
+        self.run.map(|r| (r.key, Duration::from_secs_f64((r.newest - r.start).max(0.0))))
     }
 }
 
+/// Whether a sample at `t` ends a stretch whose newest sample with a reading was at `newest`
+/// (rule 52): more than [`MAX_GAP`] later, or earlier.
+fn breaks(newest: f64, t: f64) -> bool {
+    t < newest || t - newest > MAX_GAP.as_secs_f64()
+}
+
+/// Follows [`Lasting`] from one sample to the next (rule 52): per resource, the stretch at its
+/// raw level (what [`settled`] needs) and the stretch at the level shown.
+#[derive(Clone, Debug, Default)]
+pub struct Pressure {
+    /// Samples of the history taken in so far (`Series::pushed`).
+    seen: u64,
+    raw: [Stretch<Level>; 4],
+    shown: [Stretch<Level>; 4],
+    now: Lasting,
+}
+
+impl Pressure {
+    /// Takes in the samples of `hist` that came since the last call, oldest first, and returns
+    /// the state after the newest. Between samples it is the same, whatever the frame rate.
+    ///
+    /// Samples that left the history before they were seen (frames stopped for longer than the
+    /// history holds: 960 samples in the app, 16 min at 1 s) are not guessed at: every stretch
+    /// ends, and starts again from the oldest sample still there (rule 52), so it is never
+    /// longer than what was seen. A history with fewer samples pushed than already seen is a new
+    /// one (tests; the app keeps one history for its lifetime): it starts from scratch.
+    pub fn update(&mut self, hist: &History) -> Lasting {
+        let n = hist.times.len();
+        let pushed = hist.cpu.pushed;
+        let oldest = pushed.saturating_sub(n as u64);
+        if pushed < self.seen || self.seen < oldest {
+            *self = Self { seen: oldest, ..Self::default() };
+        }
+        if pushed == self.seen {
+            return self.now;
+        }
+        for abs in self.seen..pushed {
+            let i = (abs - oldest) as usize;
+            // The series line up with the stamps at the newest end; one that started later is shorter.
+            let value = |s: &crate::metrics::Series| i.checked_sub(n.saturating_sub(s.values.len())).and_then(|j| s.values.get(j)).copied().filter(|v| v.is_finite());
+            self.sample(hist.times[i].t, [value(&hist.cpu), value(&hist.memory), value(&hist.disk), value(&hist.gpu)]);
+        }
+        self.seen = pushed;
+        self.now
+    }
+
+    /// One sample, taken at `t` seconds on the sample clock, with the use of CPU, memory, disk
+    /// and GPU in percent (`None`: no reading).
+    pub fn sample(&mut self, t: f64, pct: [Option<f32>; 4]) -> Lasting {
+        let mut now = Lasting::default();
+        for (i, pct) in pct.into_iter().enumerate() {
+            let level = pct.map(|p| level_of(p, LEVELS[i]));
+            let critical = self.raw[i].step(t, level).filter(|(k, _)| *k == Level::Critical).map_or(Duration::ZERO, |(_, d)| d);
+            // Only CPU and disk wait for CRITICAL_AFTER.
+            let shown = level.map(|l| if i == 0 || i == 2 { settled(l, critical) } else { l });
+            now.at_level[i] = self.shown[i].step(t, shown).filter(|(k, _)| Some(*k) == shown).map_or(Duration::ZERO, |(_, d)| d);
+            match i {
+                0 => now.cpu = critical,
+                2 => now.disk = critical,
+                _ => {}
+            }
+        }
+        self.now = now;
+        now
+    }
+}
 /// `level` for a CPU or disk load that has been at its Critical level for `held`: Critical only
 /// from [`CRITICAL_AFTER`] on, Elevated before.
 pub fn settled(level: Level, held: Duration) -> Level {
@@ -350,23 +470,24 @@ fn upper_first(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
-fn lasted(since: Option<Instant>) -> String {
-    match since.map(|t| t.elapsed()) {
-        Some(d) if d >= Duration::from_secs(60) => format!(" This has lasted {} min.", d.as_secs() / 60),
-        Some(d) if d >= Duration::from_secs(10) => format!(" This has lasted {} s.", d.as_secs()),
+/// " This has lasted 3 min." for a level that has held for `held` (rule 52); nothing under 10 s.
+fn lasted(held: Duration) -> String {
+    match held {
+        d if d >= Duration::from_secs(60) => format!(" This has lasted {} min.", d.as_secs() / 60),
+        d if d >= Duration::from_secs(10) => format!(" This has lasted {} s.", d.as_secs()),
         _ => String::new(),
     }
 }
 
-/// How the machine is doing. `since` is when the current Critical level began, if the caller
-/// tracks it; `lasting` says how long CPU and disk have been at their Critical level, which they
-/// need to be for [`CRITICAL_AFTER`] before the verdict is Critical.
-pub fn health(snap: &Snapshot, rows: &[ProcessRow], since: Option<Instant>, lasting: Lasting) -> Health {
-    health_with(snap, busiest_app(rows), since, lasting)
+/// How the machine is doing. `lasting` says how long each resource has been at its level (rule 52):
+/// CPU and disk need to be Critical for [`CRITICAL_AFTER`] before the verdict is, and a Critical
+/// verdict says how long it has lasted.
+pub fn health(snap: &Snapshot, rows: &[ProcessRow], lasting: Lasting) -> Health {
+    health_with(snap, busiest_app(rows), lasting)
 }
 
 /// [`health`] with the busiest app (name, CPU %) given by the caller, e.g. smoothed over several samples.
-pub fn health_with(snap: &Snapshot, busiest: Option<(String, Total)>, since: Option<Instant>, lasting: Lasting) -> Health {
+pub fn health_with(snap: &Snapshot, busiest: Option<(String, Total)>, lasting: Lasting) -> Health {
     // No memory reading (the placeholder, a failed read) says nothing about the memory (rule 51).
     let mem = snap.memory.used().value();
     // A sample without a CPU share or disk reading says nothing about the CPU or the disk (#243):
@@ -389,12 +510,12 @@ pub fn health_with(snap: &Snapshot, busiest: Option<(String, Total)>, since: Opt
         (Level::Critical, 0) => (
             "Memory is almost full.".into(),
             "almost full",
-            format!("{} of memory is in use, so {} moves data to disk to free some, which makes apps feel slow.{}", snap.memory.used().text(pct0), crate::platform::os_subject(), lasted(since)),
+            format!("{} of memory is in use, so {} moves data to disk to free some, which makes apps feel slow.{}", snap.memory.used().text(pct0), crate::platform::os_subject(), lasted(lasting.at_level[1])),
         ),
         (Level::Elevated, 1) => ("CPU is busy.".into(), "busy", format!("The processor is at {cpu}. {}", busy.unwrap_or_default()).trim().to_string()),
-        (Level::Critical, 1) => ("CPU is under heavy load.".into(), "under heavy load", format!("The processor is at {cpu}. {}{}", busy.unwrap_or_default(), lasted(since)).trim().to_string()),
+        (Level::Critical, 1) => ("CPU is under heavy load.".into(), "under heavy load", format!("The processor is at {cpu}. {}{}", busy.unwrap_or_default(), lasted(lasting.at_level[0])).trim().to_string()),
         (Level::Elevated, _) => ("Disk is busy.".into(), "busy", format!("The disk is active {disk} of the time. {}", busy.unwrap_or_default()).trim().to_string()),
-        (Level::Critical, _) => ("Disk is saturated.".into(), "saturated", format!("The disk is active {disk} of the time, so anything waiting for it feels slow.{}", lasted(since))),
+        (Level::Critical, _) => ("Disk is saturated.".into(), "saturated", format!("The disk is active {disk} of the time, so anything waiting for it feels slow.{}", lasted(lasting.at_level[2]))),
     };
     let bottleneck = match (level, which) {
         (Level::Good, _) => None,
@@ -410,6 +531,9 @@ pub fn health_with(snap: &Snapshot, busiest: Option<(String, Total)>, since: Opt
 }
 
 #[cfg(test)]
+mod props;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -418,7 +542,7 @@ mod tests {
     }
 
     /// CPU and disk have been critical for as long as it takes to count.
-    const LONG: Lasting = Lasting { cpu: CRITICAL_AFTER, disk: CRITICAL_AFTER };
+    const LONG: Lasting = Lasting { cpu: CRITICAL_AFTER, disk: CRITICAL_AFTER, at_level: [Duration::ZERO; 4] };
 
     fn snap(mem: f32, cpu: f32, disk: f32) -> Snapshot {
         // A sample after the first: one taken after start could have every reading.
@@ -523,7 +647,7 @@ mod tests {
         // A partial app is named with "at least" (rule 47), in words rather than the mark.
         let mut busy = row(30, "svchost.exe", 12.0, None);
         busy.private_working_set = Some(1);
-        let partial = health(&snap(40.0, 20.0, 5.0), &[busy, ProcessRow { pid: 31, name: "svchost.exe".into(), ..Default::default() }], None, Lasting::default());
+        let partial = health(&snap(40.0, 20.0, 5.0), &[busy, ProcessRow { pid: 31, name: "svchost.exe".into(), ..Default::default() }], Lasting::default());
         assert!(partial.detail.starts_with("svchost.exe is the busiest app right now (at least 12% CPU)."), "{}", partial.detail);
         // The calm order keeps an app without a reading below the others.
         let mut s = Steady::default();
@@ -533,7 +657,7 @@ mod tests {
 
     #[test]
     fn system_groups_and_wording_follow_the_os() {
-        let full = health(&snap(95.0, 10.0, 10.0), &[], None, LONG);
+        let full = health(&snap(95.0, 10.0, 10.0), &[], LONG);
         let mut daemon = row(5, "daemon", 0.0, None);
         let mut app = row(6, "app", 0.0, None);
         if cfg!(windows) {
@@ -555,41 +679,333 @@ mod tests {
     #[test]
     fn verdict_names_the_worst_resource() {
         let rows = [row(1, "chrome.exe", 18.0, Some("Chrome"))];
-        let good = health(&snap(40.0, 20.0, 5.0), &rows, None, Lasting::default());
+        let good = health(&snap(40.0, 20.0, 5.0), &rows, Lasting::default());
         assert_eq!((good.level, good.headline.as_str(), good.emphasis, good.bottleneck), (Level::Good, "Everything looks good.", "good", None));
         assert!(good.detail.starts_with("Chrome is the busiest app right now (18% CPU)."), "{}", good.detail);
         assert_eq!((good.busiest.as_deref(), good.busiest_cpu), (Some("Chrome"), 18.0));
-        let slow = health(&snap(93.0, 97.0, 10.0), &rows, None, LONG);
+        let slow = health(&snap(93.0, 97.0, 10.0), &rows, LONG);
         assert_eq!((slow.level, slow.headline.as_str(), slow.bottleneck), (Level::Critical, "Memory is almost full.", Some(Bottleneck::Memory)));
-        let cpu = health(&snap(50.0, 97.0, 10.0), &rows, None, LONG);
+        let cpu = health(&snap(50.0, 97.0, 10.0), &rows, LONG);
         assert_eq!((cpu.headline.as_str(), cpu.bottleneck), ("CPU is under heavy load.", Some(Bottleneck::Cpu)));
-        assert_eq!(health(&snap(80.0, 10.0, 10.0), &[], None, LONG).level, Level::Elevated);
-        assert_eq!(health(&snap(10.0, 10.0, 65.0), &[], None, LONG).headline, "Disk is busy.");
-        assert_eq!(health(&snap(10.0, 10.0, 10.0), &[], None, LONG).detail, "No resource is under pressure.");
+        assert_eq!(health(&snap(80.0, 10.0, 10.0), &[], LONG).level, Level::Elevated);
+        assert_eq!(health(&snap(10.0, 10.0, 65.0), &[], LONG).headline, "Disk is busy.");
+        assert_eq!(health(&snap(10.0, 10.0, 10.0), &[], LONG).detail, "No resource is under pressure.");
     }
 
     #[test]
     fn a_short_spike_is_not_critical() {
         let spike = snap(40.0, 99.0, 95.0);
-        let fresh = health(&spike, &[], None, Lasting::default());
+        let fresh = health(&spike, &[], Lasting::default());
         assert_eq!((fresh.level, fresh.headline.as_str(), fresh.bottleneck), (Level::Elevated, "CPU is busy.", Some(Bottleneck::Cpu)));
-        let old = health(&spike, &[], None, Lasting { cpu: CRITICAL_AFTER, disk: Duration::ZERO });
+        let old = health(&spike, &[], Lasting { cpu: CRITICAL_AFTER, ..Lasting::default() });
         assert_eq!((old.level, old.headline.as_str()), (Level::Critical, "CPU is under heavy load."));
-        let disk = health(&snap(40.0, 10.0, 95.0), &[], None, Lasting { cpu: Duration::ZERO, disk: CRITICAL_AFTER });
+        let disk = health(&snap(40.0, 10.0, 95.0), &[], Lasting { disk: CRITICAL_AFTER, ..Lasting::default() });
         assert_eq!((disk.level, disk.headline.as_str()), (Level::Critical, "Disk is saturated."));
         // Memory does not wait.
-        assert_eq!(health(&snap(95.0, 10.0, 10.0), &[], None, Lasting::default()).level, Level::Critical);
+        assert_eq!(health(&snap(95.0, 10.0, 10.0), &[], Lasting::default()).level, Level::Critical);
+    }
+    /// The pressure after feeding CPU readings (percent, `None` without one) at `(second, reading)`.
+    fn feed(p: &mut Pressure, samples: &[(u64, Option<f32>)]) -> Lasting {
+        let mut last = Lasting::default();
+        for &(t, cpu) in samples {
+            last = p.sample(t as f64, [cpu, Some(10.0), Some(10.0), None]);
+        }
+        last
     }
 
     #[test]
     fn the_tracker_counts_an_unbroken_critical_stretch() {
-        let t0 = Instant::now();
         let secs = Duration::from_secs;
-        let mut t = Tracker::default();
-        assert_eq!(t.update(&snap(10.0, 99.0, 10.0), t0).cpu, Duration::ZERO);
-        assert_eq!(t.update(&snap(10.0, 99.0, 10.0), t0 + secs(31)).cpu, secs(31));
-        assert_eq!(t.update(&snap(10.0, 50.0, 10.0), t0 + secs(32)), Lasting::default());
-        assert_eq!(t.update(&snap(10.0, 99.0, 10.0), t0 + secs(33)).cpu, Duration::ZERO, "a break restarts the count");
+        let mut p = Pressure::default();
+        assert_eq!(feed(&mut p, &[(0, Some(99.0))]).cpu, Duration::ZERO);
+        assert_eq!(feed(&mut p, &[(10, Some(99.0)), (20, Some(99.0)), (31, Some(99.0))]).cpu, secs(31));
+        assert_eq!(feed(&mut p, &[(32, Some(50.0))]).cpu, Duration::ZERO);
+        assert_eq!(feed(&mut p, &[(33, Some(99.0))]).cpu, Duration::ZERO, "a break restarts the count");
+    }
+
+    /// The pure stretch: one key, steps of `(seconds, key)`, the length after the last.
+    fn stretch(steps: &[(f64, Option<u8>)]) -> Option<(u8, Duration)> {
+        let mut s = Stretch::default();
+        steps.iter().map(|&(t, k)| s.step(t, k)).last().flatten()
+    }
+
+    /// A clock that goes back has nothing in common with the stretch before: it starts again at
+    /// the sample that went back (M3 of the review: without that, 0..10 then 5, 8 would be 8 s).
+    #[test]
+    fn a_sample_earlier_than_the_stretch_starts_a_new_one() {
+        let busy = Some(1);
+        assert_eq!(stretch(&[(0.0, busy), (10.0, busy)]), Some((1, SECS(10))));
+        assert_eq!(stretch(&[(0.0, busy), (10.0, busy), (5.0, busy)]), Some((1, Duration::ZERO)));
+        assert_eq!(stretch(&[(0.0, busy), (10.0, busy), (5.0, busy), (8.0, busy)]), Some((1, SECS(3))));
+        // Even a sample without a reading that goes back ends it.
+        assert_eq!(stretch(&[(0.0, busy), (10.0, busy), (5.0, None)]), None);
+        // The same time again is not back: it continues, and adds nothing.
+        assert_eq!(stretch(&[(0.0, busy), (10.0, busy), (10.0, busy)]), Some((1, SECS(10))));
+    }
+
+    /// Rule 52's limit is the alerts' MAX_GAP, compared with the time since the stretch's newest
+    /// sample with a reading: exactly MAX_GAP is one stretch, a millisecond more is not.
+    #[test]
+    fn a_stretch_ends_only_after_more_than_max_gap() {
+        let busy = Some(1);
+        let limit = MAX_GAP.as_secs_f64();
+        assert_eq!(limit, 30.0, "one number, the alerts'");
+        assert_eq!(stretch(&[(0.0, busy), (limit, busy)]), Some((1, MAX_GAP)), "exactly the limit: one stretch");
+        assert_eq!(stretch(&[(0.0, busy), (limit + 0.001, busy)]), Some((1, Duration::ZERO)), "just over: a new one");
+        // Measured from the newest reading, not from a sample without one in between.
+        assert_eq!(stretch(&[(0.0, busy), (20.0, None), (limit + 1.0, busy)]), Some((1, Duration::ZERO)));
+        // A sample without a reading that comes too late ends it too.
+        assert_eq!(stretch(&[(0.0, busy), (limit + 1.0, None)]), None);
+    }
+
+    /// A history of CPU readings, one `(seconds since the start, interval, CPU %)` at a time, read
+    /// by a [`Pressure`] after each sample: the CPU's `Lasting` as the page would show it.
+    struct Run {
+        hist: History,
+        pressure: Pressure,
+    }
+
+    impl Run {
+        fn new() -> Self {
+            Self::with_capacity(4096)
+        }
+
+        fn with_capacity(cap: usize) -> Self {
+            Self { hist: History::new(cap), pressure: Pressure::default() }
+        }
+
+        /// Pushes a sample without reading the history.
+        fn push(&mut self, t: f64, interval: Option<Duration>, cpu: Option<f32>) {
+            let mut s = Snapshot { seq: 5, ..Default::default() };
+            s.cpu.total_pct = cpu;
+            self.hist.push_at(&s, t, interval);
+        }
+
+        fn sample_at(&mut self, t: f64, interval: Option<Duration>, cpu: Option<f32>) -> Lasting {
+            self.push(t, interval, cpu);
+            self.pressure.update(&self.hist)
+        }
+
+        fn sample(&mut self, t: u64, interval: Option<u64>, cpu: Option<f32>) -> Lasting {
+            self.sample_at(t as f64, interval.map(Duration::from_secs), cpu)
+        }
+
+        /// 1 s samples at CPU `cpu` from `from` to `to` (seconds), the last one's state.
+        fn at_1s(&mut self, from: u64, to: u64, cpu: Option<f32>) -> Lasting {
+            (from..=to).map(|t| self.sample(t, Some(1), cpu)).last().unwrap()
+        }
+    }
+
+    const SECS: fn(u64) -> Duration = Duration::from_secs;
+    const BUSY: Option<f32> = Some(99.0);
+
+    /// Rule 52 (#253): the count of a busy stretch stops at a sleep. Three minutes busy, eight
+    /// hours asleep (the sample clock counts them), busy again: the stretch begins after the
+    /// sleep, at the first sample there, and says so in words ("busy for 481 min" never).
+    #[test]
+    fn a_busy_stretch_does_not_reach_across_a_sleep() {
+        let mut r = Run::new();
+        let before = r.at_1s(0, 210, BUSY);
+        assert_eq!(before.at_level[0], SECS(180), "critical for three minutes after the 30 s that make it critical");
+        assert!(health(&snap(10.0, 99.0, 10.0), &[], before).detail.contains("This has lasted 3 min."));
+        let woke = 210 + 8 * 3600;
+        let first_after = r.sample(woke, Some(1), BUSY);
+        assert_eq!(first_after, Lasting::default(), "the first sample after the sleep starts a stretch of length 0");
+        let later = r.at_1s(woke + 1, woke + 100, BUSY);
+        assert_eq!(later.at_level[0], SECS(70), "counted from the sleep: 100 s busy, the first 30 of them not yet critical");
+        let text = health(&snap(10.0, 99.0, 10.0), &[], later).detail;
+        assert!(text.contains("This has lasted 1 min.") && !text.contains("481"), "{text}");
+    }
+
+    /// A busy machine delays its samples. One late sample under load is no break of the stretch
+    /// (review finding A): at the fast rate (250 ms) a step of 0.85 s, at 1 s a step of 2.3 s,
+    /// both more than the graphs' gap rule allows, after 60 s at 99 %.
+    #[test]
+    fn one_late_sample_under_load_keeps_the_stretch() {
+        let ms = |n: u64| Duration::from_millis(n);
+        for (step, late) in [(ms(250), 0.85), (ms(1000), 2.3)] {
+            assert!(crate::metrics::is_gap(late, Some(step), Some(step)), "the graphs break the line here");
+            let mut r = Run::new();
+            let dt = step.as_secs_f64();
+            let mut t = 0.0;
+            for i in 0..=(60.0 / dt) as u64 {
+                t = i as f64 * dt;
+                r.sample_at(t, Some(step), BUSY);
+            }
+            let late_one = r.sample_at(t + late, Some(step), BUSY);
+            let held = t + late;
+            assert!((late_one.cpu.as_secs_f64() - held).abs() < 1e-6, "{step:?}: {:?} after {held} s", late_one.cpu);
+            assert!((late_one.at_level[0].as_secs_f64() - (held - 30.0)).abs() < 1e-6, "{step:?}: still critical, {:?}", late_one.at_level[0]);
+            let next = r.sample_at(t + late + dt, Some(step), BUSY);
+            assert!(next.cpu > late_one.cpu, "and it goes on");
+        }
+    }
+
+    /// 31 s without a sample ends the stretch, 30 s does not, and neither does a sleep of 8 h
+    /// fail to (the same rule, through the history).
+    #[test]
+    fn a_pause_longer_than_max_gap_ends_the_stretch() {
+        for (pause, ends) in [(30, false), (31, true), (8 * 3600, true)] {
+            let mut r = Run::new();
+            r.at_1s(0, 60, BUSY);
+            let after = r.sample(60 + pause, Some(1), BUSY);
+            if ends {
+                assert_eq!(after, Lasting::default(), "{pause} s missing: a new stretch");
+            } else {
+                assert_eq!((after.cpu, after.at_level[0]), (SECS(60 + pause), SECS(60 + pause - 30)), "{pause} s: one stretch");
+            }
+        }
+    }
+
+    /// One sample without a reading in between is no evidence either way: one stretch. Up to
+    /// MAX_MISSING in a row are the same; one more ends it, as the alerts' hold timers end.
+    #[test]
+    fn missing_readings_neither_extend_nor_end_a_stretch_until_there_are_too_many() {
+        for missing in 0..=MAX_MISSING as u64 + 2 {
+            let mut r = Run::new();
+            r.at_1s(0, 59, BUSY);
+            for i in 0..missing {
+                let held = r.sample(60 + i, Some(1), None);
+                assert_eq!(held.at_level[0], Duration::ZERO, "no reading now: nothing to say about the level");
+            }
+            let after = r.sample(60 + missing, Some(1), BUSY);
+            if missing <= MAX_MISSING as u64 {
+                assert_eq!(after.at_level[0], SECS(60 + missing - 30), "{missing} missing: one stretch, counted from 30 s in (critical)");
+            } else {
+                assert_eq!(after.at_level[0], Duration::ZERO, "{missing} missing in a row: a new stretch");
+            }
+        }
+    }
+
+    /// A missing reading is no "calm" evidence: it does not start a calm stretch either, and a
+    /// calm sample after it ends the busy one at once.
+    #[test]
+    fn a_calm_reading_ends_the_stretch_and_a_missing_one_does_not() {
+        let mut r = Run::new();
+        r.at_1s(0, 40, BUSY);
+        r.sample(41, Some(1), None);
+        assert_eq!(r.sample(42, Some(1), Some(10.0)).at_level[0], Duration::ZERO);
+        assert_eq!(r.sample(43, Some(1), BUSY).cpu, Duration::ZERO, "busy again: a new stretch");
+    }
+
+    /// Paused updates: no sample arrives, so nothing moves (not the frame clock either). A pause
+    /// of up to MAX_GAP and then a refresh continues the stretch; a longer one ends it.
+    #[test]
+    fn a_pause_ends_a_stretch_only_when_it_is_long() {
+        let mut r = Run::new();
+        let held = r.at_1s(0, 100, BUSY);
+        assert_eq!(r.pressure.update(&r.hist), held, "frames without a sample change nothing");
+        // Paused at 100 (a refresh has no interval), a refresh 20 s later: the same stretch.
+        assert_eq!(r.sample(120, None, BUSY).cpu, SECS(120), "a short pause continues it");
+        // Resumed a minute later: a new one.
+        assert_eq!(r.sample(180, None, BUSY).at_level[0], Duration::ZERO, "a refresh after a long pause starts a stretch");
+        assert_eq!(r.sample(181, Some(1), BUSY).at_level[0], SECS(1), "and sampling again continues it");
+    }
+
+    /// A changed refresh interval is no gap: 1 s to 5 s (and back), and a slow low-power cadence,
+    /// run through one stretch.
+    #[test]
+    fn a_changed_interval_is_no_gap() {
+        let mut r = Run::new();
+        r.at_1s(0, 40, BUSY);
+        let at5 = (1..=12).map(|i| r.sample(40 + 5 * i, Some(5), BUSY)).last().unwrap();
+        assert_eq!(at5.at_level[0], SECS(100 - 30), "still one stretch after the change to 5 s: 100 s since 0, critical after 30");
+        let back = r.at_1s(101, 105, BUSY);
+        assert_eq!(back.at_level[0], SECS(105 - 30));
+        // Low power: 2 s samples after 1 s ones.
+        let mut r = Run::new();
+        r.at_1s(0, 40, BUSY);
+        let slow = (1..=30).map(|i| r.sample(40 + 2 * i, Some(2), BUSY)).last().unwrap();
+        assert_eq!(slow.at_level[0], SECS(100 - 30));
+    }
+
+    /// Whatever the page does between samples, the state is the samples': several frames per
+    /// sample and a page that skipped some samples (hidden) end in the same place.
+    #[test]
+    fn frames_between_samples_change_nothing() {
+        let mut r = Run::new();
+        let a = r.at_1s(0, 60, BUSY);
+        assert_eq!(r.pressure.update(&r.hist), a);
+        let mut hidden = Pressure::default();
+        assert_eq!(hidden.update(&r.hist), a, "read once at the end");
+    }
+
+    /// Samples that left the history before the page read them are not guessed at (review
+    /// finding D, M8): the stretch starts again at the oldest sample still there, so it is never
+    /// longer than what was seen. A history of 8 samples, read each second from 0 to 10 s while
+    /// busy, then not until 30 s (the window was not drawn): 7 s (the 8 samples there), not 30 s,
+    /// although no sample is more than MAX_GAP from the one before.
+    #[test]
+    fn samples_the_page_never_saw_end_the_stretch() {
+        let mut r = Run::with_capacity(8);
+        r.at_1s(0, 10, BUSY);
+        for t in 11..=30 {
+            r.push(t as f64, Some(Duration::from_secs(1)), BUSY);
+        }
+        let read = r.pressure.update(&r.hist);
+        assert_eq!((read.cpu, read.at_level[0]), (SECS(7), SECS(7)), "critical for 7 s seen, shown Elevated (under 30 s)");
+        // Read in time, the same history gives the whole stretch.
+        let mut every = Run::with_capacity(8);
+        let whole = every.at_1s(0, 40, BUSY);
+        assert_eq!((whole.cpu, whole.at_level[0]), (SECS(40), SECS(10)));
+    }
+
+    /// A history with fewer samples pushed than the pressure has seen is a new one (M10): the
+    /// pressure starts from scratch, as a fresh one reading it would.
+    #[test]
+    fn a_new_history_starts_from_scratch() {
+        let mut r = Run::new();
+        r.at_1s(0, 60, BUSY);
+        let mut new = Run::new();
+        new.push(1000.0, Some(Duration::from_secs(1)), BUSY);
+        new.push(1001.0, Some(Duration::from_secs(1)), BUSY);
+        let got = r.pressure.update(&new.hist);
+        assert_eq!(got, Pressure::default().update(&new.hist));
+        assert_eq!(got.cpu, SECS(1));
+    }
+
+    /// Lasting's contract: `cpu` and `disk` are the time at the Critical level and zero when not
+    /// critical (M13), and the disk waits CRITICAL_AFTER before it is shown Critical, as the CPU
+    /// does (M12): after 40 s at 99 % it has been shown Critical for 10 s, not 40.
+    #[test]
+    fn cpu_and_disk_wait_and_count_only_critical() {
+        let mut p = Pressure::default();
+        let mut last = Lasting::default();
+        for t in 0..=60 {
+            last = p.sample(t as f64, [Some(85.0), Some(10.0), Some(85.0), None]);
+        }
+        assert_eq!((last.cpu, last.disk), (Duration::ZERO, Duration::ZERO), "Elevated: not critical");
+        assert_eq!((last.at_level[0], last.at_level[2]), (SECS(60), SECS(60)), "but Elevated for a minute");
+        let mut p = Pressure::default();
+        for t in 0..=40 {
+            last = p.sample(t as f64, [Some(99.0), Some(10.0), Some(99.0), None]);
+        }
+        assert_eq!((last.cpu, last.disk), (SECS(40), SECS(40)));
+        assert_eq!((last.at_level[0], last.at_level[2]), (SECS(10), SECS(10)), "shown Critical from 30 s on, both");
+        // Memory and the GPU do not wait.
+        for t in 41..=50 {
+            last = p.sample(t as f64, [Some(10.0), Some(95.0), Some(10.0), Some(99.0)]);
+        }
+        assert_eq!((last.at_level[1], last.at_level[3]), (SECS(9), SECS(9)));
+    }
+
+    /// The memory and the disk headline say how long their own resource has lasted, not the
+    /// CPU's (M17, M18).
+    #[test]
+    fn each_headline_tells_its_own_resources_time() {
+        let lasting = Lasting { cpu: SECS(300), disk: SECS(300), at_level: [SECS(240), SECS(120), SECS(45), SECS(600)] };
+        assert!(health(&snap(95.0, 10.0, 10.0), &[], lasting).detail.ends_with("This has lasted 2 min."));
+        assert!(health(&snap(10.0, 10.0, 95.0), &[], lasting).detail.ends_with("This has lasted 45 s."));
+        assert!(health(&snap(10.0, 99.0, 10.0), &[], lasting).detail.ends_with("This has lasted 4 min."));
+    }
+
+    /// The time is said from 10 s on, in minutes from 60 s on (M19).
+    #[test]
+    fn lasted_starts_at_ten_seconds() {
+        assert_eq!(lasted(Duration::from_millis(9_999)), "");
+        assert_eq!(lasted(SECS(10)), " This has lasted 10 s.");
+        assert_eq!(lasted(Duration::from_millis(59_999)), " This has lasted 59 s.");
+        assert_eq!(lasted(SECS(60)), " This has lasted 1 min.");
     }
 
     /// Rule 41: without a CPU or disk reading the verdict does not say everything looks good; it
@@ -600,40 +1016,38 @@ mod tests {
         let rows = [row(1, "chrome.exe", 18.0, Some("Chrome"))];
         let mut s = snap(40.0, 20.0, 5.0);
         s.disk.active_pct = None;
-        let h = health(&s, &rows, None, LONG);
+        let h = health(&s, &rows, LONG);
         assert_eq!((h.level, h.headline.as_str(), h.emphasis, h.bottleneck), (Level::Good, "Memory and CPU look good.", "good", None));
         assert_eq!(h.detail, "Chrome is the busiest app right now (18% CPU). The disk has no reading.");
         s.cpu.total_pct = None;
-        let h = health(&s, &[], None, LONG);
+        let h = health(&s, &[], LONG);
         assert_eq!((h.headline.as_str(), h.detail.as_str()), ("Memory looks good.", "The CPU and the disk have no reading."));
         let mut s = snap(40.0, 20.0, 5.0);
         s.cpu.total_pct = None;
-        assert_eq!(health(&s, &[], None, LONG).headline, "Memory and disk look good.");
+        assert_eq!(health(&s, &[], LONG).headline, "Memory and disk look good.");
         // Memory still decides when it is under pressure.
         s.memory.used_pct = Some(95.0);
         s.disk.active_pct = None;
-        assert_eq!(health(&s, &[], None, LONG).headline, "Memory is almost full.");
+        assert_eq!(health(&s, &[], LONG).headline, "Memory is almost full.");
         // No memory reading (a failed read, rule 51): nothing is said of the memory either.
         let mut s = snap(40.0, 20.0, 5.0);
         s.memory.used_pct = None;
-        let h = health(&s, &[], None, LONG);
+        let h = health(&s, &[], LONG);
         assert_eq!((h.level, h.headline.as_str(), h.detail.as_str()), (Level::Good, "CPU and disk look good.", "The memory has no reading."));
         s.disk.active_pct = None;
-        assert_eq!(health(&s, &[], None, LONG).detail, "The memory and the disk have no reading.");
+        assert_eq!(health(&s, &[], LONG).detail, "The memory and the disk have no reading.");
         s.cpu.total_pct = None;
-        let h = health(&s, &[], None, LONG);
+        let h = health(&s, &[], LONG);
         assert_eq!((h.headline.as_str(), h.detail.as_str()), ("Nothing could be read.", "The memory, the CPU and the disk have no reading."));
         // The placeholder: nothing read yet.
-        let h = health(&crate::metrics::Snapshot::default(), &[], None, LONG);
+        let h = health(&crate::metrics::Snapshot::default(), &[], LONG);
         assert_eq!((h.headline.as_str(), h.detail.as_str()), ("Taking the first readings.", "The memory, the CPU and the disk are measured from the next sample on."));
         // A missing disk reading inside a critical stretch neither ends nor restarts it.
-        let t0 = Instant::now();
-        let mut t = Tracker::default();
-        t.update(&snap(10.0, 10.0, 99.0), t0);
-        let mut gap = snap(10.0, 10.0, 0.0);
-        gap.disk.active_pct = None;
-        assert_eq!(t.update(&gap, t0 + Duration::from_secs(20)).disk, Duration::from_secs(20));
-        assert_eq!(t.update(&snap(10.0, 10.0, 99.0), t0 + Duration::from_secs(40)).disk, Duration::from_secs(40));
+        let mut p = Pressure::default();
+        let disk = |p: &mut Pressure, t: u64, v: Option<f32>| p.sample(t as f64, [Some(10.0), Some(10.0), v, None]).disk;
+        disk(&mut p, 0, Some(99.0));
+        assert_eq!(disk(&mut p, 10, None), Duration::from_secs(0), "the length stays where the last reading left it");
+        assert_eq!(disk(&mut p, 20, Some(99.0)), Duration::from_secs(20));
     }
 
     /// At every start the placeholder and the first sample have no CPU share and (on Linux and
@@ -646,28 +1060,28 @@ mod tests {
         (s.cpu.total_pct, s.disk.active_pct) = (None, None);
         for seq in [0, 1] {
             s.seq = seq;
-            let h = health(&s, &[], None, LONG);
+            let h = health(&s, &[], LONG);
             assert_eq!((h.level, h.headline.as_str(), h.detail.as_str()), (Level::Good, "Taking the first readings.", "The CPU and the disk are measured from the next sample on."), "seq {seq}");
             assert!(!h.headline.contains("good"), "{}", h.headline);
             assert!(h.headline.contains(h.emphasis));
         }
         // Windows' first sample has a disk reading from PDH, not yet a CPU share.
         s.disk.active_pct = Some(5.0);
-        assert_eq!(health(&s, &[], None, LONG).detail, "The CPU is measured from the next sample on.");
+        assert_eq!(health(&s, &[], LONG).detail, "The CPU is measured from the next sample on.");
         // A first sample with every reading, or memory under pressure, gives the verdict at once.
         s.cpu.total_pct = Some(20.0);
-        assert_eq!(health(&s, &[], None, LONG).headline, "Everything looks good.");
+        assert_eq!(health(&s, &[], LONG).headline, "Everything looks good.");
         (s.cpu.total_pct, s.memory.used_pct) = (None, Some(95.0));
-        assert_eq!(health(&s, &[], None, LONG).headline, "Memory is almost full.");
+        assert_eq!(health(&s, &[], LONG).headline, "Memory is almost full.");
         // From the second sample on a missing reading cannot be measured: rule 41's wording.
         (s.seq, s.memory.used_pct) = (2, Some(40.0));
-        assert_eq!(health(&s, &[], None, LONG).headline, "Memory and disk look good.");
+        assert_eq!(health(&s, &[], LONG).headline, "Memory and disk look good.");
     }
 
     #[test]
     fn the_emphasis_is_part_of_the_headline() {
         for s in [snap(10.0, 10.0, 10.0), snap(80.0, 10.0, 10.0), snap(95.0, 10.0, 10.0), snap(10.0, 85.0, 10.0), snap(10.0, 99.0, 10.0), snap(10.0, 10.0, 65.0), snap(10.0, 10.0, 95.0)] {
-            let h = health(&s, &[], None, LONG);
+            let h = health(&s, &[], LONG);
             assert!(h.headline.contains(h.emphasis), "{} / {}", h.headline, h.emphasis);
         }
     }

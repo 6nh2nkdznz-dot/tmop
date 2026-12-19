@@ -655,7 +655,7 @@ impl App {
         let current_palette = self.palette_id();
         let base_accent = self.palettes.get(&current_palette).map(|p| p.palette.accent).unwrap_or(pal.accent);
         let font_missing = self.display_font.missing;
-        let missing_chinese = self.display_font.chinese_requested && !self.display_font.chinese_active;
+        let locale = self.display_font.nav;
         let docker_found = self.docker.found();
         let has_battery = self.battery_known();
         let font_families: Option<Vec<String>> = self.font_list.get(ui.ctx()).map(<[String]>::to_vec);
@@ -679,10 +679,15 @@ impl App {
                             changed |= palette_controls(ui, &pal, s, pals, pui, &current_palette);
                             changed |= accent_row(ui, &pal, &mut s.appearance, base_accent);
                             changed |= display_font_row(ui, &pal, &mut s.appearance, font_families.as_deref(), font_missing);
-                            changed |= toggle_row(ui, &pal, &mut s.appearance.chinese_navigation, "Simplified Chinese navigation");
-                            if missing_chinese && s.appearance.chinese_navigation {
-                                ui.label("Install a Simplified Chinese font such as Noto Sans CJK SC to use this option.");
-                            }
+                            let language = &mut s.appearance.language;
+                            row_hint(ui, &pal, locale.words().language, locale.hint(language), |ui| {
+                                let labels = ["English", locale.words().chinese];
+                                if let Some(i) = widgets::segmented(ui, &labels, usize::from(language == "zh-CN"), &pal, false) {
+                                    *language = ["en", "zh-CN"][i].into();
+                                    changed = true;
+                                }
+                            });
+                            changed |= toggle_row(ui, &pal, &mut s.appearance.flat_icons, "Front-facing sidebar and summary icons");
                             row(ui, &pal, "Temperature", |ui| {
                                 if let Some(i) = widgets::segmented(ui, &["\u{b0}C", "\u{b0}F"], s.fahrenheit() as usize, &pal, false) {
                                     s.general.temperature_unit = if i == 0 { "celsius" } else { "fahrenheit" }.into();

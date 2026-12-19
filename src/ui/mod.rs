@@ -5,6 +5,7 @@ pub mod affinity_dialog;
 pub mod apps_page;
 pub mod bench_page;
 pub mod chrome;
+mod navigation;
 pub mod connections_page;
 pub mod csv;
 pub mod disk_cleanup;
@@ -16,6 +17,7 @@ pub mod gpu_activity;
 pub mod graph_map;
 pub mod drivers_page;
 pub mod elide;
+mod flat_icons;
 pub mod hardware;
 pub mod health;
 pub mod icons;
@@ -209,27 +211,6 @@ impl Page {
             Page::DiskSpace => Icon::Disk,
             Page::Benchmarks => Icon::Gauge,
             Page::Settings => Icon::Gear,
-        }
-    }
-    fn chinese_label(self) -> &'static str {
-        match self {
-            Page::Summary => "概览",
-            Page::Performance => "性能",
-            Page::Processes => "进程",
-            Page::Docker => "Docker",
-            Page::SystemInfo => "系统",
-            Page::AppHistory => "历史",
-            Page::StartupApps => "启动项",
-            Page::Users => "用户",
-            Page::Services => "服务",
-            Page::PowerFreq => "功耗",
-            Page::FlightRecorder => "记录",
-            Page::Connections => "连接",
-            Page::InstalledApps => "应用",
-            Page::Drivers => "驱动",
-            Page::DiskSpace => "磁盘",
-            Page::Benchmarks => "测试",
-            Page::Settings => "设置",
         }
     }
     /// Short name under the rail icon.
@@ -453,7 +434,7 @@ pub struct FrameData<'a> {
     pub time: f64,
     /// `showSelfInReports`: list TMOP itself in process lists.
     pub show_self: bool,
-    /// How long CPU and disk have been critical (see [`health::health`]).
+    /// How long each resource has been at its level, by sample stamps (rule 52, see [`health::health`]).
     pub lasting: health::Lasting,
     /// Show each GPU on its own: asked for, and there are at least two.
     pub gpus_separated: bool,
@@ -647,7 +628,7 @@ pub struct App {
     /// State of the Summary and Performance pages.
     pub summary: summary::SummaryState,
     /// Follows how long CPU and disk load stay critical.
-    pressure: health::Tracker,
+    pressure: health::Pressure,
     pub perf: performance::PerfState,
     status_seen: (String, Instant),
     ip: (Option<String>, Option<Instant>),
@@ -672,7 +653,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, status: String, launch: Launch) -> Self {
         let popout_only = launch.popout_only;
         let settings_maximized = settings.window.maximized;
-        let display_font = install_display_font(&cc.egui_ctx, &settings.appearance.display_font, settings.appearance.chinese_navigation);
+        let display_font = install_display_font(&cc.egui_ctx, &settings.appearance.display_font, &settings.appearance.language);
         let ctx = cc.egui_ctx.clone();
         csv::set_owner(&ctx, main_hwnd(cc));
         let alert_cfg = std::sync::Arc::new(std::sync::Mutex::new(crate::alerts::Config::from_settings(&settings.alerts, settings.fahrenheit())));
@@ -727,7 +708,7 @@ impl App {
             docker,
             perf_docker: performance::DockerPerfCache::default(),
             summary: summary::SummaryState::default(),
-            pressure: health::Tracker::default(),
+            pressure: health::Pressure::default(),
             perf: performance::PerfState::default(),
             settings,
             settings_dirty: false,
@@ -1115,33 +1096,23 @@ impl App {
     }
 }
 
-/// Installs the egui fonts with display font `name` (`appearance.displayFont`): Michroma, or an
-/// installed family read here. Returns `name` and whether it fell back to Michroma.
 struct InstalledFont {
     name: String,
     missing: bool,
-    chinese_requested: bool,
-    chinese_active: bool,
+    requested: String,
+    nav: navigation::Language,
 }
 
-fn install_display_font(ctx: &egui::Context, name: &str, chinese: bool) -> InstalledFont {
+/// Install the display font and optional navigation fallback at startup or when the settings change.
+fn install_display_font(ctx: &egui::Context, name: &str, language: &str) -> InstalledFont {
     let (file, missing) = crate::fonts::resolve(name, crate::fonts::load);
-    // Keep English if no suitable system font is available.
-    if chinese {
-        let names = ["Microsoft YaHei", "微软雅黑", "PingFang SC", "Noto Sans CJK SC", "WenQuanYi Micro Hei"];
-        if let Some(font) = names.into_iter().filter_map(crate::fonts::load).find(|f| f.parses()) {
-            let mut defs = theme::font_definitions(file);
-            let data = egui::FontData { index: font.index, ..egui::FontData::from_owned(font.bytes) };
-            defs.font_data.insert("zh-CN".into(), data.into());
-            for family in defs.families.values_mut() {
-                family.push("zh-CN".into());
-            }
-            ctx.set_fonts(defs);
-            return InstalledFont { name: name.into(), missing, chinese_requested: true, chinese_active: true };
-        }
+    let (nav, fallback) = navigation::resolve(language, crate::fonts::load, crate::fonts::installed);
+    if fallback.is_some() {
+        ctx.set_fonts(theme::font_definitions(file, fallback));
+    } else {
+        theme::install_fonts(ctx, file);
     }
-    theme::install_fonts(ctx, file);
-    InstalledFont { name: name.into(), missing, chinese_requested: chinese, chinese_active: false }
+    InstalledFont { name: name.into(), missing, requested: language.into(), nav }
 }
 
 /// Whether `key` went down with Ctrl (Cmd on macOS) held. The key event's own modifiers decide:
@@ -1525,8 +1496,8 @@ impl App {
             pal.apply(ctx);
             self.applied_pal = Some(pal);
         }
-        if self.settings.appearance.display_font != self.display_font.name || self.settings.appearance.chinese_navigation != self.display_font.chinese_requested {
-            self.display_font = install_display_font(ctx, &self.settings.appearance.display_font, self.settings.appearance.chinese_navigation);
+        if self.settings.appearance.display_font != self.display_font.name || self.settings.appearance.language != self.display_font.requested {
+            self.display_font = install_display_font(ctx, &self.settings.appearance.display_font, &self.settings.appearance.language);
         }
         // The tables read their column orders from the context (see `table::sync_orders`).
         table::sync_orders(ctx, &mut self.settings.window.table_column_order);
@@ -1575,7 +1546,7 @@ impl App {
             self.applied_top = Some(self.settings.window.always_on_top);
         }
         let smooth = self.smooth.clone();
-        let lasting = self.pressure.update(&snap, now);
+        let lasting = self.pressure.update(&hist);
         let gpus_separated = self.settings.window.gpus_separated && snap.gpu.adapters.len() >= 2;
         let disks_separated = self.settings.window.disks_separated && snap.disk.drives.len() >= 2;
         // Only where it is shown: elsewhere a hybrid laptop's discrete GPU stays free to power down.

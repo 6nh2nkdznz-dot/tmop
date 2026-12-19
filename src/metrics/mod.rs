@@ -1296,14 +1296,53 @@ impl Wake {
     }
 }
 
-/// How long the sampler sleeps before its next look: until the next sample is due, or (paused,
-/// `interval_ms` 0) until woken. `since_last` is the time since the last sample.
-fn sampler_wait(interval_ms: u64, since_last: Duration) -> Duration {
+/// The span the second sample at start-up is taken after the first, at most: the Fast mode's
+/// interval, the shortest the rates (CPU share from tick counters, network and disk from byte
+/// counters) are measured over anyway. Its stamps (0 and 0.25 s) are no gap at any interval.
+const SECOND_SAMPLE_AFTER: Duration = Duration::from_millis(250);
+
+/// What the sampler does next ([`next_sample`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// Take a sample now.
+    Now,
+    /// Sleep this long (or until woken), then look again.
+    In(Duration),
+    /// Paused: sleep until woken (a refresh, a new interval, the end).
+    WhenWoken,
+}
+
+/// When the next sample is due (#253). `interval_ms`: the interval in force (0: paused);
+/// `taken`: samples taken so far; `since_last`: the time since the last one (`None` before the
+/// first); `refresh`: a refresh was asked for (the caller takes the request, so it is not left
+/// over for the next look).
+///
+/// The first sample is taken at once, the second [`SECOND_SAMPLE_AFTER`] after it (or one
+/// interval, when that is shorter): the CPU, disk and network rates need two samples, and this
+/// shows them about a quarter of a second after start instead of a whole interval (5 s when
+/// started hidden), over a span long enough to measure. Then one per interval.
+fn next_sample(interval_ms: u64, taken: u64, since_last: Option<Duration>, refresh: bool) -> Next {
+    let Some(since_last) = since_last.filter(|_| taken > 0 && !refresh) else {
+        return Next::Now;
+    };
     if interval_ms == 0 {
-        Duration::from_secs(3600)
-    } else {
-        Duration::from_millis(interval_ms).saturating_sub(since_last)
+        return Next::WhenWoken;
     }
+    let interval = Duration::from_millis(interval_ms);
+    let step = if taken == 1 { interval.min(SECOND_SAMPLE_AFTER) } else { interval };
+    match step.checked_sub(since_last) {
+        Some(wait) if !wait.is_zero() => Next::In(wait),
+        _ => Next::Now,
+    }
+}
+
+/// [`next_sample`] with the refresh request taken from `refresh` in the same step, whether or
+/// not the interval already makes a sample due. Testing "due" first and taking the request only
+/// when not (a `||`) left the start-up request pending, and a second sample came about 12 ms
+/// after the first, a rate over a span too short to measure (#253).
+fn take_next(refresh: &AtomicBool, interval_ms: u64, taken: u64, since_last: Option<Duration>) -> Next {
+    let refresh = refresh.swap(false, Ordering::Relaxed);
+    next_sample(interval_ms, taken, since_last, refresh)
 }
 
 /// A sample's time on the history's clock: seconds since the sampler started at `epoch`, both
@@ -1371,16 +1410,22 @@ impl Sampler {
                     let epoch = source.now();
                     // The rates' clock, for `Snapshot::rate_secs`.
                     let rate_epoch = Instant::now();
-                    let since_last = |last: Option<Instant>| last.map_or(Duration::MAX, |t| t.elapsed());
+                    // Samples taken so far: the second one comes sooner (`next_sample`).
+                    let mut count = 0u64;
                     while !stop.load(Ordering::Relaxed) {
                         let ms = interval_ms.load(Ordering::Relaxed);
-                        let due = (ms > 0 && since_last(last) >= Duration::from_millis(ms)) || refresh_now.swap(false, Ordering::Relaxed);
-                        if !due {
+                        let wait = match take_next(&refresh_now, ms, count, last.map(|t: Instant| t.elapsed())) {
+                            Next::Now => None,
+                            Next::In(d) => Some(d),
+                            Next::WhenWoken => Some(Duration::from_secs(3600)),
+                        };
+                        if let Some(wait) = wait {
                             // Until the next sample is due, or a refresh, a new interval or the end.
                             let ready = || stop.load(Ordering::Relaxed) || refresh_now.load(Ordering::Relaxed) || interval_ms.load(Ordering::Relaxed) != ms;
-                            wake.sleep(sampler_wait(ms, since_last(last)), ready);
+                            wake.sleep(wait, ready);
                             continue;
                         }
+                        count += 1;
                         {
                             let taken = Instant::now();
                             last = Some(taken);
@@ -1436,11 +1481,48 @@ impl Drop for Sampler {
 mod tests {
     use super::*;
 
+    /// When the next sample is due (#253), without a clock: the first at once, the second
+    /// `min(interval, 250 ms)` after it, then one per interval; paused, only when woken; a refresh
+    /// at once.
     #[test]
     fn the_sampler_sleeps_until_the_next_sample_is_due() {
-        assert_eq!(sampler_wait(500, Duration::from_millis(120)), Duration::from_millis(380));
-        assert_eq!(sampler_wait(500, Duration::from_millis(900)), Duration::ZERO, "overdue");
-        assert!(sampler_wait(0, Duration::ZERO) >= Duration::from_secs(3600), "paused: until woken");
+        let ms = Duration::from_millis;
+        assert_eq!(next_sample(1000, 0, None, false), Next::Now, "the first sample");
+        assert_eq!(next_sample(0, 0, None, false), Next::Now, "the first one also when started paused");
+        // The second: 250 ms after the first at every interval of 250 ms or more.
+        for iv in [250, 1000, 2000, 5000] {
+            assert_eq!(next_sample(iv, 1, Some(ms(0)), false), Next::In(ms(250)), "{iv} ms");
+            assert_eq!(next_sample(iv, 1, Some(ms(12)), false), Next::In(ms(238)), "{iv} ms");
+            assert_eq!(next_sample(iv, 1, Some(ms(250)), false), Next::Now, "{iv} ms");
+        }
+        assert_eq!(next_sample(100, 1, Some(ms(0)), false), Next::In(ms(100)), "a shorter interval stays itself");
+        // Then the interval.
+        assert_eq!(next_sample(1000, 2, Some(ms(250)), false), Next::In(ms(750)));
+        assert_eq!(next_sample(5000, 2, Some(ms(250)), false), Next::In(ms(4750)), "hidden: 5 s");
+        assert_eq!(next_sample(500, 7, Some(ms(120)), false), Next::In(ms(380)));
+        assert_eq!(next_sample(500, 7, Some(ms(900)), false), Next::Now, "overdue");
+        // Paused: no second sample on its own, only when woken.
+        assert_eq!(next_sample(0, 1, Some(ms(0)), false), Next::WhenWoken);
+        assert_eq!(next_sample(0, 9, Some(ms(5000)), false), Next::WhenWoken);
+        // A refresh: at once, paused or not.
+        assert_eq!(next_sample(0, 9, Some(ms(5)), true), Next::Now);
+        assert_eq!(next_sample(1000, 9, Some(ms(5)), true), Next::Now);
+    }
+
+    /// The refresh request the sampler starts with is taken by the first sample, not left over to
+    /// cause a second one at once (#253: two samples ~12 ms apart, a rate over a span too short
+    /// to measure). A request made later is taken by the next look.
+    #[test]
+    fn the_start_up_refresh_is_not_left_over() {
+        let refresh = AtomicBool::new(true);
+        let ms = Duration::from_millis;
+        assert_eq!(take_next(&refresh, 1000, 0, None), Next::Now, "the first sample");
+        assert!(!refresh.load(Ordering::Relaxed), "the request is taken with it");
+        assert_eq!(take_next(&refresh, 1000, 1, Some(ms(12))), Next::In(ms(238)), "12 ms later: not yet");
+        refresh.store(true, Ordering::Relaxed);
+        assert_eq!(take_next(&refresh, 1000, 3, Some(ms(12))), Next::Now, "a refresh asked for later");
+        assert!(!refresh.load(Ordering::Relaxed));
+        assert_eq!(take_next(&refresh, 1000, 4, Some(ms(0))), Next::In(ms(1000)));
     }
 
     /// A paused sampler takes its first sample and then sleeps; a refresh and a new interval wake
@@ -1465,7 +1547,7 @@ mod tests {
 
     /// Each sample carries when it was taken on the rates' clock (#250), the clock the sampler
     /// schedules by: it moves on with every sample, and samples due at a 50 ms interval are that
-    /// far apart on it (one of the first may be a refresh, which comes at once).
+    /// far apart on it.
     #[test]
     fn samples_carry_their_time_on_the_rates_clock() {
         let (tx, rx) = std::sync::mpsc::channel();
