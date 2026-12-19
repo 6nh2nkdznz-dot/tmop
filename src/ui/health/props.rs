@@ -6,7 +6,9 @@
 //! The stretch is checked against an oracle that works the answer out another way: from all the
 //! samples at once, looking back from the newest one, instead of step by step.
 //!
-//! **Inputs left out, and why**: sample times only move forward (a monotonic clock).
+//! The sample times are generated in whole milliseconds and lean on the edges: the same time
+//! again, a step back (a clock that went back), steps around [`MAX_GAP`], and sleeps of hours.
+//! The history is sometimes small enough to drop samples before the page reads them.
 
 use super::*;
 use crate::metrics::props::{config, gap_ms};
@@ -14,107 +16,124 @@ use proptest::prelude::*;
 
 const CASES: u32 = 256;
 
-/// One sample of a [`Stretch`]: when, whether a gap lies before it, and its key (`None`: no reading).
-type Step = (f64, bool, Option<bool>);
+/// Milliseconds from one sample to the next: forward as the gap rule's generator does, the same
+/// time again, a step back, or just under, at and just over [`MAX_GAP`].
+fn step_ms() -> impl Strategy<Value = i64> {
+    let limit = MAX_GAP.as_millis() as i64;
+    prop_oneof![
+        8 => gap_ms().prop_map(|ms| ms as i64),
+        1 => Just(0i64),
+        1 => -5_000..0i64,
+        2 => (limit - 2)..=(limit + 2),
+    ]
+}
+
+/// Sample times in seconds, from steps in milliseconds (whole milliseconds, so the oracle and the
+/// stretch subtract the same numbers).
+fn times(steps: &[i64]) -> Vec<f64> {
+    let mut ms = 0i64;
+    steps
+        .iter()
+        .map(|d| {
+            ms += d;
+            ms as f64 / 1000.0
+        })
+        .collect()
+}
+
+/// One sample of a [`Stretch`]: when, and its key (`None`: no reading).
+type Step = (f64, Option<bool>);
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
-    // 1 ms steps up to a day; a gap after about one in eight; no reading one in four.
-    proptest::collection::vec((gap_ms(), prop::bool::weighted(0.12), prop::option::weighted(0.75, any::<bool>())), 1..60).prop_map(|v| {
-        let mut t = 0.0;
-        v.into_iter()
-            .map(|(ms, gap, key)| {
-                t += ms as f64 / 1000.0;
-                (t, gap, key)
-            })
-            .collect()
+    // No reading one in four.
+    proptest::collection::vec((step_ms(), prop::option::weighted(0.75, any::<bool>())), 1..60).prop_map(|v| {
+        let t = times(&v.iter().map(|s| s.0).collect::<Vec<_>>());
+        t.into_iter().zip(v).map(|(t, (_, key))| (t, key)).collect()
     })
 }
 
-/// The stretch that `samples` end in, from all of them at once: its key, and the times of its
+/// Whether the samples in `between` keep a stretch whose newest reading was at `newest` going:
+/// none of them earlier than it or more than MAX_GAP after it.
+fn holds(newest: f64, between: &[Step]) -> bool {
+    between.iter().all(|s| s.0 >= newest && s.0 - newest <= MAX_GAP.as_secs_f64())
+}
+
+/// The stretch that `samples` end in, from all of them at once: its key, and the indexes of its
 /// first and its newest sample with a reading. Looks back from the newest reading: the stretch
-/// reaches back over samples with the same key, with no more than [`MAX_MISSING`] without a
-/// reading in a row, and stops at a gap (before the sample the gap flag is on).
-fn oracle(samples: &[Step]) -> Option<(bool, f64, f64)> {
-    let last = samples.iter().rposition(|s| s.2.is_some())?;
-    // After the newest reading: too many without one, or a gap, ends it.
+/// reaches back to an earlier reading with the same key when every sample after that reading,
+/// up to the stretch's first, keeps to its time (none earlier, none more than MAX_GAP later) and
+/// no more than [`MAX_MISSING`] in a row have no reading.
+fn oracle(samples: &[Step]) -> Option<(bool, usize, usize)> {
+    let last = samples.iter().rposition(|s| s.1.is_some())?;
+    let key = samples[last].1?;
+    // After the newest reading: too many without one, or one out of time, ends it.
     let after = &samples[last + 1..];
-    if after.len() > MAX_MISSING as usize || after.iter().any(|s| s.1) {
+    if after.len() > MAX_MISSING as usize || !holds(samples[last].0, after) {
         return None;
     }
-    let key = samples[last].2?;
-    let (mut first, mut missing, mut i) = (last, 0u32, last);
-    loop {
-        // A gap flag on a sample (with or without a reading) ends the stretch at it.
-        if samples[i].1 || i == 0 {
+    let mut first = last;
+    while let Some(k) = samples[..first].iter().rposition(|s| s.1.is_some()) {
+        let between = &samples[k + 1..=first];
+        if samples[k].1 != Some(key) || between.len() - 1 > MAX_MISSING as usize || !holds(samples[k].0, between) {
             break;
         }
-        i -= 1;
-        match samples[i].2 {
-            None => {
-                missing += 1;
-                if missing > MAX_MISSING {
-                    break;
-                }
-            }
-            Some(k) if k == key => {
-                missing = 0;
-                first = i;
-            }
-            Some(_) => break,
-        }
+        first = k;
     }
-    Some((key, samples[first].0, samples[last].0))
+    Some((key, first, last))
 }
 
 proptest! {
     #![proptest_config(config(CASES))]
 
     /// Rule 52: after every sample the stretch is what the oracle says (so it starts at the first
-    /// sample of its key after the last gap or break, ends at a gap or at more than MAX_MISSING
-    /// samples without a reading, and a few missing ones change nothing), is never longer than
-    /// the time since its first sample, and never gets shorter while it continues.
+    /// sample of its key after the last break, ends at a sample more than MAX_GAP after its newest
+    /// reading or earlier than it, at a different key and at more than MAX_MISSING samples without
+    /// a reading, and a few missing ones change nothing), is never longer than the time since its
+    /// first sample, and never gets shorter while it continues.
     #[test]
     fn a_stretch_is_timed_by_its_samples(samples in steps()) {
         let mut s = Stretch::<bool>::default();
-        let mut prev: Option<(bool, Duration)> = None;
+        let mut prev: Option<(usize, Duration)> = None;
         for n in 1..=samples.len() {
-            let (t, gap, key) = samples[n - 1];
-            let got = s.step(Stamp { t, gap }, key);
+            let (t, key) = samples[n - 1];
+            let got = s.step(t, key);
             let want = oracle(&samples[..n]);
             prop_assert_eq!(got.map(|(k, _)| k), want.map(|(k, ..)| k), "sample {}: the stretch", n);
             if let (Some((_, d)), Some((_, first, newest))) = (got, want) {
-                prop_assert!((d.as_secs_f64() - (newest - first)).abs() < 1e-6, "sample {}: {:?} for {} to {}", n, d, first, newest);
-                prop_assert!(first + d.as_secs_f64() <= t + 1e-6, "never longer than the time since its first sample");
-                if let Some((k, before)) = prev {
-                    // A sample without a reading leaves a stretch as it is; one with a reading
-                    // either extends it (same key, no gap) or starts another at itself.
-                    if k == got.unwrap().0 && !gap {
+                let (first_t, newest_t) = (samples[first].0, samples[newest].0);
+                prop_assert!((d.as_secs_f64() - (newest_t - first_t)).abs() < 1e-6, "sample {}: {:?} for {} to {}", n, d, first_t, newest_t);
+                prop_assert!(first_t + d.as_secs_f64() <= t + 1e-6, "never longer than the time since its first sample");
+                if let Some((was_first, before)) = prev {
+                    if was_first == first {
                         prop_assert!(d >= before, "sample {}: {:?} then {:?} while it continued", n, before, d);
                     }
                 }
+                prev = Some((first, d));
+            } else {
+                prev = None;
             }
-            prev = got;
         }
     }
 }
 
-/// One sample of a history: how long after the one before, at which interval, with what CPU use.
-fn history_steps() -> impl Strategy<Value = Vec<(u64, Option<Duration>, Option<f32>)>> {
+/// One sample of a history: how long after the one before (ms, may be 0 or back), at which
+/// interval, with what CPU use.
+type HistStep = (i64, Option<Duration>, Option<f32>);
+
+fn history_steps() -> impl Strategy<Value = Vec<HistStep>> {
     let interval = prop_oneof![
         4 => Just(Some(Duration::from_secs(1))),
         2 => Just(Some(Duration::from_secs(5))),
-        1 => Just(Some(Duration::from_millis(500))),
+        1 => Just(Some(Duration::from_millis(250))),
         1 => Just(None),
     ];
     let cpu = prop::option::weighted(0.8, prop_oneof![3 => Just(99.0f32), 1 => Just(85.0), 1 => Just(10.0)]);
-    proptest::collection::vec((gap_ms(), interval, cpu), 1..60)
+    proptest::collection::vec((step_ms(), interval, cpu), 1..60)
 }
 
-fn history_of(steps: &[(u64, Option<Duration>, Option<f32>)], upto: usize) -> History {
-    let mut h = History::new(1024);
-    let mut t = 0.0;
-    for &(ms, iv, cpu) in &steps[..upto] {
-        t += ms as f64 / 1000.0;
+fn history_of(steps: &[HistStep], t: &[f64], upto: usize, cap: usize) -> History {
+    let mut h = History::new(cap);
+    for (&(_, iv, cpu), &t) in steps[..upto].iter().zip(t) {
         let mut s = Snapshot { seq: 5, ..Default::default() };
         s.cpu.total_pct = cpu;
         h.push_at(&s, t, iv);
@@ -126,27 +145,51 @@ proptest! {
     #![proptest_config(config(CASES))]
 
     /// Rule 52 through the history: how long CPU has been at its level is never more than the
-    /// time since the first sample, is zero right after a gap whatever the interval (sleep, pause,
-    /// a changed interval that is no gap is not one), and does not depend on how often the page
-    /// is drawn: reading after every sample, after some, or only at the end gives the same.
+    /// time since the earliest sample, is zero right after a sample that breaks the stretch (more
+    /// than MAX_GAP after the newest reading before it, or earlier than it), and does not depend
+    /// on how often the page is drawn while the history keeps every sample: reading after every
+    /// sample, after some, or only at the end gives the same. When the history dropped samples
+    /// before the page read them, the page's time is never longer than the reader that saw them
+    /// all, and never longer than the samples still there span.
     #[test]
-    fn the_time_at_a_level_follows_the_samples_not_the_frames(steps in history_steps(), every in 1usize..5) {
+    fn the_time_at_a_level_follows_the_samples_not_the_frames(steps in history_steps(), every in 1usize..5, cap in prop_oneof![1 => 2usize..12, 1 => Just(1024usize)]) {
+        let t = times(&steps.iter().map(|s| s.0).collect::<Vec<_>>());
         let mut each = Pressure::default();
         let mut sometimes = Pressure::default();
-        let mut wall = 0.0;
+        let mut lost = false;
+        let mut read = 0usize;
         for n in 1..=steps.len() {
-            wall += steps[n - 1].0 as f64 / 1000.0;
-            let hist = history_of(&steps, n);
+            let hist = history_of(&steps, &t, n, cap);
             let now = each.update(&hist);
             // Drawing again without a new sample changes nothing.
             prop_assert_eq!(each.update(&hist), now);
-            if n % every == 0 || n == steps.len() {
-                prop_assert_eq!(sometimes.update(&hist), now, "after sample {}", n);
+            let earliest = t[..n].iter().copied().fold(f64::INFINITY, f64::min);
+            prop_assert!(now.at_level[0].as_secs_f64() <= t[n - 1] - earliest + 1e-6, "{:?} at {} s", now.at_level, t[n - 1]);
+            prop_assert!(now.cpu.as_secs_f64() <= t[n - 1] - earliest + 1e-6);
+            if let Some(r) = steps[..n - 1].iter().rposition(|s| s.2.is_some()) {
+                if t[n - 1] < t[r] || t[n - 1] - t[r] > MAX_GAP.as_secs_f64() {
+                    prop_assert_eq!(now.cpu, Duration::ZERO, "a stretch does not reach over a break");
+                    prop_assert_eq!(now.at_level[0], Duration::ZERO);
+                }
             }
-            prop_assert!(now.at_level[0].as_secs_f64() <= wall + 1e-6, "{:?} after {} s", now.at_level, wall);
-            prop_assert!(now.cpu.as_secs_f64() <= wall + 1e-6);
-            if hist.times.back().is_some_and(|s| s.gap) {
-                prop_assert_eq!(now.at_level, [Duration::ZERO; 4], "a stretch does not reach over a gap");
+            if n % every == 0 || n == steps.len() {
+                // Samples pushed since the page last read more than the history holds.
+                let lost_now = n - read > hist.times.len();
+                lost |= lost_now;
+                read = n;
+                let page = sometimes.update(&hist);
+                if lost {
+                    prop_assert!(page.cpu <= now.cpu, "after sample {}: {:?} > {:?}", n, page.cpu, now.cpu);
+                }
+                if lost_now {
+                    let span = hist.times.back().map_or(0.0, |b| b.t) - hist.times.iter().map(|s| s.t).fold(f64::INFINITY, f64::min);
+                    for d in page.at_level.iter().chain([&page.cpu, &page.disk]) {
+                        prop_assert!(d.as_secs_f64() <= span + 1e-6, "after sample {}: {:?} over {} s seen", n, d, span);
+                    }
+                }
+                if !lost {
+                    prop_assert_eq!(page, now, "after sample {}", n);
+                }
             }
         }
     }
