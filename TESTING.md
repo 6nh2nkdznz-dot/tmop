@@ -224,19 +224,27 @@ spellings it replaced ("N/A" anywhere in a literal, "no sensor", "not reported",
 reason. Rule 51: the placeholder before the first sample (sample 0) carries no readings: memory in
 use, the up time and the process and thread counts are `None` there (and after a failed read),
 so no page shows "RAM 0%", "0 B" or "0 processes" (`the_placeholder_carries_no_readings`;
-how the pages draw it is not tested, only looked at in renders).
-Rule 52 (#253): how long a level has lasted ("This has lasted 3 min", "Elevated · 3 min") is
-timed by the stamps of the samples (`Stretch`, `Pressure` in `src/ui/health.rs`), never by the frame
-clock: a stretch starts at the first sample with its level, ends at a sample after a gap (the
-history's rule, so a sleep, a pause longer than a late sample, a stalled sampler) and at more than
-`MAX_MISSING` samples in a row without a reading (fewer change nothing: a missing reading is neither
-busy nor calm), and its length is the time from its first sample to the newest one with a reading,
-so it never exceeds the time since its first sample and never goes down while it continues. A
-changed refresh interval and the slow samples of low-power mode are no gap. The sampler's start-up
-takes one sample, then the next one interval later (`the_second_sample_comes_one_interval_after_the_first`).
-They are checked with generated inputs in `reading.rs`,
-`src/metrics/props.rs`, `src/ui/mod.rs`, `src/ui/health.rs`, `src/ui/health/props.rs`, `src/ui/processes.rs`,
-`src/pro/recorder.rs`, `src/pro/power/parse.rs`, `src/alerts.rs` and `src/dump.rs`.
+how the pages draw it is not tested, only looked at in renders). Rules 33-51 are checked with
+generated inputs in `reading.rs`, `src/metrics/props.rs`, `src/ui/mod.rs`, `src/ui/health.rs`,
+`src/ui/processes.rs`, `src/pro/recorder.rs`, `src/pro/power/parse.rs`, `src/alerts.rs` and
+`src/dump.rs`.
+
+Rule 52 (#253), written out in the doc comment of `Stretch` in `src/ui/health.rs`: how long a
+level has lasted ("This has lasted 3 min", "Elevated · 3 min", and the 30 s CPU or disk must stay
+critical before the verdict says Critical) is timed by the stamps of the samples (`Stretch`,
+`Pressure`), never by the frame clock. A stretch starts at the first sample with its level and
+ends at a sample taken more than `MAX_GAP` (30 s, the alerts' limit) after its newest sample with
+a reading (a sleep, a long pause, a stalled sampler), at a sample earlier than that one (a clock
+that went back), at a different level, and at more than `MAX_MISSING` samples in a row without a
+reading (fewer change nothing: a missing reading is neither busy nor calm). A late sample, a short
+pause, a changed refresh interval and the slow samples of low-power mode do not end it. Its length
+is the time from its first sample to the newest one with a reading, so it never exceeds the time
+since its first sample and never goes down while it continues. Samples the history dropped before
+the page read them are not guessed at: the stretch starts again at the oldest sample still there,
+so it can come out shorter than it was, never longer. At start-up the sampler takes its second
+sample 250 ms after the first (or one interval, when that is shorter), so the first rates show
+soon and are measured over a span long enough; then one per interval (`next_sample` in
+`src/metrics/mod.rs`, tested without a clock). The property tests are in `src/ui/health/props.rs`.
 
 `TMOP --dump` is written by a pure function of one sample (`src/dump.rs`). Its golden tests print
 a fixed sample with measured values, an estimate and values without a reading, and each GPU case
