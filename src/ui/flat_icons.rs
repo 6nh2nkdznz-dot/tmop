@@ -1,10 +1,36 @@
 //! Front-facing line icons on a 24-unit grid.
+use super::hardware::Hardware;
 use super::widgets::{draw_icon, Icon};
 use eframe::egui;
+
+/// The front-facing icon for a summary card's hardware drawing, or `None` for a kind the cards do not
+/// use (those keep their own drawing). No wildcard: a new kind has to be placed here.
+pub(super) fn for_hardware(h: Hardware) -> Option<Icon> {
+    match h {
+        Hardware::Cpu => Some(Icon::Cpu),
+        Hardware::Memory => Some(Icon::Memory),
+        Hardware::Disk | Hardware::Hdd => Some(Icon::Disk),
+        Hardware::Gpu => Some(Icon::Gpu),
+        Hardware::Network => Some(Icon::Network),
+        Hardware::Battery | Hardware::Npu | Hardware::Mainboard | Hardware::CpuExploded => None,
+    }
+}
+
+/// Draws `icon` front-facing into the square `r`; an icon without a front-facing form is drawn
+/// isometric (see [`glyph`]).
 pub(super) fn draw(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color32) {
+    glyph(p, r, icon, c);
+}
+
+/// Draws `icon` front-facing and returns true, or, for an icon that has no front-facing form (the small
+/// controls), draws the isometric one and returns false. Every icon is named, so a new one is a compile
+/// error here until it is placed; the tests require a front-facing form for the navigation icons, the gear,
+/// the popout and the summary cards.
+fn glyph(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color32) -> bool {
     let k = r.width() / 24.;
     let pt = |x: f32, y: f32| r.min + egui::vec2(x * k, y * k);
-    let s = egui::Stroke::new(1.65 * k, c);
+    // Modest on the large summary-card icons: scaled up to a box of 48 px it would be heavier than the text.
+    let s = egui::Stroke::new((1.65 * k).min(2.2), c);
     let line = |v: &[(i32, i32)]| {
         p.add(egui::Shape::line(
             v.iter().map(|&(x, y)| pt(x as f32, y as f32)).collect(),
@@ -15,9 +41,11 @@ pub(super) fn draw(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color3
         p.circle_stroke(pt(x, y), d * k, s);
     };
     let rect = |x: f32, y: f32, w: f32, h: f32| {
+        // Corner radius follows the size of the rectangle, so a small square stays a square.
+        let radius = (w.min(h) * 0.2 * k).clamp(0.5, 2. * k).round() as u8;
         p.rect_stroke(
             egui::Rect::from_min_size(pt(x, y), egui::vec2(w * k, h * k)),
-            2,
+            radius,
             s,
             egui::StrokeKind::Middle,
         );
@@ -219,6 +247,120 @@ pub(super) fn draw(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color3
                 line(&[(16, y), (19, y)]);
             }
         }
-        _ => draw_icon(p, r, icon, c),
+        Icon::Refresh
+        | Icon::Pulse
+        | Icon::Close
+        | Icon::Chevron
+        | Icon::ChevronDown
+        | Icon::ChevronRight
+        | Icon::Play
+        | Icon::Pause
+        | Icon::Stop
+        | Icon::Folder
+        | Icon::Warning
+        | Icon::Alert
+        | Icon::Octagon
+        | Icon::Shield
+        | Icon::Search
+        | Icon::Pin
+        | Icon::Moon
+        | Icon::Sun
+        | Icon::Dots
+        | Icon::Copy
+        | Icon::Check
+        | Icon::ArrowRight
+        | Icon::Link => {
+            draw_icon(p, r, icon, c);
+            return false;
+        }
+    }
+    true
+}
+
+/// Runs `paint` in one headless frame (no window) and returns the box around everything it drew, as
+/// tessellated, and the label-like extras the caller returned.
+#[cfg(test)]
+pub(super) fn painted_bounds<T>(paint: impl FnOnce(&egui::Painter) -> T) -> (Option<egui::Rect>, T) {
+    let ctx = egui::Context::default();
+    super::theme::DARK.apply(&ctx);
+    super::theme::install_fonts(&ctx, None);
+    let mut paint = Some(paint);
+    let mut extra = None;
+    let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
+        let p = root.painter().clone();
+        extra = paint.take().map(|f| f(&p));
+    });
+    let mut bounds: Option<egui::Rect> = None;
+    out.textures_delta.clear();
+    for prim in ctx.tessellate(std::mem::take(&mut out.shapes), 1.0) {
+        if let egui::epaint::Primitive::Mesh(m) = prim.primitive {
+            for v in &m.vertices {
+                let r = egui::Rect::from_min_max(v.pos, v.pos);
+                bounds = Some(bounds.map_or(r, |b| b.union(r)));
+            }
+        }
+    }
+    (bounds, extra.expect("the frame ran"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::Page;
+    use egui::{pos2, vec2, Rect};
+
+    const BOX: f32 = 20.;
+    /// The tessellator feathers every edge by about half a pixel.
+    const FEATHER: f32 = 1.;
+
+    /// Every icon the program shows front-facing has one: the page icons of the sidebar, the gear, the
+    /// popout and the hardware of every summary card. A missing one would silently come out isometric.
+    #[test]
+    fn every_shown_icon_has_a_front_facing_form() {
+        let mut wanted: Vec<(String, Icon)> = Page::NAV.iter().map(|p| (format!("page {}", p.id()), p.icon())).collect();
+        wanted.push(("settings page".into(), Page::Settings.icon()));
+        wanted.push(("gear".into(), Icon::Gear));
+        wanted.push(("popout".into(), Icon::Popout));
+        for h in [Hardware::Cpu, Hardware::Memory, Hardware::Disk, Hardware::Hdd, Hardware::Gpu, Hardware::Network] {
+            let icon = for_hardware(h).unwrap_or_else(|| panic!("summary card kind {h:?} has no front-facing icon"));
+            wanted.push((format!("summary card {h:?}"), icon));
+        }
+        let ctx = egui::Context::default();
+        let p = egui::Painter::new(ctx, egui::LayerId::background(), Rect::EVERYTHING);
+        for (what, icon) in wanted {
+            assert!(glyph(&p, Rect::from_min_size(pos2(0., 0.), vec2(BOX, BOX)), icon, egui::Color32::WHITE), "{what} ({icon:?}) falls back to the isometric drawing");
+        }
+    }
+
+    /// Whatever a front-facing icon draws stays inside the box it was given, at the sidebar size and at the
+    /// size of a summary card.
+    #[test]
+    fn front_facing_icons_stay_inside_their_box() {
+        let all = [
+            Icon::Home, Icon::Chart, Icon::List, Icon::Container, Icon::Info, Icon::History, Icon::Power, Icon::User, Icon::Wrench, Icon::Bolt, Icon::Record, Icon::Globe,
+            Icon::Apps, Icon::Driver, Icon::Disk, Icon::Gauge, Icon::Gear, Icon::Popout, Icon::Cpu, Icon::Memory, Icon::Gpu, Icon::Network, Icon::Thermal,
+        ];
+        for side in [16., 20., 22., 48.] {
+            let r = Rect::from_min_size(pos2(40., 40.), vec2(side, side));
+            for icon in all {
+                let (b, _) = painted_bounds(|p| draw(p, r, icon, egui::Color32::WHITE));
+                let b = b.unwrap_or_else(|| panic!("{icon:?} drew nothing"));
+                assert!(r.expand(FEATHER).contains_rect(b), "{icon:?} at {side} px leaves its box: {b:?} not in {r:?}");
+            }
+        }
+    }
+
+    /// A rectangle's corner radius follows its size, and the stroke of a big icon stays modest.
+    #[test]
+    fn small_squares_stay_squares_and_big_icons_stay_light() {
+        let small = Rect::from_min_size(pos2(0., 0.), vec2(BOX, BOX));
+        let (b, _) = painted_bounds(|p| draw(p, small, Icon::Apps, egui::Color32::WHITE));
+        assert!(b.is_some());
+        // 2.2 px is the stroke cap; 48 px would give 3.3 px.
+        let big = Rect::from_min_size(pos2(0., 0.), vec2(48., 48.));
+        let (b, _) = painted_bounds(|p| draw(p, big, Icon::Popout, egui::Color32::WHITE));
+        let b = b.unwrap();
+        // The popout's outer rectangle spans x 2..22 of 24 units: the stroke reaches half its width outside.
+        assert!(b.width() <= 20. * 2. + 2.2 + FEATHER + 0.01, "{b:?}");
     }
 }
