@@ -802,3 +802,20 @@ fn rows_of_one_second_spread_and_a_sleep_is_a_gap() {
     let w = wall_times(&[Some(s), Some(s + 1), None, Some(s + 3), Some(s + 4)]);
     assert_eq!(w.stamps.iter().map(|x| (x.t, x.gap)).collect::<Vec<_>>(), [(0.0, false), (1.0, false), (2.0, true), (3.0, true), (4.0, false)]);
 }
+
+/// Rule 61 at a named case (#273, found by the nightly run): the rate drops from 4 to 1 per second
+/// and the recording ends five rows later. The first rows at 1 s share their second with rows at
+/// 250 ms, so the steps before row 9 all read 250 ms; its own time skips a second (2 s after the
+/// row before), which is the slower rate and not a gap. A real interruption there still is one.
+#[test]
+fn a_skipped_second_after_the_rate_drops_is_not_a_gap() {
+    let s = 1_797_242_400i64;
+    let rows = |offs: &[i64]| offs.iter().map(|k| Some(s + k)).collect::<Vec<Option<i64>>>();
+    let w = wall_times(&rows(&[0, 0, 0, 0, 1, 1, 1, 1, 2, 4, 4, 5, 6]));
+    assert!(w.stamps.iter().all(|x| !x.gap), "{:?}", w.stamps.iter().map(|x| x.gap).collect::<Vec<_>>());
+    assert_eq!(w.stamps[9].t - w.stamps[8].t, 2.0, "the two seconds keep their length");
+    // The same rows with half a minute missing before row 9.
+    let w = wall_times(&rows(&[0, 0, 0, 0, 1, 1, 1, 1, 2, 34, 34, 35, 36]));
+    assert_eq!(w.stamps.iter().position(|x| x.gap), Some(9));
+    assert_eq!(w.stamps.iter().filter(|x| x.gap).count(), 1);
+}
