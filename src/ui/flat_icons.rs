@@ -16,6 +16,12 @@ pub(super) fn for_hardware(h: Hardware) -> Option<Icon> {
     }
 }
 
+/// Corner radius in px of a `w` x `h` unit rectangle drawn at `k` px per unit: a fifth of its short side,
+/// at most two units, so a small square stays a square.
+fn corner_radius(w: f32, h: f32, k: f32) -> u8 {
+    (w.min(h) * 0.2 * k).clamp(0.5, 2. * k).round() as u8
+}
+
 /// Draws `icon` front-facing into the square `r`; an icon without a front-facing form is drawn
 /// isometric (see [`glyph`]).
 pub(super) fn draw(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color32) {
@@ -42,7 +48,7 @@ fn glyph(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color32) -> bool
     };
     let rect = |x: f32, y: f32, w: f32, h: f32| {
         // Corner radius follows the size of the rectangle, so a small square stays a square.
-        let radius = (w.min(h) * 0.2 * k).clamp(0.5, 2. * k).round() as u8;
+        let radius = corner_radius(w, h, k);
         p.rect_stroke(
             egui::Rect::from_min_size(pt(x, y), egui::vec2(w * k, h * k)),
             radius,
@@ -356,6 +362,12 @@ mod tests {
         let small = Rect::from_min_size(pos2(0., 0.), vec2(BOX, BOX));
         let (b, _) = painted_bounds(|p| draw(p, small, Icon::Apps, egui::Color32::WHITE));
         assert!(b.is_some());
+        // A 7-unit square at 20 px (the squares of "Apps") is 5.8 px wide: its radius is at most a fifth of
+        // the side (plus the rounding to whole pixels), not a fixed 2 px, which would make it a circle.
+        let side = 7. * BOX / 24.;
+        let radius = f32::from(corner_radius(7., 7., BOX / 24.));
+        assert!(radius <= side * 0.2 + 0.5, "radius {radius} px on a {side} px square");
+        assert!(f32::from(corner_radius(20., 13., 2.)) > radius, "a big rectangle keeps a rounder corner");
         // 2.2 px is the stroke cap; 48 px would give 3.3 px.
         let big = Rect::from_min_size(pos2(0., 0.), vec2(48., 48.));
         let (b, _) = painted_bounds(|p| draw(p, big, Icon::Popout, egui::Color32::WHITE));

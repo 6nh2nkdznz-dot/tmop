@@ -478,8 +478,9 @@ mod tests {
     /// gear and the popout. (#280: they used to touch it.)
     #[test]
     fn flat_icon_clears_the_label_in_a_short_window() {
-        let entry = Rect::from_min_size(pos2(12., 40.), vec2(RAIL_ITEM.0, RAIL_MIN_STEP - RAIL_GAP));
-        assert_eq!(entry.height(), 36.0);
+        assert_eq!(RAIL_MIN_STEP - RAIL_GAP, 36.0);
+        for height in [36.0, 39.9, 40.0, 43.9, 44.0, 46.0] {
+        let entry = Rect::from_min_size(pos2(12., 40.), vec2(RAIL_ITEM.0, height));
         let mut items: Vec<(Icon, &str)> = Page::NAV.iter().map(|p| (p.icon(), p.rail_label())).collect();
         items.extend([(Icon::Gear, "Settings"), (Icon::Popout, "Popout")]);
         for (icon, label) in items {
@@ -490,8 +491,9 @@ mod tests {
                 let b = b.unwrap();
                 assert!(glyph.contains_rect(b.shrink(1.0)), "{label}: icon leaves its box {b:?} / {glyph:?}");
                 // Half a pixel of the tessellator's feathering is not ink.
-                assert!(b.bottom() - 0.5 <= label_rect.top(), "{label} at 36 px: the icon reaches y {} but the label starts at y {}", b.bottom(), label_rect.top());
+                assert!(b.bottom() - 0.5 <= label_rect.top(), "{label} at {height} px: the icon reaches y {} but the label starts at y {}", b.bottom(), label_rect.top());
             }
+        }
         }
     }
 
