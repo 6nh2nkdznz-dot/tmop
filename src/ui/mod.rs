@@ -433,7 +433,7 @@ pub struct FrameData<'a> {
     pub time: f64,
     /// `showSelfInReports`: list TMOP itself in process lists.
     pub show_self: bool,
-    /// How long CPU and disk have been critical (see [`health::health`]).
+    /// How long each resource has been at its level, by sample stamps (rule 52, see [`health::health`]).
     pub lasting: health::Lasting,
     /// Show each GPU on its own: asked for, and there are at least two.
     pub gpus_separated: bool,
@@ -627,7 +627,7 @@ pub struct App {
     /// State of the Summary and Performance pages.
     pub summary: summary::SummaryState,
     /// Follows how long CPU and disk load stay critical.
-    pressure: health::Tracker,
+    pressure: health::Pressure,
     pub perf: performance::PerfState,
     status_seen: (String, Instant),
     ip: (Option<String>, Option<Instant>),
@@ -707,7 +707,7 @@ impl App {
             docker,
             perf_docker: performance::DockerPerfCache::default(),
             summary: summary::SummaryState::default(),
-            pressure: health::Tracker::default(),
+            pressure: health::Pressure::default(),
             perf: performance::PerfState::default(),
             settings,
             settings_dirty: false,
@@ -1534,7 +1534,7 @@ impl App {
             self.applied_top = Some(self.settings.window.always_on_top);
         }
         let smooth = self.smooth.clone();
-        let lasting = self.pressure.update(&snap, now);
+        let lasting = self.pressure.update(&hist);
         let gpus_separated = self.settings.window.gpus_separated && snap.gpu.adapters.len() >= 2;
         let disks_separated = self.settings.window.disks_separated && snap.disk.drives.len() >= 2;
         // Only where it is shown: elsewhere a hybrid laptop's discrete GPU stays free to power down.

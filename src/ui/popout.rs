@@ -842,7 +842,7 @@ fn draw_classic(ui: &mut egui::Ui, rect: Rect, skin: &Skin, fd: &FrameData<'_>, 
     }
 
     // Health line: a ring in the verdict's colour and the busiest app.
-    let verdict = super::health::health(fd.snap, fd.rows, None, fd.lasting);
+    let verdict = super::health::health(fd.snap, fd.rows, fd.lasting);
     let (word, level_color) = match verdict.level {
         // Taking the first readings, or nothing could be read: no word for the health (rule 50).
         super::health::Level::Good if verdict.emphasis.is_empty() => (NONE_TEXT, p.secondary),
