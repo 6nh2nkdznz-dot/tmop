@@ -20,6 +20,7 @@ cases=${cases:-5000}
 log=${PROPERTY_LOG:-property-tests.log}
 report=${PROPERTY_REPORT:-property-report.md}
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
+max_lines=${PROPERTY_MAX_INPUT_LINES:-400}
 
 if [ -z "$seed" ]; then
   seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' \r\n')
@@ -32,9 +33,11 @@ EXTRA=(
   a_fire_is_backed_by_values_close_together
   a_row_keeps_whether_each_reading_was_there
   the_speed_line_never_passes_the_base_off_as_current
+  stats_stamps_follow_the_engines_clock
+  rates_are_counter_changes_over_the_engine_interval
 )
 # Files that hold property tests outside a `props` module (their tests are in EXTRA).
-KNOWN="src/alerts.rs src/pro/recorder.rs src/ui/mod.rs"
+KNOWN="src/alerts.rs src/docker/backend.rs src/pro/recorder.rs src/ui/mod.rs"
 
 # Drift check: a file with a proptest! block that is neither a props module file nor listed above.
 for f in $(grep -rl 'proptest!' src); do
@@ -95,8 +98,14 @@ fi
   echo "## Minimal failing input"
   echo
   echo '```'
-  awk '/Test failed:/{p=1} p&&(/^$/||/^note:/||/^failures:/){p=0} p' "$log" | head -80
+  awk '/Test failed:/{p=1} p&&(/^$/||/^note:/||/^failures:/){p=0} p' "$log" > "$log.minimal"
+  head -n "$max_lines" "$log.minimal" | cut -c1-2000
   echo '```'
+  total=$(wc -l < "$log.minimal" | tr -d ' ')
+  if [ "$total" -gt "$max_lines" ]; then
+    echo
+    echo "_The minimal input has $total lines; the last $((total - max_lines)) are left out here. The rest is in the log of the run and in the artifact \`property-failure-*\` (file property-tests.log)._"
+  fi
   echo
   echo "## Next step"
   echo

@@ -100,6 +100,10 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TITLE: Nightly property run failed
     steps:
+      - uses: actions/checkout@v7
+
+      # With one matching artifact the file lands directly in reports/, with several each gets its
+      # own folder; scripts/nightly-issue-text.sh handles both (#277).
       - uses: actions/download-artifact@v8
         with:
           pattern: property-report-*
@@ -107,18 +111,7 @@ jobs:
 
       - name: Compose the issue text
         run: |
-          {
-            echo "The nightly property run ([run $GITHUB_RUN_ID]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID), $(date -u +%F)) failed."
-            echo
-            for f in reports/*/property-report.md; do
-              [ -f "$f" ] || continue
-              echo "### $(basename "$(dirname "$f")" | sed 's/^property-report-//')"
-              echo
-              sed 's/^# .*//' "$f"
-            done
-            echo
-            echo "The saved cases are in the artifacts \`property-failure-*\` of the run (the \`proptest-regressions\` folder)."
-          } > issue.md
+          scripts/nightly-issue-text.sh reports > issue.md
           cat issue.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Open or comment (default branch, schedule or manual run only)
